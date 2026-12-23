@@ -6,7 +6,15 @@ import type {
   RendererClaudeCode,
 } from "../../../../contracts/app/mcp-setup";
 
-type Task = "status" | "connect" | "disconnect";
+type Task = "status" | keyof Omit<RendererClaudeCode, "status">;
+
+const SKILLS: Record<ClaudeCodeStatus["skills"], string> = {
+  none: "not installed. They show Claude Code how to build a circuit, review a schematic, check a BOM and fix the connection.",
+  installed: "installed. They are updated with OpenPCB.",
+  disabled: "installed, but switched off in Claude Code. Use /plugin there to switch them on.",
+  foreign: "Claude Code uses the folder of another copy of OpenPCB. To use the skills of this one, first run: claude plugin marketplace remove openpcb-desktop",
+  unknown: "Claude Code did not say whether it has them. An older version may not support them.",
+};
 
 function describe(status: ClaudeCodeStatus): string {
   if (!status.cliPath) return "Claude Code was not found on this computer.";
@@ -79,6 +87,21 @@ export function ClaudeCodeConnection({ api, canConnect }: { api: RendererClaudeC
           {running === "status" ? "Checking…" : "Check again"}
         </Button>
       </div>
+      {status?.cliPath && (
+        <div className="mt-2 border-t border-border pt-2">
+          <p className="text-[11px] text-text-secondary">Skills: {SKILLS[status.skills]}</p>
+          {status.skills === "none" && (
+            <Button className="mt-2" disabled={running !== null} onClick={() => void run("addSkills")}>
+              {running === "addSkills" ? "Adding…" : "Add skills"}
+            </Button>
+          )}
+          {(status.skills === "installed" || status.skills === "disabled") && (
+            <Button className="mt-2" disabled={running !== null} onClick={() => void run("removeSkills")}>
+              {running === "removeSkills" ? "Removing…" : "Remove skills"}
+            </Button>
+          )}
+        </div>
+      )}
       {result && (
         <div role="alert" className={`mt-2 text-[11px] ${result.ok ? "text-status-success" : "text-status-danger"}`}>
           {result.message}

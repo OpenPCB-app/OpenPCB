@@ -21,6 +21,8 @@ export function registerMcpSetupIpc(
     "mcp:claude-code:status": claudeCode.status,
     "mcp:claude-code:connect": claudeCode.connect,
     "mcp:claude-code:disconnect": claudeCode.disconnect,
+    "mcp:claude-code:add-skills": claudeCode.addSkills,
+    "mcp:claude-code:remove-skills": claudeCode.removeSkills,
   };
   for (const [channel, call] of Object.entries(calls)) {
     ipc.handle(channel, (event) => {

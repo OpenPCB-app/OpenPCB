@@ -45,6 +45,8 @@ const claudeCode: RendererClaudeCode = {
   status: () => ipcRenderer.invoke("mcp:claude-code:status"),
   connect: () => ipcRenderer.invoke("mcp:claude-code:connect"),
   disconnect: () => ipcRenderer.invoke("mcp:claude-code:disconnect"),
+  addSkills: () => ipcRenderer.invoke("mcp:claude-code:add-skills"),
+  removeSkills: () => ipcRenderer.invoke("mcp:claude-code:remove-skills"),
 };
 
 contextBridge.exposeInMainWorld("electronAPI", {

@@ -2,7 +2,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { ClaudeCodeConnection, ClaudeCodeStatus, McpSetupConfig, RendererClaudeCode } from "../../../../contracts/app/mcp-setup";
+import type { ClaudeCodeConnection, ClaudeCodeSkills, ClaudeCodeStatus, McpSetupConfig, RendererClaudeCode } from "../../../../contracts/app/mcp-setup";
 import type { AssistantSettings } from "../../../../../sdks/assistant";
 import { McpSection } from "./McpSection";
 
@@ -11,19 +11,23 @@ let root: Root;
 let config: McpSetupConfig;
 let connection: ClaudeCodeConnection;
 let cliPath: string | null;
+let skills: ClaudeCodeSkills;
 let api: { [K in keyof RendererClaudeCode]: ReturnType<typeof vi.fn<RendererClaudeCode[K]>> };
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   connection = "none";
   cliPath = "/usr/local/bin/claude";
+  skills = "none";
   config = { canConnect: true, notice: null, url: "http://127.0.0.1:4000/mcp", token: "t",
     snippets: [{ id: "claude-code", label: "Claude Code", hint: "", value: "claude mcp add openpcb" }] };
   api = {
     status: vi.fn(async (): Promise<ClaudeCodeStatus> => ({ cliPath, cliVersion: cliPath && "2.1.357", connection,
-      removalAdvice: connection === "foreign" ? "run: claude mcp remove openpcb --scope user" : null })),
+      removalAdvice: connection === "foreign" ? "run: claude mcp remove openpcb --scope user" : null, skills })),
     connect: vi.fn(async () => { connection = "connected"; return { ok: true, message: "Connected.", details: "$ claude mcp add" }; }),
     disconnect: vi.fn(async () => ({ ok: false, message: "Could not remove it.", details: "" })),
+    addSkills: vi.fn(async () => { skills = "installed"; return { ok: true, message: "Skills added.", details: "$ claude plugin install" }; }),
+    removeSkills: vi.fn(async () => { skills = "none"; return { ok: true, message: "Skills removed.", details: "" }; }),
   };
   window.electronAPI = { getMcpConfig: async () => config, claudeCode: api } as unknown as typeof window.electronAPI;
   container = document.body.appendChild(document.createElement("div"));
@@ -61,6 +65,30 @@ describe("connecting Claude Code from Settings", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not remove it.");
     await click("Check again");
     expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  test("the skills are added and removed on their own", async () => {
+    await show();
+    await click("Add skills");
+    expect(container.textContent).toContain("Skills: installed.");
+    expect(container.textContent).toContain("is installed and not connected.");
+    expect(button("Add skills")).toBeUndefined();
+    await click("Remove skills");
+    expect(button("Add skills")).toBeDefined();
+    expect(api.connect).not.toHaveBeenCalled();
+  });
+
+  test("skills this app cannot change have no button", async () => {
+    for (const [state, says] of [["foreign", "claude plugin marketplace remove"], ["unknown", "did not say"]] as const) {
+      skills = state;
+      await show();
+      await click("Check again");
+      expect(container.textContent).toContain(says);
+      expect(button("Add skills") ?? button("Remove skills")).toBeUndefined();
+    }
+    skills = "disabled";
+    await click("Check again");
+    expect(button("Remove skills")).toBeDefined();
   });
 
   test("a failed check is shown, and gone after one that works", async () => {

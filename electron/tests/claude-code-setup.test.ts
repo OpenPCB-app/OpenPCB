@@ -55,14 +55,14 @@ function fakeClaude(entry: Entry | null, platform: NodeJS.Platform = "linux") {
 
 function setup(cli: CliEnv, server: StdioServer | null = LAUNCHER) {
   const recordFile = join(folder, "mcp", "claude-code.json");
-  return { recordFile, api: createClaudeCodeSetup({ cli, server: () => server, recordFile: () => recordFile }) };
+  return { recordFile, api: createClaudeCodeSetup({ cli, server: () => server, recordFile: () => recordFile, skillsDir: () => null }) };
 }
 
 describe("connecting Claude Code", () => {
   test("connect, see it, connect again, disconnect", async () => {
     const { state, cli } = fakeClaude(null);
     const { api, recordFile } = setup(cli);
-    expect(await api.status()).toEqual({ cliPath: "/fake/bin/claude", cliVersion: "2.1.357", connection: "none", removalAdvice: null });
+    expect(await api.status()).toEqual({ cliPath: "/fake/bin/claude", cliVersion: "2.1.357", connection: "none", removalAdvice: null, skills: "unknown" });
     const connected = await api.connect();
     expect(connected).toMatchObject({ ok: true, details: expect.stringContaining("$ claude mcp add") });
     expect(state.entry).toEqual({ scope: USER, server: LAUNCHER });
@@ -188,7 +188,7 @@ describe("connecting Claude Code", () => {
   test("without Claude Code or without a path to start, it says so", async () => {
     const { cli } = fakeClaude(null);
     const missing = setup({ ...cli, exists: () => false }).api;
-    expect(await missing.status()).toEqual({ cliPath: null, cliVersion: null, connection: "unknown", removalAdvice: null });
+    expect(await missing.status()).toEqual({ cliPath: null, cliVersion: null, connection: "unknown", removalAdvice: null, skills: "unknown" });
     expect(await missing.connect()).toMatchObject({ ok: false, message: expect.stringContaining("not found") });
     expect(await setup(cli, null).api.connect()).toMatchObject({ ok: false, message: expect.stringContaining("cannot be connected") });
   });
@@ -308,9 +308,11 @@ describe("who may ask", () => {
     const answer = { ok: true, message: "", details: "" };
     registerMcpSetupIpc({ handle: (channel, listener) => { handlers.set(channel, listener); } }, trust,
       () => { calls.push("config"); return { snippets: [], canConnect: true, notice: null, url: null, token: "secret" }; },
-      { status: async () => { calls.push("status"); return { cliPath: null, cliVersion: null, connection: "none", removalAdvice: null }; },
-        connect: async () => { calls.push("connect"); return answer; }, disconnect: async () => { calls.push("disconnect"); return answer; } });
-    expect([...handlers.keys()]).toEqual(["mcp:config", "mcp:claude-code:status", "mcp:claude-code:connect", "mcp:claude-code:disconnect"]);
+      { status: async () => { calls.push("status"); return { cliPath: null, cliVersion: null, connection: "none", removalAdvice: null, skills: "none" }; },
+        connect: async () => { calls.push("connect"); return answer; }, disconnect: async () => { calls.push("disconnect"); return answer; },
+        addSkills: async () => { calls.push("add-skills"); return answer; }, removeSkills: async () => { calls.push("remove-skills"); return answer; } });
+    expect([...handlers.keys()]).toEqual(["mcp:config", "mcp:claude-code:status", "mcp:claude-code:connect", "mcp:claude-code:disconnect",
+      "mcp:claude-code:add-skills", "mcp:claude-code:remove-skills"]);
     const strangers: CredentialSender[] = [
       { sender: { ...sender }, senderFrame: frame },
       { sender, senderFrame: { url: frame.url } },
@@ -324,6 +326,6 @@ describe("who may ask", () => {
     expect(calls).toEqual([]);
     frame.url = "http://127.0.0.1:1420/";
     for (const handler of handlers.values()) await handler({ sender, senderFrame: frame });
-    expect(calls).toEqual(["config", "status", "connect", "disconnect"]);
+    expect(calls).toEqual(["config", "status", "connect", "disconnect", "add-skills", "remove-skills"]);
   });
 });

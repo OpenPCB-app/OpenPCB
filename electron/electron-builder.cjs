@@ -114,6 +114,9 @@ module.exports = {
       to: "keys",
       filter: ["*.pub"],
     },
+    // Skills for Claude Code, copied to the data folder on launch
+    // (src/main/claude-code-skills.ts).
+    { from: "resources/claude-plugin", to: "claude-plugin" },
     // stdio MCP bridge. The app copies it to its data folder on launch and
     // writes the launcher that MCP clients start there (src/main/mcp-launcher.ts).
     {

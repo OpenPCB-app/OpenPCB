@@ -379,6 +379,11 @@ which owns the registry, `ContextResolver`, proposals and the write policy.
   (`claude-code-setup.ts`), behind the trusted-sender check. It replaces or removes a registration
   only when that is exactly what the app would register now, or what it recorded in
   `<APP_DATA_DIR>/mcp/claude-code.json`; any other server named `openpcb` belongs to the user.
+- **Skills for Claude Code** (`electron/resources/claude-plugin/`) are a plugin in a local
+  marketplace, copied to `<APP_DATA_DIR>/mcp/claude-plugin` on launch; Claude Code reads it from
+  there, so an app update needs no reinstall. Settings adds and removes it (`claude-code-skills.ts`)
+  apart from the connection. A skill may name only tools in the MCP catalog and must quote UI labels
+  and bridge messages as they are; `electron/tests/claude-code-skills.test.ts` checks both.
 - **The shim owns its MCP session with the app** (`upstream.ts`), because the app drops sessions on
   restart, on every settings change and after 30 idle minutes. It answers `initialize` itself, so
   clients register it while the app is closed; pings to notice changes and sends `list_changed`; and

@@ -28,12 +28,22 @@ export interface McpSetupConfig {
  */
 export type ClaudeCodeConnection = "none" | "connected" | "outdated" | "foreign" | "unknown";
 
+/**
+ * This app's skills in Claude Code.
+ *
+ * - `disabled`: installed, but the user switched them off in Claude Code.
+ * - `foreign`: Claude Code takes them from the folder of another copy of OpenPCB.
+ * - `unknown`: the `claude` command cannot tell, for example because it is too old.
+ */
+export type ClaudeCodeSkills = "none" | "installed" | "disabled" | "foreign" | "unknown";
+
 export interface ClaudeCodeStatus {
   cliPath: string | null;
   cliVersion: string | null;
   connection: ClaudeCodeConnection;
   /** For `foreign`: how the user can remove that entry, to follow "first". */
   removalAdvice: string | null;
+  skills: ClaudeCodeSkills;
 }
 
 export interface ClaudeCodeActionResult {
@@ -47,4 +57,6 @@ export interface RendererClaudeCode {
   status(): Promise<ClaudeCodeStatus>;
   connect(): Promise<ClaudeCodeActionResult>;
   disconnect(): Promise<ClaudeCodeActionResult>;
+  addSkills(): Promise<ClaudeCodeActionResult>;
+  removeSkills(): Promise<ClaudeCodeActionResult>;
 }

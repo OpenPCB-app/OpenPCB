@@ -15,6 +15,7 @@ import type {
   RendererClaudeCode,
 } from "../../../src/core/contracts/app/mcp-setup.js";
 import { locateClaude, runClaude, type Claude, type CliEnv, type RunResult } from "./claude-code-cli.js";
+import { addSkills, inspectSkills, removeSkills } from "./claude-code-skills.js";
 import { claudeAddArgs, MCP_SERVER_NAME, type StdioServer } from "./mcp-launcher-content.js";
 
 const NO_CLI =
@@ -97,6 +98,8 @@ export function createClaudeCodeSetup(options: {
   server: () => StdioServer | null;
   /** Remembers the last registered entry, to recognise it after the app has moved. */
   recordFile: () => string;
+  /** The folder with this app's skills; null when there is none. */
+  skillsDir: () => string | null;
 }): RendererClaudeCode {
   const { cli } = options;
 
@@ -113,6 +116,8 @@ export function createClaudeCodeSetup(options: {
     return {
       async run(claude: Claude, args: string[]): Promise<RunResult> {
         const result = await runClaude(claude.env, claude.path, args);
+        // A list that worked says nothing here, and names everything else the user has installed.
+        if (args.includes("--json") && result.code === 0) return result;
         lines.push(`$ claude ${args.join(" ")}\n${result.output.slice(0, 2_000)}`);
         return result;
       },
@@ -147,15 +152,27 @@ export function createClaudeCodeSetup(options: {
     return `Claude Code already has a server named "${MCP_SERVER_NAME}" that this app did not add (${scope}).${runsWhat}${advice ? ` To use this app instead, ${advice}` : ""}`;
   }
 
+  const changeSkills = (change: typeof addSkills) => () =>
+    inTurn(async () => {
+      const { run, done } = recorder();
+      const claude = await locateClaude(cli);
+      return claude ? done(...(await change(run, claude, options.skillsDir()))) : done(false, "Claude Code was not found. Install it and check again.");
+    });
+
   return {
+    addSkills: changeSkills(addSkills),
+    removeSkills: changeSkills(removeSkills),
+
     status: () =>
       inTurn(async () => {
-        const { claude, connection, foreign } = await inspect(recorder().run);
+        const { run } = recorder();
+        const { claude, connection, foreign } = await inspect(run);
         return {
           cliPath: claude?.path ?? null,
           cliVersion: claude?.version ?? null,
           connection,
           removalAdvice: foreign && removalAdvice(foreign),
+          skills: claude ? (await inspectSkills(run, claude, options.skillsDir())).skills : "unknown",
         };
       }),
 

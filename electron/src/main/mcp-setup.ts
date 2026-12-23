@@ -5,6 +5,7 @@ import type { McpSetupConfig } from "../../../src/core/contracts/app/mcp-setup.j
 import { isFeatureEnabled } from "../../../src/core/contracts/feature-flags/backend";
 import { defaultCliEnv } from "./claude-code-cli.js";
 import { createClaudeCodeSetup } from "./claude-code-setup.js";
+import { installSkills } from "./claude-code-skills.js";
 import { log as electronLog } from "./logger.js";
 import { installMcpLauncher, type InstalledLauncher } from "./mcp-launcher.js";
 import { launcherPlatform, locationNotice, mcpSnippets } from "./mcp-launcher-content.js";
@@ -14,6 +15,7 @@ const log = electronLog.scope("mcp");
 
 let dataDir: string | null = null;
 let launcher: InstalledLauncher | null = null;
+let skillsDir: string | null = null;
 
 /** Runs on every launch, so that a client's config still works after the app has moved. */
 export function prepareMcpSetup(appDataDir: string): void {
@@ -35,6 +37,16 @@ export function prepareMcpSetup(appDataDir: string): void {
     // Not fatal: only the connection of MCP clients depends on it.
     log.warn(`Failed to install the MCP launcher (bridge present: ${existsSync(bundledShim)}): ${String(error)}`);
   }
+  const bundledSkills = app.isPackaged
+    ? join(process.resourcesPath, "claude-plugin")
+    : join(app.getAppPath(), "resources", "claude-plugin");
+  // Known even when the update fails: an older copy there still works and can be removed.
+  skillsDir = join(appDataDir, "mcp", "claude-plugin");
+  try {
+    installSkills(bundledSkills, skillsDir);
+  } catch (error) {
+    log.warn(`Failed to install the Claude Code skills: ${String(error)}`);
+  }
 }
 
 export function mcpSetupConfig(backendUrl: string | null): McpSetupConfig {
@@ -54,4 +66,5 @@ export const claudeCodeSetup = createClaudeCodeSetup({
   cli: defaultCliEnv(),
   server: () => launcher?.server ?? null,
   recordFile: () => join(dataDir ?? app.getPath("userData"), "mcp", "claude-code.json"),
+  skillsDir: () => skillsDir,
 });

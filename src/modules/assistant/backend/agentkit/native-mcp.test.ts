@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SqliteAssistantStore } from "agentkit/adapters-sqlite";
 import type { AiToolResult } from "agentkit/contracts";
 import * as McpFramework from "agentkit/mcp-server";
@@ -16,6 +19,8 @@ import { setActiveDesignId } from "../../../designer/backend/active-design";
 import { createDesignerStore } from "../../../designer/backend/store";
 import { NotFoundError } from "../../../../core/contracts/errors";
 import { createModuleDb } from "../../../../core/backend/db/module-db-factory";
+import { importOpclib } from "../../../library/backend/sync/opclib-importer";
+import { readOpclibFromPath } from "../../../library/backend/sync/opclib-reader";
 
 const TOKEN = "native-mcp-test-token";
 let domain: ParityDomain;
@@ -126,6 +131,8 @@ async function deleteDesign(target: string) {
   await createDesignerStore({ ...domain.ctx, moduleId: "designer", db: createModuleDb("designer") }).deleteDesign(target);
 }
 
+const BUILD_SKILL = new URL("../../../../../electron/resources/claude-plugin/openpcb/skills/build-circuit/SKILL.md", import.meta.url);
+
 describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
   test("25 exact tools, original resources and prompts; no provider, task or inference surface", async () => {
     const inference = await watchInference();
@@ -188,6 +195,67 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     expect((await disconnect(session)).status).toBe(200);
     expect(await applier.getOutcome(`native:${proposalId}`)).toEqual(outcome);
     inference.assertNone();
+  });
+
+  test("the build-circuit skill for Claude Code works as written, within the limits it states", async () => {
+    const skill = readFileSync(BUILD_SKILL, "utf8");
+    const limits = (skill.match(/at most (\d+) (?:parts|wires)/g) ?? []).map((text) => Number(/\d+/.exec(text)![0]));
+    expect(limits).toHaveLength(2);
+    const [maxParts, maxWires] = limits as [number, number];
+    const example = JSON.parse(/```json\n([\s\S]*?)```/.exec(skill)![1]!) as Array<{ source: string; target: string | { net: string } }>;
+    const session = await initialize();
+    const created = await call(session, "designer_create_design", { name: "Skill", action_id: /`(create_\w+)`/.exec(skill)![1] });
+    const target = String(created.data.designId);
+    await call(session, "designer_use_design", { designId: target });
+    const place = (key: string, count: number) => call(session, "designer_propose_schematic_edits", { action_id: `place_${key}_${target}`,
+      title: "Parts", summary: "Parts", parts: Array.from({ length: count }, (_, index) =>
+        ({ componentId: domain.componentId, positionNm: { x: (index % 5) * 76_200_000, y: Math.floor(index / 5) * 76_200_000 } })) });
+
+    expect((await place("all", maxParts)).data.status).toBe("ok");
+    const { parts } = await snapshot(target);
+    expect(parts).toHaveLength(maxParts);
+    // The example names R1 and D1; the parts here have references of their own.
+    const own: Record<string, string> = { R1: parts[0]!.reference, D1: parts[1]!.reference };
+    const reference = (pin: string) => pin.replace(/^\w+/, (name) => own[name] ?? name);
+    const wire = (key: string, wires: unknown[]) => call(session, "designer_propose_schematic_wires",
+      { action_id: `wire_${key}_${target}`, title: "Wires", summary: "Wires", wires });
+    const wired = await wire("all", example.map(({ source, target: to }) =>
+      ({ source: reference(source), target: typeof to === "string" ? reference(to) : to })));
+    expect(wired.data.status).toBe("ok");
+    const erc = await call(session, "designer_run_erc");
+    expect((erc.data.violations as Array<{ code: string }>).map((item) => item.code).filter((code) => /PORT|LABEL/.test(code))).toEqual([]);
+
+    // One more than the skill allows is cut and waits for the user.
+    expect((await place("over", maxParts + 1)).data.status).toBe("pending");
+    expect((await wire("over", Array.from({ length: maxWires + 1 }, () => ({ source: `${parts[2]!.reference}.1`, target: { net: "GND" } })))).data.status).toBe("pending");
+  });
+
+  // Wiring can join nets while the tool says "ok" and ERC stays silent, so this compares the pins of every net.
+  test("a 555 circuit built the way the build-circuit skill says has exactly the intended nets", async () => {
+    const skill = readFileSync(BUILD_SKILL, "utf8");
+    const spacing = Number(/(\d+) apart in x and y, with five parts to a row/.exec(skill)![1]);
+    const folder = fileURLToPath(new URL("../../../../../resources/core-library", import.meta.url));
+    const library = await readOpclibFromPath(join(folder, readdirSync(folder).find((name) => name.endsWith(".opclib"))!));
+    await importOpclib({ ...domain.ctx, moduleId: "library", db: createModuleDb("library") }, library, { installOrigin: "bundled" });
+    const [timer, header, resistor, led, capacitor] = ["ic.ne555-soic-8", "connector.pin-header-1x02-2-54mm",
+      "passive.resistor", "opto.led", "passive.capacitor"].map((id) => `openpcb.core.${id}`);
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const placed = await call(session, "designer_propose_schematic_edits", { action_id: `place_555_${designId}`, title: "Parts", summary: "Parts",
+      parts: [timer, header, resistor, resistor, resistor, led, capacitor, capacitor, capacitor].map((componentId, index) =>
+        ({ componentId, positionNm: { x: (index % 5) * spacing, y: Math.floor(index / 5) * spacing } })) });
+    expect(placed.data.status).toBe("ok");
+    const nets: Record<string, string[]> = {
+      "+5V": ["J1.1", "U1.8", "U1.4", "R1.1", "C3.1"], GND: ["J1.2", "U1.1", "C1.2", "C2.2", "D1.1", "C3.2"],
+      DIS: ["R1.2", "U1.7", "R2.1"], THR: ["R2.2", "U1.6", "U1.2", "C1.1"], CV: ["U1.5", "C2.1"], OUT: ["U1.3", "R3.1"], LED_A: ["R3.2", "D1.2"],
+    };
+    const wired = await call(session, "designer_propose_schematic_wires", { action_id: `wire_555_${designId}`, title: "Wires", summary: "Wires",
+      wires: Object.entries(nets).flatMap(([net, pins]) => pins.map((source) => ({ source, target: { net } }))) });
+    expect(wired.data.status).toBe("ok");
+    const { parts, nets: built } = await snapshot();
+    const names = new Map(parts.flatMap((part) => part.pins.map((pin) => [pin.id, `${part.reference}.${pin.number}`] as const)));
+    expect(Object.fromEntries(built.map((net) => [net.name, net.pinIds.flatMap((id) => names.get(id) ?? []).sort()])))
+      .toEqual(Object.fromEntries(Object.entries(nets).map(([net, pins]) => [net, [...pins].sort()])));
   });
 
   test("revoking live MCP writes after first receipt prevents every later command unit", async () => {
