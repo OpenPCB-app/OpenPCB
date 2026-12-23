@@ -1,0 +1,3 @@
+import { test } from "bun:test"; import { start, build, LED } from "./lib";
+test("led", async () => { const dom = await start(); for (let k = 0; k < 6; k++) { const b = await build(dom, "led", LED); const before = b.nets(); const r = await b.run({ type: "auto_arrange_schematic" });
+  console.log("@@", k, r.ok, "before", before, "after", b.nets()); if (k === 0 || JSON.stringify(before) !== JSON.stringify(b.nets())) console.log("@@ wires", JSON.stringify(b.P().wires.map((w: any) => [b.nm(w.sourcePinId), b.nm(w.targetPinId), w.routeStatus, w.pointsNm.map((p: any) => [p.x / 1e6, p.y / 1e6])])), JSON.stringify(b.P().parts.map((p: any) => [p.reference, p.pins.map((q: any) => [q.number, q.worldPositionNm.x / 1e6, q.worldPositionNm.y / 1e6])]))); } await dom.close(); }, 60000);
