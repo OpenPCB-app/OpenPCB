@@ -16,6 +16,8 @@ import { createNativeMcpEndpoint } from "../../../modules/assistant/backend/agen
 import { NativeMcpActors } from "../../../modules/assistant/backend/agentkit/native-mcp-actors";
 import { createNativeMcpProposalApplier } from "../../../modules/assistant/backend/agentkit/native-mcp-applier";
 import { setActiveDesignId } from "../../../modules/designer/backend/active-design";
+import { createDesignerStore } from "../../../modules/designer/backend/store";
+import { createModuleDb } from "../db/module-db-factory";
 import { isolatedDomain, type ParityDomain } from "./fixtures/assistant-parity/domain";
 
 let domain: ParityDomain;
@@ -108,7 +110,25 @@ test("without a pin, a write after a settings change is refused instead of follo
   const refused = await call("designer_place_components", place("unpinned_again", worked));
   expect(refused.isError).toBe(true);
   expect(refused.text).toContain("Choose the design again");
+  // The app reports a search without a match as a success, and reads "" as "no design named".
+  expect((await call("designer_resolve_design", { query: "zzzz nothing" })).isError).toBe(false);
+  for (const designId of [undefined, ""]) {
+    expect((await call("designer_place_components", { ...place("still_unpinned", worked), designId })).text).toContain("Choose the design again");
+  }
   expect([await partsOf(worked), await partsOf(shown)]).toEqual([1, 0]);
+});
+
+test("a pin whose design is gone stays lost, even after work on another design", async () => {
+  const pinned = (await domain.designer.createDesign({ name: "Pinned" })).id;
+  const other = (await domain.designer.createDesign({ name: "Other" })).id;
+  await call("designer_use_design", { designId: pinned });
+  await createDesignerStore({ ...domain.ctx, moduleId: "designer", db: createModuleDb("designer") }).deleteDesign(pinned);
+  await stopApp();
+  launchApp();
+  setActiveDesignId(other);
+  expect((await call("designer_run_erc", { designId: other })).isError).toBe(false);
+  expect((await call("designer_place_components", place("lost_pin", other))).text).toContain("Choose the design again");
+  expect(await partsOf(other)).toBe(0);
 });
 
 test("switching writes off reaches the client, and status checks create no chats", async () => {

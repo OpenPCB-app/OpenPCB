@@ -6,6 +6,7 @@ import { createMcpServerHandler, type McpServerHandler, type McpToolSource } fro
 import { McpBridge, type BridgeOptions } from "../src/mcp-shim/bridge";
 import { BRIDGE_INSTRUCTIONS, OFFLINE_NOTICE } from "../src/mcp-shim/instructions";
 import { defaultDiscoveryEnv, discoverPortfile, PORTFILE_NAME, SUPPORTED_PORTFILE_VERSION } from "../src/mcp-shim/portfile";
+import { LineReader } from "../src/mcp-shim/stdio";
 import { readJsonRpcSse, type JsonRpcMessage } from "../src/mcp-shim/sse";
 
 const TOKEN_A = "bridge-test-token-a";
@@ -64,7 +65,7 @@ class FakeApp {
         inputSchema: { type: "object", properties: design ? { designId: { type: ["string", "null"] } } : {} } },
     });
     const entries = [definition("designer_list_designs", "read", false), definition("designer_run_erc", "read", true),
-      definition("designer_use_design", "read", true), definition("designer_create_design", "write", false),
+      definition("designer_use_design", "read", true), definition("designer_resolve_design", "read", false), definition("designer_create_design", "write", false),
       definition("compile_circuit", "write", true)];
     const source = {
       catalog: { listTools: async () => entries },
@@ -312,6 +313,125 @@ describe("the session with the app", () => {
   });
 });
 
+describe("a slow or full app", () => {
+  /** Holds back every request, or refuses it for lack of capacity, until told otherwise. */
+  function obstructed(mode: "hang" | "full") {
+    const control = { on: true };
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      if (!control.on) return fetch(url, init);
+      if (mode === "full") return new Response("{}", { status: 503, headers: { "retry-after": "5" } });
+      return new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as unknown as typeof fetch;
+    return { control, fetchImpl };
+  }
+
+  for (const mode of ["hang", "full"] as const) {
+    test(`${mode}: initialize does not wait for it, and its recovery is announced`, async () => {
+      launch();
+      const { control, fetchImpl } = obstructed(mode);
+      const client = connect({ fetchImpl, initializeWaitMs: 20, requestTimeoutMs: 1_200 });
+      const started = performance.now();
+      expect((await client.open()).instructions).toStartWith(OFFLINE_NOTICE);
+      expect(performance.now() - started).toBeLessThan(800);
+      if (mode === "full") {
+        expect((await client.request("tools/list")).error?.message).toContain("too many");
+        await client.bridge.tick();
+        expect(await client.changes()).toBe(0);
+      }
+      control.on = false;
+      if (mode === "hang") await Bun.sleep(1_300);
+      await client.bridge.tick();
+      expect(await client.changes()).toBe(1);
+      expect(await client.toolNames()).toContain("compile_circuit");
+    }, 10_000);
+  }
+
+  test("an app at capacity keeps the session it already gave us", async () => {
+    const app = launch();
+    const { control, fetchImpl } = obstructed("full");
+    control.on = false;
+    const client = connect({ fetchImpl });
+    await client.open();
+    control.on = true;
+    await client.bridge.tick();
+    control.on = false;
+    await client.toolNames();
+    expect(await client.changes()).toBe(0);
+    expect(app.sessions).toBe(1);
+  });
+
+  test("a request can be cancelled while the session is still being opened", async () => {
+    launch();
+    const { fetchImpl } = obstructed("hang");
+    const client = connect({ fetchImpl });
+    const started = performance.now();
+    const pending = client.bridge.handleClientMessage({ jsonrpc: "2.0", id: 5, method: "tools/list" });
+    await client.bridge.handleClientMessage({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 5 } });
+    await pending;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(client.sent).toEqual([]);
+  });
+
+  test("a status check that answers late does not undo a newer session", async () => {
+    const app = launch();
+    let release: ((response: Response) => void) | null = null;
+    const client = connect({ fetchImpl: ((url: string, init?: RequestInit) => String(init?.body).includes('"ping"')
+      ? new Promise<Response>((done) => { release = done; }) : fetch(url, init)) as unknown as typeof fetch });
+    await client.open();
+    const tick = client.bridge.tick();
+    while (!release) await Bun.sleep(1);
+    await app.change({});
+    await client.toolNames();
+    const announced = await client.changes();
+    (release as (response: Response) => void)(new Response("{}", { status: 503 }));
+    await tick;
+    await client.toolNames();
+    expect(await client.changes()).toBe(announced);
+    expect(app.sessions).toBe(2);
+  });
+
+  test("closing while a session is being opened ends that session, and a hung app does not hold up the exit", async () => {
+    const app = launch();
+    const client = connect();
+    const opening = client.bridge.handleClientMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    await client.bridge.close();
+    await opening;
+    expect(app.sessions).toBe(app.closedSessions);
+    const { control, fetchImpl } = obstructed("hang");
+    control.on = false;
+    const hung = connect({ fetchImpl });
+    await hung.open();
+    control.on = true;
+    const started = performance.now();
+    await hung.bridge.close();
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+});
+
+describe("stdin framing", () => {
+  const read = (...chunks: string[]) => {
+    const messages: JsonRpcMessage[] = [];
+    const answers: JsonRpcMessage[] = [];
+    const reader = new LineReader((message) => messages.push(message), (answer) => answers.push(answer));
+    for (const chunk of chunks) reader.push(chunk);
+    return { ids: messages.map((message) => message.id), answers };
+  };
+
+  test("messages may be split, joined, batched and end in CRLF", () => {
+    const one = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+    const two = '{"jsonrpc":"2.0","id":"b","method":"ping","params":{}}';
+    expect(read(one.slice(0, 9), `${one.slice(9)}\r\n${two}`, "\n")).toEqual({ ids: [1, "b"], answers: [] });
+    expect(read(`[${one},${two}]\n\n`)).toEqual({ ids: [1, "b"], answers: [] });
+  });
+
+  test("what is not a request is refused with the id it carried", () => {
+    const { ids, answers } = read('{"jsonrpc":"2.0","id":7,"method":"tools/list","params":null}\n', "{broken\n", "null\n", "[]\n",
+      '{"jsonrpc":"2.0","id":null,"method":"ping"}\n', '{"jsonrpc":"2.0","id":8,"result":{}}\n');
+    expect(ids).toEqual([]);
+    expect(answers.map((answer) => [answer.id, answer.error?.code])).toEqual([[7, -32600], [null, -32700], [null, -32600], [null, -32600], [null, -32600]]);
+  });
+});
+
 describe("design safety", () => {
   test("a call the app may have started is reported, never sent again", async () => {
     const app = launch();
@@ -364,8 +484,81 @@ describe("design safety", () => {
     expect(refused.text).toContain("Choose the design again");
     expect(app.calls).toHaveLength(1);
     expect((await client.call("designer_list_designs")).isError).toBe(false);
+    // Naming a design in one call is not a choice for the calls that follow.
     expect((await client.call("compile_circuit", { designId: "A" })).isError).toBe(false);
+    expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+    expect((await client.call("compile_circuit", { designId: "" })).text).toContain("Choose the design again");
+    await client.call("designer_resolve_design", { query: "no match" });
+    expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+    await client.call("designer_use_design", { designId: "A" });
     expect((await client.call("compile_circuit")).isError).toBe(false);
+  });
+
+  test("a first call that was interrupted, timed out or failed still counts as work on a design", async () => {
+    for (const fault of ["cut", "timeout", "failed"] as const) {
+      const app = launch();
+      let faulty = false;
+      const client = connect({ callTimeoutMs: 60, fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (!faulty || !String(init?.body).includes("tools/call")) return fetch(url, init);
+        if (fault === "cut") throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+        return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)));
+      }) as unknown as typeof fetch });
+      await client.open();
+      await client.toolNames();
+      faulty = fault !== "failed";
+      expect((await client.call("designer_run_erc", { designId: fault === "failed" ? "deleted" : "A" })).isError).toBe(true);
+      faulty = false;
+      await app.change({});
+      expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+    }
+  });
+
+  test("a call answered by a session that is already gone does not count as a choice", async () => {
+    const app = launch();
+    const client = connect();
+    await client.open();
+    await client.toolNames();
+    let release = () => {};
+    app.gate = new Promise((done) => { release = done; });
+    const pending = client.call("designer_use_design", { designId: "B" });
+    while (app.calls.length === 0) await Bun.sleep(5);
+    // The old app still answers while a new one has taken over the portfile.
+    launch(TOKEN_B);
+    await client.toolNames();
+    release();
+    expect((await pending).isError).toBe(false);
+    expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+  });
+
+  test("clearing the pin is a choice, and the old pin does not come back", async () => {
+    const app = launch();
+    const client = connect();
+    await client.open();
+    await client.toolNames();
+    await client.call("designer_use_design", { designId: "A" });
+    await client.call("designer_use_design", { designId: null });
+    expect((await client.call("compile_circuit")).isError).toBe(false);
+    await app.change({});
+    expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+    await client.call("designer_use_design", { designId: null });
+    expect((await client.call("compile_circuit")).isError).toBe(false);
+  });
+
+  test("a call that was provably not executed is sent once more", async () => {
+    const app = launch();
+    let fault: "refused" | "unauthorized" | null = null;
+    const client = connect({ fetchImpl: (async (url: string, init?: RequestInit) => {
+      const now = String(init?.body).includes("tools/call") ? fault : null;
+      if (now) fault = null;
+      if (now === "refused") throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+      return now === "unauthorized" ? new Response(null, { status: 401 }) : fetch(url, init);
+    }) as unknown as typeof fetch });
+    await client.open();
+    for (const next of ["refused", "unauthorized"] as const) {
+      fault = next;
+      expect((await client.call("designer_list_designs")).isError).toBe(false);
+    }
+    expect(app.calls).toHaveLength(2);
   });
 
   test("a pinned design that was deleted meanwhile is not replaced by another", async () => {
@@ -406,6 +599,19 @@ describe("design safety", () => {
     while (app.calls.length < 2) await Bun.sleep(5);
     await app.change({});
     expect((await pending).isError).toBe(true);
+    release();
+    app.gate = null;
+    expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
+  });
+
+  test("a choice of design that timed out leaves no design chosen", async () => {
+    const app = launch();
+    const client = connect({ callTimeoutMs: 50 });
+    await client.open();
+    await client.toolNames();
+    let release = () => {};
+    app.gate = new Promise((done) => { release = done; });
+    expect((await client.call("designer_use_design", { designId: "B" })).isError).toBe(true);
     release();
     app.gate = null;
     expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
@@ -489,6 +695,8 @@ describe("discovery", () => {
     announce(1, TOKEN_A, { version: SUPPORTED_PORTFILE_VERSION + 1 });
     expect(find()).toMatchObject({ ok: false, reason: "incompatible" });
     writeFileSync(portfilePath(), '{"version":1,"url":"http://127');
+    expect(find()).toMatchObject({ ok: false, reason: "not-running" });
+    writeFileSync(portfilePath(), "null");
     expect(find()).toMatchObject({ ok: false, reason: "not-running" });
   });
 });

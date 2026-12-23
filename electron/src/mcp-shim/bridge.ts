@@ -7,10 +7,10 @@
  * request gets exactly one answer, except one that the client cancelled.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BRIDGE_INSTRUCTIONS, OFFLINE_NOTICE } from "./instructions";
-import { cacheDir, type DiscoveryEnv } from "./portfile";
+import { candidatePaths, type DiscoveryEnv } from "./portfile";
 import type { JsonRpcMessage } from "./sse";
 import { Upstream, UpstreamError } from "./upstream";
 
@@ -42,6 +42,7 @@ export interface BridgeOptions {
   fetchImpl?: typeof fetch;
   callTimeoutMs?: number;
   requestTimeoutMs?: number;
+  initializeWaitMs?: number;
   log?: (message: string) => void;
 }
 
@@ -141,9 +142,10 @@ export class McpBridge {
     let server: { name?: string; version?: string } | null = null;
     let offline = false;
     try {
-      server = await this.upstream.connect(AbortSignal.timeout(INITIALIZE_WAIT_MS));
+      server = await this.upstream.connect(AbortSignal.timeout(this.options.initializeWaitMs ?? INITIALIZE_WAIT_MS));
     } catch (error) {
       offline = true;
+      this.upstream.announceRecovery();
       this.options.log?.(`OpenPCB is not reachable yet: ${messageOf(error)}`);
     }
     return {
@@ -194,6 +196,7 @@ export class McpBridge {
   private fallback(message: JsonRpcMessage & { id: string | number }, error: unknown): JsonRpcMessage {
     const text = error instanceof UpstreamError ? error.message : `OpenPCB bridge error: ${messageOf(error)}`;
     if (message.method === "tools/call") return toolFailure(message.id, text);
+    if (message.method === "tools/list") this.upstream.announceRecovery();
     const offline = error instanceof UpstreamError && ["not-running", "incompatible", "disabled"].includes(error.kind);
     if (offline && message.method === "tools/list") {
       return { jsonrpc: "2.0", id: message.id, result: this.tools ?? { tools: [] } };
@@ -225,36 +228,36 @@ export class McpBridge {
     return tool ? Boolean(tool.inputSchema?.properties?.designId) : !/^(designer_list_designs$|library_)/.test(name);
   }
 
-  private cachePath(): string | null {
-    const directory = cacheDir(this.options.discovery, this.upstream.portfilePath);
-    return directory ? join(directory, TOOLS_CACHE_FILE) : null;
-  }
-
   private readToolsCache(): ToolList | null {
-    const path = this.cachePath();
-    if (!path) return null;
-    try {
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as ToolList;
-      return Array.isArray(parsed.tools) ? parsed : null;
-    } catch {
-      return null;
+    for (const portfile of candidatePaths(this.options.discovery)) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(dirname(portfile), TOOLS_CACHE_FILE), "utf8")) as ToolList;
+        if (Array.isArray(parsed.tools)) return parsed;
+      } catch {
+        // No usable list there.
+      }
     }
+    return null;
   }
 
   private rememberTools(list: ToolList): void {
     if (!Array.isArray(list.tools)) return;
     this.tools = list;
-    const path = this.cachePath();
-    if (!path) return;
+    const portfile = this.upstream.portfilePath;
+    if (!portfile) return;
+    const path = join(dirname(portfile), TOOLS_CACHE_FILE);
     const temporary = `${path}.${process.pid}.tmp`;
     try {
-      mkdirSync(dirname(path), { recursive: true });
       writeFileSync(temporary, JSON.stringify(list), { encoding: "utf8", mode: 0o600 });
       chmodSync(temporary, 0o600);
       renameSync(temporary, path);
     } catch (error) {
-      rmSync(temporary, { force: true });
       this.options.log?.(`could not store the tool list: ${messageOf(error)}`);
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // Locked by another program: a stale temporary file does no harm.
+      }
     }
   }
 }

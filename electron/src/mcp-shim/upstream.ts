@@ -10,9 +10,9 @@
  *
  * - A tool call that may have reached the app is never sent again. Only a
  *   refused connection or a refused session (401/404) proves that it did not.
- * - After a session is lost, a call that names no design is refused unless the
- *   pin could be restored. A new session would otherwise follow whatever design
- *   the UI shows, which need not be the one the agent was working on.
+ * - After a session is lost, a call that names no design is refused until the
+ *   pin is restored or the agent chooses again. A new session would otherwise
+ *   follow whatever design the UI shows, which need not be the agent's.
  */
 
 import { discoverPortfile, type DiscoveryEnv, type DiscoveryResult, type Portfile } from "./portfile";
@@ -27,8 +27,9 @@ const PROBE_TIMEOUT_MS = 10_000;
 const CLOSE_TIMEOUT_MS = 1_000;
 
 const PIN_TOOL = "designer_use_design";
-/** They change the session's design, so an older pin must not be restored over them. */
-const REBINDING_TOOLS = new Set(["designer_create_design", "designer_resolve_design"]);
+const CREATE_TOOL = "designer_create_design";
+/** They can change the session's design, so an older pin must not be restored over them. */
+const CHOOSING_TOOLS = new Set([PIN_TOOL, CREATE_TOOL, "designer_resolve_design"]);
 
 export type UpstreamErrorKind =
   | "not-running"
@@ -119,21 +120,24 @@ export class Upstream {
   private discovery: DiscoveryResult | null = null;
   private session: Session | null = null;
   private opening: Promise<Session> | null = null;
+  /** The design to pin again in the next session. */
   private pin: string | null = null;
-  /** The live session has worked on a design, so losing it loses a choice. */
-  private designChosen = false;
-  private designLost = false;
+  /** The live session may be bound to a design, so losing it loses a choice. */
+  private designUsed = false;
+  /** Calls that name no design are refused. */
+  private mustChoose = false;
+  private closed = false;
+  /** The client holds a fallback list and has to hear when the app answers. */
+  private listOutdated = false;
   private state: Availability = "unknown";
   private lastContact = 0;
   private nextId = 0;
   private readonly fetchImpl: typeof fetch;
+  private readonly requestTimeoutMs: number;
 
   constructor(private readonly options: UpstreamOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
-  }
-
-  get availability(): Availability {
-    return this.state;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   }
 
   get portfilePath(): string | null {
@@ -145,16 +149,18 @@ export class Upstream {
     return (await this.ensureSession(signal)).serverInfo;
   }
 
+  /** The client got a fallback instead of the app's lists: announce the app once it answers. */
+  announceRecovery(): void {
+    this.listOutdated = true;
+  }
+
   /** Send one client request and return the app's response to it. */
   async request(message: JsonRpcMessage, options: RequestOptions = {}): Promise<JsonRpcMessage> {
     try {
       return await this.exchange(message, options);
     } catch (error) {
-      const outcomeUnknown = error instanceof UpstreamError && ["interrupted", "timeout", "cancelled"].includes(error.kind);
-      if (outcomeUnknown && message.method === "tools/call" && choosesDesign(callOf(message).name)) {
-        this.pin = null;
-        this.designLost = true;
-      }
+      const unknownOutcome = error instanceof UpstreamError && ["interrupted", "timeout", "cancelled"].includes(error.kind);
+      if (unknownOutcome && message.method === "tools/call" && CHOOSING_TOOLS.has(callOf(message).name)) this.forgetDesign();
       throw error;
     }
   }
@@ -164,11 +170,11 @@ export class Upstream {
     for (let attempt = 0; ; attempt += 1) {
       const last = attempt > 0;
       const session = await this.ensureSession(options.signal);
-      if (isCall) this.assertDesignKnown(message);
+      if (isCall) this.admitCall(message);
       let response: Response;
       try {
         response = await this.post(session, message, options.signal,
-          isCall ? this.options.callTimeoutMs ?? CALL_TIMEOUT_MS : this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
+          isCall ? this.options.callTimeoutMs ?? CALL_TIMEOUT_MS : this.requestTimeoutMs);
       } catch (error) {
         const failure = this.classify(error, options.signal, isCall);
         if (failure.kind === "cancelled" || failure.kind === "timeout") throw failure;
@@ -221,17 +227,22 @@ export class Upstream {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.opening) await Promise.race([this.opening.catch(() => undefined), delay(CLOSE_TIMEOUT_MS)]);
     const session = this.session;
     this.session = null;
-    if (!session) return;
+    if (session) await this.endSession(session);
+  }
+
+  // ─── session ────────────────────────────────────────────────────────
+
+  private async endSession(session: Session): Promise<void> {
     await this.fetchImpl(session.portfile.url, {
       method: "DELETE",
       headers: this.headers(session.portfile, session),
       signal: AbortSignal.timeout(CLOSE_TIMEOUT_MS),
     }).catch(() => undefined);
   }
-
-  // ─── session ────────────────────────────────────────────────────────
 
   private async ensureSession(signal?: AbortSignal): Promise<Session> {
     if (this.refresh() || !this.session) {
@@ -264,7 +275,7 @@ export class Upstream {
       };
       let response: Response;
       try {
-        response = await this.send(portfile, null, message, REQUEST_TIMEOUT_MS);
+        response = await this.send(portfile, null, message, this.requestTimeoutMs);
       } catch (error) {
         const failure = this.classify(error, undefined, false);
         if (attempt === 0 && this.movedFrom(portfile)) continue;
@@ -289,7 +300,12 @@ export class Upstream {
         await this.notify(session, { jsonrpc: "2.0", method: "notifications/initialized" });
         await this.restorePin(session);
       } catch (error) {
+        void this.endSession(session);
         throw this.classify(error, undefined, false);
+      }
+      if (this.closed) {
+        await this.endSession(session);
+        throw new UpstreamError("cancelled", "The bridge is shutting down.");
       }
       this.session = session;
       this.lastContact = Date.now();
@@ -299,48 +315,58 @@ export class Upstream {
   }
 
   private async restorePin(session: Session): Promise<void> {
-    if (!this.pin) return;
+    const pin = this.pin;
+    if (!pin) return;
     const message: JsonRpcMessage = {
       jsonrpc: "2.0",
       id: this.internalId(),
       method: "tools/call",
-      params: { name: PIN_TOOL, arguments: { designId: this.pin } },
+      params: { name: PIN_TOOL, arguments: { designId: pin } },
     };
-    const response = await this.post(session, message, undefined, REQUEST_TIMEOUT_MS);
-    const answer = response.ok ? await this.readAnswer(response, message) : null;
-    if (!succeeded(answer)) {
-      this.pin = null;
-      return;
-    }
-    this.designChosen = true;
-    this.designLost = false;
+    const response = await this.post(session, message, undefined, this.requestTimeoutMs);
+    const restored = succeeded(response.ok ? await this.readAnswer(response, message) : null);
+    this.designUsed = true;
+    // A call on the old session may have changed the choice meanwhile.
+    if (this.pin !== pin) return;
+    if (restored) this.mustChoose = false;
+    else this.pin = null;
   }
 
   private dropSession(session: Session): void {
     if (this.session !== session) return;
     this.session = null;
-    if (this.designChosen) this.designLost = true;
-    this.designChosen = false;
+    if (this.designUsed) this.mustChoose = true;
+    this.designUsed = false;
     this.options.onChange?.();
   }
 
-  private assertDesignKnown(message: JsonRpcMessage): void {
-    if (!this.designLost) return;
-    const { name, args } = callOf(message);
-    if (choosesDesign(name) || typeof args.designId === "string" || !this.options.targetsDesign(name)) return;
-    throw new UpstreamError("session-reset", SESSION_RESET);
+  private forgetDesign(): void {
+    this.pin = null;
+    this.mustChoose = true;
   }
 
+  private admitCall(message: JsonRpcMessage): void {
+    const { name, designId } = callOf(message);
+    const chooses = CHOOSING_TOOLS.has(name);
+    if (!chooses && !this.options.targetsDesign(name)) return;
+    if (this.mustChoose && !chooses && !designId) throw new UpstreamError("session-reset", SESSION_RESET);
+    // Before the call is sent: it can bind the session even if no answer arrives.
+    this.designUsed = true;
+  }
+
+  /**
+   * Only an explicit choice lifts `mustChoose`. A call that names its design does
+   * not, and neither does designer_resolve_design, which succeeds without a match.
+   */
   private noteCall(session: Session, message: JsonRpcMessage, answer: JsonRpcMessage): void {
-    const { name, args } = callOf(message);
-    if (!choosesDesign(name) && !this.options.targetsDesign(name)) return;
-    const ok = succeeded(answer);
-    if (ok && name === PIN_TOOL) this.pin = typeof args.designId === "string" ? args.designId : null;
-    if (ok && REBINDING_TOOLS.has(name)) this.pin = null;
-    // Even a failed call may have bound the session to its design.
-    if (this.session === session) this.designChosen = true;
-    else this.designLost = true;
-    if (ok && this.session === session) this.designLost = false;
+    const { name, designId } = callOf(message);
+    if (!CHOOSING_TOOLS.has(name) || !succeeded(answer)) return;
+    if (this.session !== session) {
+      this.forgetDesign();
+      return;
+    }
+    this.pin = name === PIN_TOOL ? designId : null;
+    if (name === PIN_TOOL || name === CREATE_TOOL) this.mustChoose = false;
   }
 
   // ─── discovery ──────────────────────────────────────────────────────
@@ -372,13 +398,15 @@ export class Upstream {
       response = await this.send(portfile, session,
         { jsonrpc: "2.0", id: this.internalId(), method: "ping" }, PROBE_TIMEOUT_MS);
     } catch (error) {
-      if (neverSent(error)) {
+      if (neverSent(error) && this.session === session && !this.opening && sameEndpoint(this.portfile, portfile)) {
         if (session) this.dropSession(session);
         this.setAvailability("down");
       }
       return;
     }
     await response.body?.cancel().catch(() => undefined);
+    // A request may have opened another session meanwhile: this answer is old news.
+    if (this.session !== session || this.opening || !sameEndpoint(this.portfile, portfile)) return;
     this.lastContact = Date.now();
     if (response.status === 503) {
       if (response.headers.has("retry-after")) return;
@@ -395,7 +423,9 @@ export class Upstream {
   private setAvailability(next: Availability): void {
     const previous = this.state;
     this.state = next;
-    if (previous !== next && previous !== "unknown") this.options.onChange?.();
+    const recovered = next === "up" && this.listOutdated;
+    if (recovered) this.listOutdated = false;
+    if (recovered || (previous !== next && previous !== "unknown")) this.options.onChange?.();
   }
 
   // ─── HTTP ───────────────────────────────────────────────────────────
@@ -431,7 +461,7 @@ export class Upstream {
   }
 
   private async notify(session: Session, message: JsonRpcMessage): Promise<void> {
-    const response = await this.post(session, message, undefined, REQUEST_TIMEOUT_MS);
+    const response = await this.post(session, message, undefined, this.requestTimeoutMs);
     await response.body?.cancel().catch(() => undefined);
   }
 
@@ -507,16 +537,15 @@ function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
-function choosesDesign(tool: string): boolean {
-  return tool === PIN_TOOL || REBINDING_TOOLS.has(tool);
+/** `designId` as the app reads it: an empty string or another type names no design. */
+function callOf(message: JsonRpcMessage): { name: string; designId: string | null } {
+  const args = message.params?.arguments;
+  const designId = args && typeof args === "object" ? (args as Record<string, unknown>).designId : null;
+  return { name: String(message.params?.name ?? ""), designId: typeof designId === "string" && designId ? designId : null };
 }
 
-function callOf(message: JsonRpcMessage): { name: string; args: Record<string, unknown> } {
-  const args = message.params?.arguments;
-  return {
-    name: String(message.params?.name ?? ""),
-    args: args && typeof args === "object" ? (args as Record<string, unknown>) : {},
-  };
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function succeeded(answer: JsonRpcMessage | null): boolean {

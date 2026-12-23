@@ -6,7 +6,7 @@
  * listening (`electron/src/main/mcp-portfile.ts`) and removed on quit.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -37,7 +37,13 @@ export function defaultDiscoveryEnv(): DiscoveryEnv {
     platform: platform(),
     homedir: homedir(),
     processAlive,
-    readFile: (path) => (existsSync(path) ? readFileSync(path, "utf8") : null),
+    readFile: (path) => {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        return null;
+      }
+    },
   };
 }
 
@@ -98,12 +104,13 @@ export function discoverPortfile(env: DiscoveryEnv): DiscoveryResult {
     checked.push(path);
     const raw = env.readFile(path);
     if (raw === null) continue;
-    let parsed: Partial<Portfile>;
+    let parsed: Partial<Portfile> | null;
     try {
-      parsed = JSON.parse(raw) as Partial<Portfile>;
+      parsed = JSON.parse(raw) as Partial<Portfile> | null;
     } catch {
       continue;
     }
+    if (parsed === null || typeof parsed !== "object") continue;
     if (parsed.version !== SUPPORTED_PORTFILE_VERSION) {
       incompatible = `The OpenPCB portfile at ${path} is version ${String(parsed.version)}; this bridge understands ${SUPPORTED_PORTFILE_VERSION}. Update OpenPCB so the bridge and the app match.`;
       continue;
@@ -130,11 +137,4 @@ export function discoverPortfile(env: DiscoveryEnv): DiscoveryResult {
       "OpenPCB is not running. Ask the user to start the OpenPCB app (and enable Settings → Assistant → MCP), then retry.",
     checked,
   };
-}
-
-/** Directory the bridge may keep its cache in (next to the portfile). */
-export function cacheDir(env: DiscoveryEnv, found?: string | null): string | null {
-  if (found) return dirname(found);
-  const first = candidatePaths(env)[0];
-  return first ? dirname(first) : null;
 }

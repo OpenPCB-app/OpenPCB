@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -59,6 +59,14 @@ describe("MCP portfile", () => {
     seed(process.pid, 0o640);
     expect(write()?.token).toBe(portfile.ensureMcpToken());
     expect(mode()).toBe(0o600);
+  });
+
+  test("a rewrite replaces the file, so a reader never sees half of it", () => {
+    write();
+    const before = statSync(filePath()).ino;
+    write();
+    expect(statSync(filePath()).ino).not.toBe(before);
+    expect(readdirSync(directory)).toEqual([portfile.MCP_PORTFILE_NAME]);
   });
 
   test("a portfile owned by another live pid is never overwritten, cleared or removed", () => {

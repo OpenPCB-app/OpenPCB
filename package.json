@@ -83,8 +83,6 @@
   "version": "0.1.1-beta",
   "packageManager": "npm@10.9.2",
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.0.0",
-    "@modelcontextprotocol/server": "^2.0.0",
     "@openpcb/command-pattern": "github:OpenPCB-app/shared#command-pattern-v0.1.0",
     "@openpcb/contracts": "file:vendor/contracts/openpcb-contracts-1.0.0-candidate.0-pending-publication.tgz",
     "@openpcb/kicad-import": "github:OpenPCB-app/shared#kicad-import-v0.1.2",

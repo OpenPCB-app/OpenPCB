@@ -133,8 +133,12 @@ export function writeMcpPortfile(input: {
   } catch (error) {
     // Non-fatal: the app still runs, only the MCP shim loses its discovery
     // path. HTTP clients pointed at the URL directly are unaffected.
-    rmSync(temporaryPath, { force: true });
     log.warn(`Failed to write MCP portfile: ${String(error)}`);
+    try {
+      rmSync(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      log.warn(`Failed to remove ${temporaryPath}: ${String(cleanupError)}`);
+    }
     return null;
   }
 }
