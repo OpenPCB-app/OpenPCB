@@ -357,6 +357,54 @@ describe("real native domain through AgentKit proposal pipeline", () => {
     expect(outcome.failedOps.map((item) => item.error)).toEqual(["Only the first 40 wire operation(s) were included."]);
   });
 
+  test("a wires call over the limit says to send it again in smaller calls, which create every wire", async () => {
+    for (const [name, quantity] of [["a", 20], ["b", 2]] as const)
+      await tool("designer_place_components").execute(context, { ...placeInput(quantity), action_id: `place_${name}_${designId}` });
+    // Two chains through all 22 capacitors: one joins every first pin, the other every second pin.
+    const { parts } = await projection();
+    const wires = [0, 1].flatMap((pin) => parts.slice(1).map((part, index) =>
+      ({ source: { pinId: parts[index]!.pins[pin]!.id }, target: { pinId: part.pins[pin]!.id } })));
+    expect(wires).toHaveLength(42);
+    const wire = (name: string, part: typeof wires) => tool("designer_propose_schematic_wires").execute(context,
+      { designId, action_id: `wire_${name}_${designId}`, title: "Parallel bank", summary: "Connect all capacitors in parallel", wires: part });
+    const cut = await wire("all", wires);
+    expect(cut).toMatchObject({ ok: true, truncated: true, modelData: { status: "pending", appliedCount: 0 } });
+    expect(JSON.stringify(cut.modelData)).toContain("Send the whole request again in smaller calls");
+    // Advice for the model only: it would be wrong on the user's card and in a later outcome.
+    expect((await store.proposals.listByChat(chatId, { status: "pending" }))[0]!.warnings).toEqual(["Only the first 40 wire operation(s) were included."]);
+    expect((await projection()).wires).toHaveLength(0);
+    expect((await wire("first", wires.slice(0, 40))).modelData).toMatchObject({ status: "ok" });
+    expect((await wire("second", wires.slice(40))).modelData).toMatchObject({ status: "ok" });
+    const pairs = (items: Array<{ source: string | null; target: string | null }>) => items.map((item) => `${item.source}>${item.target}`).sort();
+    expect(pairs((await projection()).wires.map((item) => ({ source: item.sourcePinId, target: item.targetPinId }))))
+      .toEqual(pairs(wires.map((item) => ({ source: item.source.pinId, target: item.target.pinId }))));
+  }, 20_000);
+
+  test("a cut deletion says to wait for the user, and the rest can follow the approval", async () => {
+    const labels = await stageCommands(Array.from({ length: 41 }, (_, index) =>
+      ({ type: "upsert_label", text: `N${index}`, positionNm: { x: index * 2_540_000, y: 0 } })));
+    await approve(labels.id);
+    await proposals.apply({ proposalId: labels.id, operationId: `native:${labels.id}` });
+    const remove = async (name: string) => tool("designer_propose_schematic_deletions").execute(context, { designId,
+      action_id: `delete_${name}_${designId}`, title: "Delete labels", summary: "Remove every label",
+      entities: (await projection()).labels.map((label) => ({ entityId: label.id, entityKind: "label" })) });
+    const accept = async (result: { data: unknown }) => {
+      const { proposalId } = result.data as { proposalId: string };
+      await approve(proposalId);
+      return proposals.apply({ proposalId, operationId: `native:${proposalId}`, authorize: (item) => authorizeNativeProposal(item, "desktop") });
+    };
+    const cut = await remove("all");
+    expect(cut.modelData).toMatchObject({ status: "pending", appliedCount: 0 });
+    expect(cut.warnings.join()).toContain("Do not edit this design until the user has decided");
+    expect(cut.warnings.join()).not.toContain("Send the whole request again");
+    expect(await accept(cut)).toMatchObject({ appliedOps: 40 });
+    expect((await projection()).labels).toHaveLength(1);
+    const rest = await remove("rest");
+    expect(rest.warnings).toEqual([]);
+    expect(await accept(rest)).toMatchObject({ status: "applied", appliedOps: 1 });
+    expect((await projection()).labels).toHaveLength(0);
+  });
+
   test("tampered stored envelopes are classified and fingerprinted from what would dispatch", async () => {
     await tool("designer_place_components").execute(context, placeInput(1));
     const before = await projection();

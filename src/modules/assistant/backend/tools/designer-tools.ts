@@ -1809,7 +1809,7 @@ export function makeDesignerProposeSchematicEditsTool(
       effect: "write",
       capability: "designer.write.schematic.propose_edits",
       description:
-        "Batch small schematic edits: place library parts, add net labels / power ports / net portals, and wire existing pins. Do NOT pass coordinates — omit positionNm and wire geometry; the layout is auto-arranged from connectivity and wires are auto-routed when this proposal applies. Just choose components and how their pins connect. Non-destructive, so it auto-applies. To wire freshly-placed parts, run this once to place them, then call designer_get_schematic_connectivity and wire by REF.PIN.",
+        'Batch small schematic edits: place library parts (at most 20 per call) and wire existing pins. Omit positionNm for parts and do not pass wire geometry: the layout is auto-arranged from connectivity and wires are auto-routed when this proposal applies. Just choose components and how their pins connect. For supplies, ground and named nets do not use powerPorts or labels, which require a positionNm: connect the pin through designer_propose_schematic_wires with a { "net": "GND" } target, which places the symbol itself. Non-destructive, so it auto-applies. To wire freshly-placed parts, run this once to place them, then call designer_get_schematic_connectivity and wire by REF.PIN.',
       inputSchema: {
         type: "object",
         properties: {

@@ -407,6 +407,68 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     } finally { dispatch.mockRestore(); }
   });
 
+  test("parts without coordinates and nets through wires, as the edits description says, are accepted and placed", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const listed = (await rpc("tools/list", undefined, session)).value.result as { tools: Array<{ name: string; description: string }> };
+    const description = listed.tools.find((item) => item.name === "designer_propose_schematic_edits")!.description;
+    const parts = Array.from({ length: 2 }, () => ({ componentId: domain.componentId }));
+    const request = { title: "Decoupling", summary: "Place two capacitors", parts };
+    // The schema is a fixed contract, so the description has to send supplies and named nets elsewhere.
+    for (const entry of [{ powerPorts: [{ kind: "gnd" }] }, { labels: [{ text: "SDA" }] }]) {
+      const refused = await call(session, "designer_propose_schematic_edits", { ...request, ...entry });
+      expect(refused.data).toMatchObject({ errorCode: "schema_invalid" });
+      expect(description).toContain(Object.keys(entry)[0]!);
+    }
+    expect(description).toMatch(/powerPorts or labels, which require a positionNm: .*designer_propose_schematic_wires with a \{ "net": "GND" \} target/);
+    expect((await call(session, "designer_propose_schematic_edits", request)).data).toMatchObject({ ok: true, status: "ok", appliedCount: 2 });
+    const wired = await call(session, "designer_propose_schematic_wires", { title: "Nets", summary: "Connect supplies and SDA",
+      wires: [["C1.1", "+5V"], ["C1.2", "GND"], ["C2.1", "SDA"], ["C2.2", "GND"]].map(([source, net]) => ({ source, target: { net } })) });
+    expect(wired.data).toMatchObject({ ok: true, status: "ok" });
+    const placed = await snapshot();
+    expect(placed.parts).toHaveLength(2);
+    expect(placed.primitives).toHaveLength(4);
+    expect(placed.nets.map((net) => net.name).sort()).toEqual(["+5V", "GND", "SDA"]);
+  });
+
+  test("a parts call over the limit says to send it again in smaller calls, which place every part once", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const edit = (name: string, count: number) => call(session, "designer_propose_schematic_edits", { action_id: `edit_${name}_${designId}`,
+      title: "Capacitor bank", summary: `Place ${count} capacitors`, parts: Array.from({ length: count }, () => ({ componentId: domain.componentId })) });
+    const cut = await edit("all", 25);
+    expect(cut.data).toMatchObject({ ok: true, status: "pending", appliedCount: 0, truncated: true });
+    const text = JSON.stringify(cut.value);
+    expect(text).toContain("Only the first 20 part operation(s) were included.");
+    expect(text).toContain("Send the whole request again in smaller calls");
+    expect(text).not.toContain("send the rest");
+    expect((await snapshot()).parts).toHaveLength(0);
+    expect((await edit("first", 20)).data).toMatchObject({ ok: true, status: "ok", appliedCount: 20 });
+    expect((await edit("second", 5)).data).toMatchObject({ ok: true, status: "ok", appliedCount: 5 });
+    expect((await snapshot()).parts).toHaveLength(25);
+    // The part held back is outdated now, so a late approval cannot place its 20 parts a second time.
+    const proposalId = String(cut.data.proposalId);
+    await expect((async () => {
+      await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+      await proposals.apply({ proposalId, operationId: `native:${proposalId}`, authorize: (item) => actors.canApprove(item) });
+    })()).rejects.toThrow();
+    expect((await snapshot()).parts).toHaveLength(25);
+  });
+
+  test("a cut proposal the user applied asks for the rest only", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const args = { action_id: `edit_applied_${designId}`, title: "Capacitor bank", summary: "Place 21 capacitors",
+      parts: Array.from({ length: 21 }, () => ({ componentId: domain.componentId })) };
+    const proposalId = String((await call(session, "designer_propose_schematic_edits", args)).data.proposalId);
+    await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+    await proposals.apply({ proposalId, operationId: `native:${proposalId}`, authorize: (item) => actors.canApprove(item) });
+    const replay = await call(session, "designer_propose_schematic_edits", args);
+    expect(replay.data).toMatchObject({ appliedCount: 20, truncated: true });
+    expect(String(replay.data.truncationNotice)).toContain("send the rest in a further call");
+    expect(JSON.stringify(replay.value)).not.toContain("Send the whole request again");
+  });
+
   test("an apply that broke off with an unknown outcome is an error, not an approval", async () => {
     const session = await initialize();
     await call(session, "designer_use_design", { designId });

@@ -40,7 +40,9 @@ The 2026-10 refreshes only change MCP prompt bodies (`CORE_TOOL_INSTRUCTIONS`): 
 untrusted-reference-data rule, then the one-run build directive made conditional on placement/wiring
 tools being available; tools, schemas, resources and DDL are unchanged. A later refresh rewrites only
 the MCP-only `designer_use_design` description to state the refuse-ambiguous targeting and that an
-unknown id is refused (`DESIGN_NOT_FOUND`); its input schema is unchanged.
+unknown id is refused (`DESIGN_NOT_FOUND`); its input schema is unchanged. Another rewrites the
+`designer_propose_schematic_edits` description and the prompt's "Place parts" line, because `labels` and
+`powerPorts` require a `positionNm` that the old text told agents to leave out; its input schema is unchanged.
 
 AgentKit's accepted public resource extension has no resource-template listing hook. The current
 capture records this explicit gap; it does not silently claim historical template advertisement.

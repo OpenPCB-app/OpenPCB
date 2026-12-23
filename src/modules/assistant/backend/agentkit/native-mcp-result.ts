@@ -50,7 +50,7 @@ function callFields(definition: AiToolDefinition, result: AiToolResult, own: Fie
       (status === "partial" ? "partial_result" : "tool_failed"), errorMessage: failure }),
     warnings, truncated: result.truncated,
     ...(result.truncated ? { truncationNotice: definition.effect === "write"
-      ? "Only part of the request was taken over; see the warnings and send the rest in a further call."
+      ? `Only part of the request was taken over; ${appliedSome ? "see the warnings and send the rest in a further call." : "the warnings say how to go on."}`
       : `This is only part of the result. ${BEYOND_TOOL_LIMIT[definition.name] ?? narrowing(definition)}` } : {}),
   };
 }

@@ -120,6 +120,17 @@ async function executeStagedProposal(
   return proposalResult(finalized, context, outcome.status === "applied" ? "ok" : "partial", outcome);
 }
 
+/**
+ * What to do about a call that was cut and is held. Any other edit changes the revision the held part was
+ * built on, so it can never be applied together with a further call for the rest.
+ */
+function cutAdvice(proposal: ProposalRecord): string {
+  return proposal.risk === "destructive"
+    ? "Nothing was applied yet. Do not edit this design until the user has decided, or this proposal can no longer be applied; then read the design and send what is left."
+    : "Nothing was applied. Send the whole request again in smaller calls within this limit, each with a new action_id; they apply at once. " +
+      "Do not wait for this proposal or ask the user to apply it: it is replaced by those calls.";
+}
+
 function proposalResult(
   proposal: ProposalRecord, context: AiToolExecutionContext,
   status: "ok" | "partial" | "pending" | "already_applied" | "rejected" | "failed" | "invalidated",
@@ -130,7 +141,8 @@ function proposalResult(
   const failed = status === "partial" || blocked || closed;
   const reason = closed ? proposal.reason ?? proposal.decision?.reason : undefined;
   const warnings = [...proposal.warnings, ...(blocked ? [`Proposal is ${proposal.status}; inspect before retrying.`] : []),
-    ...(closed ? [`This action_id is closed: its proposal is ${status}${reason ? ` (${reason})` : ""}. To try again, send a new action_id (for a tool without one, changed arguments).`] : [])];
+    ...(closed ? [`This action_id is closed: its proposal is ${status}${reason ? ` (${reason})` : ""}. To try again, send a new action_id (for a tool without one, changed arguments).`] : []),
+    ...(proposal.truncated && status === "pending" && !blocked ? [cutAdvice(proposal)] : [])];
   return {
     ok: !failed, status: failed ? "partial" : "ok",
     data: { proposalId: proposal.id, status: proposal.status, kind: proposal.kind, risk: proposal.risk,
