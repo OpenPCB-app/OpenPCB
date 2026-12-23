@@ -17,6 +17,14 @@ export class AgentKitHttpFixture {
   allowances = new Map<string, { key: string; chatId: string; scopeKey: string; toolName: string; proposalKind: string; maxRisk: string; createdAt: string }>();
   submissions = new Map<string, { chatId: string; userMessageId: string; assistantMessageId: string; runId: string }>();
   connections = new Map<string, Set<ReadableStreamDefaultController<Uint8Array>>>();
+  /** Ids an external agent staged; served by the pending list while undecided. */
+  agentProposals = new Set<string>();
+  /** `<proposal id>/<action>` to the detail its refusal carries. */
+  refusals = new Map<string, string>();
+  failPending = false;
+  delayPending: Promise<void> | null = null;
+  conflictNextApply = false;
+  applyOutcome: ProposalDto["outcome"] = { status: "partial", appliedOps: 1, failedOps: [{ opIndex: 1, error: "Fixture placement refused" }] };
   loseNextPost = false;
   loseNextApply = false;
   mutationCount = 0;
@@ -40,6 +48,12 @@ export class AgentKitHttpFixture {
   addChat(id: string, metadata: Record<string, unknown> = {}) {
     this.chats.set(id, { id, title: id, archived: false, metadata, createdAt: time, updatedAt: time, activeRunId: null });
     this.messages.set(id, []);
+  }
+  addAgentProposal(id: string, designId: string, { baseRevision = 3, currentRevision = 3 as number | null, kind = "designer_delete_objects", operations = [] as object[] } = {}) {
+    this.agentProposals.add(id);
+    this.proposals.set(id, { id, chatId: "chat-mcp", scopeKey: `native:mcp:one:${designId}`, toolName: kind, kind, risk: "destructive", status: "pending", warnings: [], truncated: false, createdAt: time });
+    this.presentations.set(id, { proposalId: id, outcome: null, reason: null, baseRevision, currentRevision, designName: `Name of ${designId}`, envelope: {
+      id, kind, designId, baseRevision, title: `Delete ${id}`, summary: "Removes one part", toolName: kind, riskLevel: "destructive", operations, sources: [], warnings: [] } });
   }
   append(runId: string, type: AiRunEvent["type"], data: unknown) {
     const items = this.events.get(runId) ?? [];
@@ -115,22 +129,40 @@ export class AgentKitHttpFixture {
     if (toolMatch) return Response.json(this.tools.get(toolMatch[1]!) ?? []);
     const proposalsMatch = /^\/v1\/chats\/([^/]+)\/proposals$/.exec(path);
     if (proposalsMatch) { const snapshot = structuredClone([...this.proposals.values()].filter(item => item.chatId === proposalsMatch[1])); await this.delayProposals.get(proposalsMatch[1]!); return Response.json(snapshot); }
+    if (path === "/v1/proposals/pending") {
+      const designId = url.searchParams.get("designId");
+      const items = [...this.agentProposals].map(id => ({ ...structuredClone(this.proposals.get(id)!), ...structuredClone(this.presentations.get(id)) as { envelope: { designId: string } }, source: "MCP \u00b7 Agent" }))
+        .filter(item => ["pending", "approved"].includes(item.status) && (designId === null || item.envelope.designId === designId));
+      const grants = [...this.allowances.values()].map(grant => ({ ...grant, designId: grant.scopeKey.split(":").at(-1)!, source: "MCP \u00b7 Agent" }))
+        .filter(grant => designId === null || grant.designId === designId);
+      await this.delayPending;
+      return this.failPending ? Response.json({ title: "down" }, { status: 503 }) : Response.json({ proposals: items, grants });
+    }
     const proposalMatch = /^\/v1\/proposals\/([^/]+)(?:\/(approve|apply|reject|presentation|allow-session))?$/.exec(path);
     if (proposalMatch) {
       const id = proposalMatch[1]!; const action = proposalMatch[2]; const proposal = this.proposals.get(id)!;
+      const refused = this.refusals.get(`${id}/${action}`);
+      if (refused) return Response.json({ title: "Refused", detail: refused }, { status: 403 });
+      if (action === "apply" && this.conflictNextApply) {
+        this.conflictNextApply = false; proposal.status = "failed";
+        Object.assign(this.presentations.get(id) as object, { reason: "revision_conflict", outcome: { status: "failed", appliedOps: 0, failedOps: [] } });
+        return Response.json({ title: "Conflict", detail: "revision_conflict" }, { status: 409 });
+      }
       if (action === "allow-session") {
         if (proposal.risk !== "destructive") return Response.json({ title: "Only destructive proposals support session consent" }, { status: 400 });
-        const allowance = { key: "trusted:allowance:key", chatId: proposal.chatId, scopeKey: `native:actor:chat:${proposal.chatId}:design:design-real`, toolName: proposal.toolName, proposalKind: proposal.kind, maxRisk: proposal.risk, createdAt: time };
+        const allowance = { key: "trusted:allowance:key", chatId: proposal.chatId, scopeKey: this.agentProposals.has(id) ? proposal.scopeKey : `native:actor:chat:${proposal.chatId}:design:design-real`, toolName: proposal.toolName, proposalKind: proposal.kind, maxRisk: proposal.risk, createdAt: time };
         this.allowances.set(allowance.key, allowance); return Response.json(allowance);
       }
-      if (action === "presentation") return Response.json(this.presentations.get(id));
+      if (action === "presentation") return this.presentations.has(id) ? Response.json({ ...this.presentations.get(id) as object, status: proposal.status }) : Response.json({ title: "Unreadable" }, { status: 500 });
+      if (["approve", "reject"].includes(action!) && proposal.status !== "pending")
+        return Response.json({ title: "Conflict", code: "invalid_proposal_transition", detail: "invalid_proposal_transition" }, { status: 409 });
       if (action === "approve") proposal.status = "approved";
       if (action === "reject") proposal.status = "rejected";
       if (action === "apply") {
         if (body.operationId !== `native:${id}`) return Response.json({ title: "Wrong identity" }, { status: 400 });
         if (!proposal.outcome) {
           this.mutationCount++; proposal.status = "applied";
-          proposal.outcome = { status: "partial", appliedOps: 1, failedOps: [{ opIndex: 1, error: "Fixture placement refused" }] };
+          proposal.outcome = this.applyOutcome!;
           const presentation = this.presentations.get(id) as { outcome: unknown };
           presentation.outcome = { ...proposal.outcome, revision: "7", resultJson: JSON.stringify({ designId: "design-real", receipts: [{ commandId: "command-real", result: { ok: true, revision: 7, createdEntityId: "part-real" } }] }) };
         }

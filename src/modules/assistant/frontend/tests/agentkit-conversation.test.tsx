@@ -282,4 +282,21 @@ describe("canonical Assistant conversation transport", () => {
     expect(actions.map(request => request.url.pathname.split("/").at(-1))).toEqual(["apply"]);
     expect(fixture.mutationCount).toBe(1);
   });
+  test("one unreadable presentation reports its failure and leaves the other proposals usable", async () => {
+    fixture.addAgentProposal("broken", "design-real"); fixture.addAgentProposal("readable", "design-real");
+    for (const id of ["broken", "readable"]) fixture.proposals.get(id)!.chatId = "chat-a";
+    fixture.presentations.delete("broken");
+    await mount(); await until(() => view.writeProposals.some(proposal => proposal.title === "Delete readable"));
+    expect(view.writeProposals).toHaveLength(2);
+    expect(view.error).toContain("Unreadable");
+    await act(async () => { await view.proposalActions.apply("readable"); });
+    expect(fixture.mutationCount).toBe(1);
+  });
+  test("an apply the backend settled as failed shows the stored reason instead of an error", async () => {
+    fixture.addAgentProposal("stale", "design-real"); fixture.proposals.get("stale")!.chatId = "chat-a"; fixture.conflictNextApply = true;
+    await mount(); await until(() => view.writeProposals[0]?.title === "Delete stale");
+    await act(async () => { await view.proposalActions.apply("stale"); });
+    expect(view.writeProposals[0]).toMatchObject({ canonicalStatus: "failed", reason: "revision_conflict" });
+    expect(changed).not.toHaveBeenCalled();
+  });
 });

@@ -4,7 +4,7 @@ import type { ModuleRouterHandle } from "../../../../core/contracts/modules/back
 import { NotFoundError, ValidationError } from "../../../../core/contracts/errors";
 import { json, readInput, safeRoute } from "../agentkit-http-input";
 import { commandRisk, nativeIdentity } from "./native-identity";
-import { nativeScope } from "./native-stage";
+import { nativeScope, scopeDesign } from "./native-stage";
 
 interface NativeSessionGrantOptions {
   store: AssistantStore;
@@ -36,6 +36,16 @@ export function revokeNativeActorGrants(policy: SessionWritePolicy, actorScope: 
       policy.revoke(chatId, grant.key);
     }
   }
+}
+
+/** Allowances of connected agents; they end with the session, so no other chat can hold one. */
+export function listAgentGrants(
+  policy: SessionWritePolicy, sessions: ReadonlyArray<{ chatId: string }>, designId: string | null,
+): Array<WriteAllowance & { designId: string }> {
+  return [...new Set(sessions.map((session) => session.chatId))]
+    .flatMap((chatId) => policy.list(chatId))
+    .flatMap((grant) => grant.scopeKey ? [{ ...grant, designId: scopeDesign(grant.scopeKey) }] : [])
+    .filter((grant) => designId === null || grant.designId === designId);
 }
 
 export function registerNativeSessionGrantRoutes(router: ModuleRouterHandle, options: NativeSessionGrantOptions): void {

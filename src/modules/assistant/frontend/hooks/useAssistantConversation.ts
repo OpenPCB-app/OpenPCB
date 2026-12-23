@@ -2,10 +2,11 @@ import type { ToolEventDto } from "agentkit/contracts";
 import { useChat, useProposals, useRun } from "agentkit/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { AssistantPromptPresetId } from "../../../../sdks/assistant";
-import { committedChange, presetId, projectMessage, projectProposal, projectToolEvent, type ProposalPresentation } from "../agentkit-projections";
+import { committedChange, isMcpChat, presetId, projectMessage, projectProposal, projectToolEvent, type ProposalPresentation } from "../agentkit-projections";
 import { useAssistantCache } from "../AssistantClientProvider";
 import { assistantRequest, jsonRequest } from "../client";
 import type { ActiveRunState } from "../components/AssistantRunStatusCard";
+import { applyProposal, readPresentation, rejectProposal } from "../proposal-decisions";
 import { useNativeAllowances } from "./useNativeAllowances";
 import { useNavigationStore } from "../../../../core/frontend/src/stores/navigation-store";
 
@@ -17,6 +18,8 @@ type Run = ReturnType<typeof useRun>;
 type Proposals = ReturnType<typeof useProposals>;
 type ActiveChat = { current: string | null };
 type ErrorSetter = (error: string | null) => void;
+/** The design on screen, whose revision the editor knows sooner than a stored presentation. */
+interface OpenDesign { id: string | null; revision: number | null }
 
 function useConversationSelection(cache: Cache, chatId: string | null, draftKey: string) {
   const selectionKey = `openpcb.selection:${chatId ?? draftKey}`;
@@ -72,9 +75,14 @@ function useConversationDetails(cache: Cache, chat: Chat, run: Run, proposals: P
   useEffect(() => {
     const controller = new AbortController();
     if (!chatId) return;
-    void Promise.all(scopedProposals.map(async proposal => [proposal.id, await assistantRequest<ProposalPresentation>(cache.base, `/v1/proposals/${encodeURIComponent(proposal.id)}/presentation`, { signal: controller.signal })] as const))
-      .then(items => { if (!controller.signal.aborted) setPresentations({ chatId, items: Object.fromEntries(items) }); })
-      .catch(cause => { if (!controller.signal.aborted) setLocalError(String(cause)); });
+    void Promise.allSettled(scopedProposals.map(async proposal => [proposal.id, await readPresentation(cache.base, proposal.id, controller.signal)] as const))
+      .then(results => {
+        if (controller.signal.aborted) return;
+        const read = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+        setPresentations(previous => ({ chatId, items: { ...(previous.chatId === chatId ? previous.items : {}), ...Object.fromEntries(read) } }));
+        const failed = results.find(result => result.status === "rejected");
+        if (failed) setLocalError(String(failed.reason));
+      });
     return () => controller.abort();
   }, [cache.base, chatId, proposalVersion]);
   useEffect(() => { if (chatId && proposals.proposals.some(item => item.chatId !== chatId)) void proposals.reload(); }, [chatId, proposals.proposals, proposals.reload]);
@@ -84,12 +92,17 @@ function useConversationDetails(cache: Cache, chat: Chat, run: Run, proposals: P
   return { scopedProposals, visibleTools, visiblePresentations, readDetails, setPresentations };
 }
 
+function atOpenRevision(presentation: ProposalPresentation | undefined, open: OpenDesign | undefined): ProposalPresentation | undefined {
+  return presentation && typeof presentation.currentRevision === "number" && open?.revision != null && open.id === presentation.envelope.designId &&
+    open.revision > presentation.currentRevision ? { ...presentation, currentRevision: open.revision } : presentation;
+}
+
 type Details = ReturnType<typeof useConversationDetails>;
-function useConversationProjection(chatId: string | null, chat: Chat, run: Run, runId: string | null, latestAssistant: Chat["messages"][number] | undefined, details: Details, onChanged?: (change: Change) => void) {
+function useConversationProjection(chatId: string | null, chat: Chat, run: Run, runId: string | null, latestAssistant: Chat["messages"][number] | undefined, details: Details, openDesign?: OpenDesign, onChanged?: (change: Change) => void) {
   const notified = useRef(new Set<string>());
   const messages = useMemo(() => chat.messages.map(projectMessage), [chat.messages]);
   const toolEvents = details.visibleTools.map(event => projectToolEvent(event, chat.messages, details.visiblePresentations));
-  const writeProposals = details.scopedProposals.map(proposal => projectProposal(proposal, details.visiblePresentations[proposal.id], details.visibleTools));
+  const writeProposals = details.scopedProposals.map(proposal => projectProposal(proposal, atOpenRevision(details.visiblePresentations[proposal.id], openDesign), details.visibleTools));
   const toolEventsByMessage = new Map<string, typeof toolEvents>();
   for (const event of toolEvents) { if (event.messageId) toolEventsByMessage.set(event.messageId, [...(toolEventsByMessage.get(event.messageId) ?? []), event]); }
   useEffect(() => {
@@ -129,7 +142,8 @@ function useConversationSubmission(cache: Cache, chat: Chat, chatId: string | nu
     : !selectedProvider.enabled ? `Provider "${selectedProvider.label}" is disabled.`
     : !model ? "Choose a model for this provider."
     : null;
-  const readyToSend = !cache.configLoading && !!cache.settings && !blockedReason && !loading && !chat.activeRunId;
+  const externalSession = isMcpChat(cache.chats.find(item => item.id === chatId));
+  const readyToSend = !externalSession && !cache.configLoading && !!cache.settings && !blockedReason && !loading && !chat.activeRunId;
   const canSend = !!chatId && readyToSend;
   const submit = async (event?: FormEvent, override?: string) => {
     event?.preventDefault();
@@ -139,29 +153,30 @@ function useConversationSubmission(cache: Cache, chat: Chat, chatId: string | nu
     cache.setResource(pendingKey, { chatId, key: inputKey, content, existing: chat.messages.map(message => message.id), ...snapshot });
     await chat.submit(content, { providerId: snapshot.providerId, model: snapshot.model, metadata: { promptPresetId: snapshot.preset } });
   };
-  return { readyToSend, canSend, submit, blockedReason };
+  return { externalSession, readyToSend, canSend, submit, blockedReason };
 }
 
 function useConversationActions(cache: Cache, chat: Chat, proposals: Proposals, chatId: string | null, activeChat: ActiveChat, details: Details, selection: Selection, setLocalError: ErrorSetter, onChanged?: (change: Change) => void) {
   const [toolFixBusy, setToolFixBusy] = useState(false);
+  const [deciding, setDeciding] = useState(false);
   const apply = async (id: string) => {
     if (activeChat.current !== chatId) return;
     const item = details.scopedProposals.find(proposal => proposal.id === id);
     if (!item) throw new Error("Proposal is no longer available.");
-    if (item.status === "pending" && !await proposals.approve(id)) throw new Error("Proposal approval failed. Retry to reconcile.");
-    if (activeChat.current !== chatId) return;
-    if (!await proposals.apply(id, `native:${id}`)) throw new Error("Proposal apply failed. Retry with the same operation identity.");
-    if (activeChat.current !== chatId) return;
-    const presentation = await assistantRequest<ProposalPresentation>(cache.base, `/v1/proposals/${encodeURIComponent(id)}/presentation`);
-    if (activeChat.current !== chatId) return;
-    details.setPresentations(previous => ({ chatId, items: { ...(previous.chatId === chatId ? previous.items : {}), [id]: presentation } }));
-    await chat.reload();
+    setDeciding(true);
+    try {
+      const presentation = await applyProposal(cache, item);
+      if (activeChat.current !== chatId) return;
+      details.setPresentations(previous => ({ chatId, items: { ...(previous.chatId === chatId ? previous.items : {}), [id]: presentation } }));
+      await chat.reload();
+    } finally { await proposals.reload(); setDeciding(false); }
   };
   const reject = async (id: string) => {
     if (activeChat.current !== chatId) return;
     if (!details.scopedProposals.some(proposal => proposal.id === id)) throw new Error("Proposal is no longer available.");
-    const result = await proposals.reject(id);
-    if (!result) throw new Error("Proposal rejection failed.");
+    setDeciding(true);
+    try { await rejectProposal(cache, id); }
+    finally { await proposals.reload(); setDeciding(false); }
     const designId = details.visiblePresentations[id]?.envelope.designId;
     if (designId && activeChat.current === chatId) onChanged?.({ kind: "rejected", designId });
   };
@@ -171,7 +186,7 @@ function useConversationActions(cache: Cache, chat: Chat, proposals: Proposals, 
     try { await assistantRequest(cache.base, `/providers/${encodeURIComponent(selection.providerId)}/${enable ? "tool-calling" : "capabilities/refresh"}`, enable ? jsonRequest("PUT", { mode: "on" }) : { method: "POST" }); await cache.reloadConfig(); }
     catch (cause) { setLocalError(String(cause)); } finally { setToolFixBusy(false); }
   };
-  return { apply, reject, refreshChatModels, toolFixBusy, reprobeTools: () => fixTools(false), enableToolsAnyway: () => fixTools(true) };
+  return { apply, reject, deciding, refreshChatModels, toolFixBusy, reprobeTools: () => fixTools(false), enableToolsAnyway: () => fixTools(true) };
 }
 
 /** A bound chat stages more tools than the chat-independent catalog, so count the chat's own set. */
@@ -208,7 +223,7 @@ function useCapabilityAutoProbe(cache: Cache, provider: { id: string; enabled: b
   }, [cache.base, cache.reloadConfig, id]);
 }
 
-export function useAssistantConversation(chatId: string | null, draftKey = "new", onChanged?: (change: Change) => void) {
+export function useAssistantConversation(chatId: string | null, draftKey = "new", onChanged?: (change: Change) => void, openDesign?: OpenDesign) {
   const cache = useAssistantCache();
   const chat = useChat(chatId);
   const proposals = useProposals(chatId);
@@ -220,7 +235,7 @@ export function useAssistantConversation(chatId: string | null, draftKey = "new"
   const [localError, setLocalError] = useState<string | null>(null);
   const selection = useConversationSelection(cache, chatId, draftKey);
   const details = useConversationDetails(cache, chat, run, proposals, chatId, activeChat, setLocalError);
-  const projection = useConversationProjection(chatId, chat, run, runId, latestAssistant, details, onChanged);
+  const projection = useConversationProjection(chatId, chat, run, runId, latestAssistant, details, openDesign, onChanged);
   const submission = useConversationSubmission(cache, chat, chatId, selection, projection.loading);
   const actions = useConversationActions(cache, chat, proposals, chatId, activeChat, details, selection, setLocalError, onChanged);
   const allowances = useNativeAllowances(cache.base, chatId, details.visiblePresentations);
@@ -240,6 +255,6 @@ export function useAssistantConversation(chatId: string | null, draftKey = "new"
     error: localError ?? chat.error?.message ?? run.error?.message ?? proposals.error?.message ?? allowances.error ?? cache.error,
     openAssistantSettings: () => openSettings("assistant"),
     setError: setLocalError, chatOnly: selection.selectedProvider?.capabilities?.toolCalling === false, toolCount,
-    proposalActions: { busy: proposals.busy || allowances.busy, apply: actions.apply, reject: actions.reject, allow: allowances.allow, revoke: allowances.revoke, isAllowed: allowances.isAllowed }
+    proposalActions: { busy: actions.deciding || allowances.busy, apply: actions.apply, reject: actions.reject, allow: allowances.allow, revoke: allowances.revoke, isAllowed: allowances.isAllowed }
   };
 }

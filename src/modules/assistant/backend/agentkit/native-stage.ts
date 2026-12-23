@@ -29,6 +29,10 @@ export function nativeScope(actorScope: string, designId: string, chatId: string
   return `${actorScope}:chat:${chatId}:design:${designId}`;
 }
 
+export function scopeDesign(scopeKey: string): string {
+  return scopeKey.slice(scopeKey.lastIndexOf(":design:") + ":design:".length);
+}
+
 export function nativeToolFailure(message: string, context: AiToolExecutionContext): AiToolResult<null> {
   return { ok: false, status: "partial", data: null, warnings: [message], sources: [],
     truncated: false, limits: context.limits, summary: message };

@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { ProposalDto } from "agentkit/contracts";
 import { projectProposal, type ProposalPresentation } from "../agentkit-projections";
 import { GenericProposalCard } from "../components/GenericProposalCard";
+import { PlacementProposalCard } from "../components/PlacementProposalCard";
 import { ProposalActionsProvider, type ProposalActions } from "../components/ProposalActions";
 
+vi.mock("../../../../core/frontend/src/providers/ThemeProvider", () => ({ useTheme: () => ({ mode: "light" }) }));
 vi.mock("../../../../core/frontend/src/stores/navigation-store", () => ({ useNavigationStore: () => vi.fn() }));
 let container: HTMLDivElement;
 let root: Root;
@@ -51,4 +53,35 @@ test("approved stays actionable and a known outcome replaces recovery", async ()
   await render(settled);
   expect(container.textContent).toContain("Outcome: partial");
   expect(container.textContent).not.toContain("Outcome unknown");
+});
+
+test("a placement whose design moved explains itself and leaves only Reject", async () => {
+  const placement = { proposalId: "proposal-1", design: { id: "design-1", name: "Real" }, placements: [], skipped: [], warnings: [], sources: [] };
+  const render = (currentRevision: number) => act(async () => root.render(<ProposalActionsProvider value={actions}>
+    <PlacementProposalCard event={{} as never} proposal={placement as never} statusRecord={projectProposal(dto("pending"), { ...presentation(), baseRevision: 2, currentRevision })} />
+  </ProposalActionsProvider>));
+  const apply = () => [...container.querySelectorAll("button")].filter(item => /apply|add|place/i.test(item.textContent ?? ""));
+  await render(2);
+  expect(container.textContent).not.toContain("The design changed");
+  expect(apply().every(item => !item.disabled)).toBe(true);
+  await render(4);
+  expect(container.textContent).toContain("The design changed after this was proposed (revision 2, now 4)");
+  expect(apply().length).toBeGreaterThan(0);
+  expect(apply().every(item => item.disabled)).toBe(true);
+  expect(button("Reject").disabled).toBe(false);
+});
+
+test("a failed apply is explained from its stored reason, unless the outcome lists what failed", async () => {
+  const failed = (reason: string, failedOps: { opIndex: number; error: string }[] = []) => {
+    const outcome = { status: "failed" as const, appliedOps: 0, failedOps };
+    return projectProposal(dto("failed", outcome), { ...presentation(outcome), status: "failed", reason });
+  };
+  await render(failed("revision_conflict"));
+  expect(container.textContent).toContain("Not applied: the design changed after this was proposed.");
+  await render(failed("interrupted"));
+  expect(container.textContent).toContain("OpenPCB closed before this change was confirmed");
+  await render(failed("Some other reason"));
+  expect(container.textContent).toContain("Some other reason");
+  await render(failed("op 0: LOCKED", [{ opIndex: 0, error: "LOCKED" }]));
+  expect(container.textContent).not.toContain("op 0:");
 });

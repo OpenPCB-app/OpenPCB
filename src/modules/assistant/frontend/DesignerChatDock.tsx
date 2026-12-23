@@ -16,7 +16,9 @@ import type { MentionReference } from "./types/mention";
 
 
 import type { AssistantChat } from "../../../sdks/assistant";
+import { ExternalSessionNote } from "./components/ExternalSessionNote";
 import { MessageCard } from "./components/MessageCard";
+import { PendingApprovals } from "./components/PendingApprovals";
 import { ProposalActionsProvider } from "./components/ProposalActions";
 import { RunVerification } from "./components/RunVerification";
 import { useDesignerConversation, type DesignerConversationProps } from "./hooks/useDesignerConversation";
@@ -56,7 +58,10 @@ export function DesignerChatDock(props: DesignerConversationProps): ReactElement
   if (availability && !availability.available) {
     return (
       <EmptyDock onClose={props.onClose}>
-        <AssistantUnavailable availability={availability} compact />
+        <>
+          {props.designId ? <PendingApprovals key={props.designId} designId={props.designId} onDesignChanged={props.onDesignChanged} /> : null}
+          <AssistantUnavailable availability={availability} compact />
+        </>
       </EmptyDock>
     );
   }
@@ -192,9 +197,10 @@ function AvailableDesignerChatDock(props: DesignerConversationProps): ReactEleme
           </span>
         </div>
       </div>
+      <PendingApprovals key={designId} designId={designId} onDesignChanged={onDesignChanged} />
       <div
         ref={scroll.scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
+        className="min-h-24 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
       >
         {error ? (
           <div className="m-3 rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">
@@ -204,7 +210,7 @@ function AvailableDesignerChatDock(props: DesignerConversationProps): ReactEleme
         <RunVerification event={verification} truncated={chat.truncated} finishReason={chat.finishReason} notices={notices} />
         {messages.length === 0 ? (
           <div className="p-4 text-sm text-slate-500">
-            Ask about the active design, components, nets, ERC, or PCB layout.
+            {state.externalSession ? "No messages in this session." : "Ask about the active design, components, nets, ERC, or PCB layout."}
           </div>
         ) : (
           (() => {
@@ -262,7 +268,7 @@ function AvailableDesignerChatDock(props: DesignerConversationProps): ReactEleme
         )}
       </div>
       <div className="shrink-0 border-t border-slate-200 p-2.5 dark:border-slate-800">
-        <ChatComposer
+        {state.externalSession ? <ExternalSessionNote /> : <ChatComposer
           value={input}
           onChange={setInput}
           onSubmit={() => void submit()}
@@ -286,7 +292,7 @@ function AvailableDesignerChatDock(props: DesignerConversationProps): ReactEleme
           workspaceId="default"
           chatId={selectedChatId ?? undefined}
           compact
-        />
+        />}
       </div>
     </aside></ProposalActionsProvider>
   );

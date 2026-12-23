@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useRuntime } from "../../providers/RuntimeProvider";
 import { cn } from "@/lib/utils";
+import { isFeatureEnabled } from "@/feature-flags";
 import { McpSection } from "./McpSection";
 import { useAgentKitAppCache } from "../../../../../shared/frontend/assistant/AgentKitAppProvider";
 import {
@@ -461,10 +462,12 @@ export function AssistantPanel() {
         </label>
       </section>
 
-      <McpSection
-        settings={settings}
-        onSave={(patch) => void saveSettings(patch).catch(reportError)}
-      />
+      {isFeatureEnabled("mcp.server") ? (
+        <McpSection
+          settings={settings}
+          onSave={(patch) => void saveSettings(patch).catch(reportError)}
+        />
+      ) : null}
 
       {/* Providers — stacked accordion */}
       <section>

@@ -1,10 +1,11 @@
 import { confirmDialog, promptDialog } from "../../../../shared/frontend/ui/dialog-host-store";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigationStore } from "../../../../core/frontend/src/stores/navigation-store";
-import { projectChat } from "../agentkit-projections";
+import { isMcpChat, projectChat } from "../agentkit-projections";
 import { assistantRequest, jsonRequest } from "../client";
 import { useAssistantConversation } from "./useAssistantConversation";
 import { useConversationScroll } from "./useConversationScroll";
+import { useVisibleChats } from "./useVisibleChats";
 
 export interface DesignerConversationProps {
   backendURL: string | null | undefined;
@@ -32,9 +33,11 @@ export function useDesignerConversation(props: DesignerConversationProps) {
   const [selection, setSelection] = useState<{ designId: string | null; chatId: string | null }>({ designId, chatId: null });
   const selectedChatId = selection.designId === designId ? selection.chatId : null;
   const setSelectedChatId = (chatId: string | null) => setSelection({ designId, chatId });
-  const conversation = useAssistantConversation(selectedChatId, `design:${designId ?? "none"}`, onDesignChanged);
+  const conversation = useAssistantConversation(selectedChatId, `design:${designId ?? "none"}`, onDesignChanged, { id: designId, revision: props.designRevision });
   const { cache, messages, setError } = conversation;
-  const chats = useMemo(() => cache.chats.filter(chat => chat.metadata.designId === designId).map(projectChat), [cache.chats, designId]);
+  const visible = useVisibleChats(cache, selectedChatId);
+  const chats = useMemo(() => visible.filter(chat => chat.metadata.designId === designId).map(projectChat), [visible, designId]);
+  const firstChatId = chats.find(chat => !isMcpChat(chat))?.id;
   const selectedChat = chats.find(chat => chat.id === selectedChatId) ?? null;
   const [bindingInProgress, setBindingInProgress] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -42,7 +45,7 @@ export function useDesignerConversation(props: DesignerConversationProps) {
   const creating = useRef<Promise<void> | null>(null);
   const navigateToModule = useNavigationStore(state => state.navigateToModule);
   const viewport = useConversationScroll(selectedChatId, messages.map(message => `${message.id}:${message.content}`).join("|"));
-  useEffect(() => { if (!selectedChatId && chats[0]) setSelectedChatId(chats[0].id); }, [chats, designId, selectedChatId]);
+  useEffect(() => { if (!selectedChatId && firstChatId) setSelectedChatId(firstChatId); }, [firstChatId, designId, selectedChatId]);
   const createDesignChat = async () => {
     if (!designId) throw new Error("Open a design before chatting.");
     setBindingInProgress(true);

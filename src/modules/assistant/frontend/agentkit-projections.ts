@@ -5,13 +5,29 @@ import type { AiSourceRef, AssistantChat, AssistantMessage, AssistantPromptPrese
 export type PresentedProposalStatus = AssistantWriteProposalStatus | "recovering";
 export type PresentedProposal = Omit<AssistantWriteProposalDto, "status"> & {
   status: PresentedProposalStatus; runId: string | null; canonicalStatus: ProposalDto["status"];
+  /** Why the apply ended as it did, for a proposal that failed. */
+  reason: string | null;
+  /** Why applying can only fail, known before the user tries. */
+  blocked: string | null;
 };
 
 export interface ProposalPresentation {
   proposalId: string;
   envelope: AssistantWriteProposalEnvelope;
   outcome: { status: "applied" | "partial" | "failed"; appliedOps: number; failedOps: { opIndex: number; error: string }[]; resultJson?: string; revision?: number | string | null } | null;
+  status?: ProposalDto["status"];
+  reason?: string | null;
+  baseRevision?: number | null;
+  /** `null`: the design does not exist. */
+  currentRevision?: number | null;
+  designName?: string | null;
+  /** The backend could not read what was proposed; `envelope` then only holds placeholders. */
+  unreadable?: boolean;
 }
+/** One proposal of `GET /v1/proposals/pending`. `source` is the chat title, `null` once that chat is deleted. */
+export type PendingProposal = Omit<ProposalDto, "outcome"> & ProposalPresentation & { status: ProposalDto["status"]; source: string | null };
+/** Consent a connected agent holds until its session ends. */
+export interface AgentGrant { key: string; chatId: string; scopeKey: string; toolName: string; proposalKind: string; designId: string; source: string | null }
 export function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -25,6 +41,10 @@ export function projectChat(chat: ChatDto): AssistantChat {
     model: typeof chat.metadata.model === "string" ? chat.metadata.model : "",
     promptPresetId: presetId(chat.metadata.promptPresetId), createdAt: chat.createdAt, updatedAt: chat.updatedAt, lastMessageAt: chat.updatedAt
   };
+}
+/** A chat that records an external client's session; the user cannot take part in it. */
+export function isMcpChat(chat: { metadata: Record<string, unknown> | null } | null | undefined): boolean {
+  return chat?.metadata?.source === "mcp-server";
 }
 export function projectMessage(message: MessageDto): AssistantMessage {
   const ai = record(message.metadata.ai);
@@ -62,6 +82,17 @@ export function projectToolEvent(event: ToolEventDto, messages: MessageDto[], pr
     sources: projectSources(event.sources), createdAt: event.createdAt, updatedAt: event.createdAt
   };
 }
+function applyBlocker(status: ProposalDto["status"], presentation: ProposalPresentation & { source?: string | null }): string | null {
+  if (status !== "pending" && status !== "approved") return null;
+  if (presentation.unreadable) return "This change is damaged, so it can only be rejected.";
+  if (presentation.source === null) return "The chat this change belongs to was deleted, so it can no longer be applied.";
+  // A design that is still to be created has no revision to compare.
+  if (presentation.envelope.kind === "designer_create_design" || presentation.currentRevision === undefined) return null;
+  const { baseRevision, currentRevision } = presentation;
+  if (currentRevision === null) return "The design this change belongs to no longer exists, so it can no longer be applied.";
+  return typeof baseRevision === "number" && baseRevision !== currentRevision
+    ? `The design changed after this was proposed (revision ${baseRevision}, now ${currentRevision}), so it can no longer be applied. Ask for it again if you still want it.` : null;
+}
 export function projectProposal(proposal: ProposalDto, presentation?: ProposalPresentation, events: ToolEventDto[] = []): PresentedProposal {
   const envelope = presentation?.envelope;
   const outcome = presentation?.outcome;
@@ -73,6 +104,7 @@ export function projectProposal(proposal: ProposalDto, presentation?: ProposalPr
   return {
     runId: proposal.runId ?? null, canonicalStatus: proposal.status, id: proposal.id, chatId: proposal.chatId, toolEventId: event?.id ?? null, kind: proposal.kind,
     status, designId: envelope?.designId ?? "", baseRevision: envelope?.baseRevision ?? null,
+    reason: presentation?.reason ?? null, blocked: presentation ? applyBlocker(presentation.status ?? proposal.status, presentation) : null,
     title: envelope?.title ?? proposal.summary ?? proposal.kind, summary: envelope?.summary ?? proposal.summary,
     toolName: proposal.toolName, riskLevel: proposal.risk, operations: envelope?.operations ?? [],
     sources: envelope?.sources ?? [], warnings: [...proposal.warnings, ...(envelope?.warnings ?? [])],

@@ -1,6 +1,7 @@
 import { afterEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
+import type { NodeSqliteAssistantStore } from "agentkit/adapters-sqlite-node";
 import type { ProposalRecord } from "agentkit/host";
 import { createModuleDb } from "../../db/module-db-factory";
 import { nativeScope } from "../../../../modules/assistant/backend/agentkit/native-stage";
@@ -188,6 +189,20 @@ async function presentation(id: string) {
   assert.equal(response.status, 200);
   return (await response.json()) as Record<string, unknown>;
 }
+
+async function undecided(designId?: string) {
+  const query = designId ? `?designId=${designId}` : "";
+  const response = await domain!.request(`/v1/proposals/pending${query}`);
+  assert.equal(response.status, 200);
+  return (await response.json()) as Record<
+    "proposals" | "grants",
+    Array<Record<string, unknown>>
+  >;
+}
+const waiting = async (designId?: string) =>
+  (await undecided(designId)).proposals;
+const waitingIds = async (designId?: string) =>
+  (await waiting(designId)).map((item) => item.id);
 
 type Agent = Awaited<ReturnType<typeof agentWithPendingDeletions>>;
 const LOST_AUTHORITY: Record<string, (agent: Agent) => Promise<unknown>> = {
@@ -533,6 +548,8 @@ async function movedChatWithPendingDeletions() {
 test("the user decides an in-app proposal after its chat moved to another design", async () => {
   const { chatId, designId, otherId, first, second } =
     await movedChatWithPendingDeletions();
+  // Its card already shows in the chat that staged it.
+  assert.deepEqual(await waiting(), []);
   assert.equal((await allowSession(first)).status, 400);
   assert.equal((await approve(first)).status, 200);
   assert.equal((await approve(second)).status, 200);
@@ -609,4 +626,158 @@ test("an in-app proposal cannot reach a design its chat did not work on", async 
   assert.equal((await approve(id)).status, 403);
   assert.equal((await stored(id)).status, "pending");
   assert.equal(await parts(victim.id), 0);
+});
+
+test("pending agent proposals are listed for the user, per design, after the session is gone", async () => {
+  const { session, designId, first, second } =
+    await agentWithPendingDeletions();
+  const other = await domain!.designer.createDesign({ name: "Other" });
+  await call(session, "designer_use_design", { designId: other.id });
+  await place(session, other.id, "other");
+  const staged = await call(session, DELETE_TOOL, removal(other.id, "C1"));
+  const third = String(staged.data.proposalId);
+  await mcp("DELETE", session);
+
+  assert.deepEqual(await waitingIds(), [first, second, third]);
+  assert.deepEqual(await waitingIds(other.id), [third]);
+  assert.deepEqual(await waitingIds("missing"), []);
+  const [item] = await waiting(designId);
+  const { envelope, outcome, ...shown } = item!;
+  assert.deepEqual(
+    { ...(await presentation(first)), ...shown, envelope, outcome },
+    item,
+  );
+  const { chatId, createdAt } = await stored(first);
+  const chat = (await domain!.service.host.store.conversations.getChat(chatId))!;
+  assert.equal(shown.status, "pending");
+  assert.equal(shown.risk, "destructive");
+  assert.equal(shown.chatId, chatId);
+  assert.equal(shown.createdAt, createdAt);
+  assert.equal(shown.source, chat.title);
+  assert.equal(shown.designName, "Decisions");
+  assert.equal(shown.baseRevision, 2);
+  assert.equal(shown.currentRevision, 2);
+  assert.equal((envelope as { title: string }).title, "Delete C1");
+
+  assert.equal(
+    (await proposalRequest(domain!, second, "reject", {})).status,
+    200,
+  );
+  assert.deepEqual(await waitingIds(designId), [first]);
+  const unknown = await domain!.request("/v1/proposals/pending?status=applied");
+  assert.equal(unknown.status, 400);
+});
+
+test("an approved proposal stays listed until it is applied or can no longer be", async () => {
+  const { designId, first, second } =
+    await agentWithPendingDeletions();
+  assert.equal((await approve(first)).status, 200);
+  assert.equal((await approve(second)).status, 200);
+  assert.deepEqual(
+    (await waiting(designId)).map((item) => item.status),
+    ["approved", "approved"],
+  );
+  assert.equal((await apply(first)).status, 200);
+  const [left, ...others] = await waiting(designId);
+  assert.deepEqual(others, []);
+  assert.equal(left!.id, second);
+  assert.notEqual(left!.baseRevision, left!.currentRevision);
+  // Applying it settles the approval without touching the design.
+  assert.equal((await apply(second)).status, 409);
+  assert.equal((await stored(second)).status, "failed");
+  assert.deepEqual(await waitingIds(designId), []);
+  assert.equal(await parts(designId), 1);
+});
+
+test("the listed operation names what the design loses, whatever the agent calls it", async () => {
+  const { session, designId } = await agentWithPendingDeletions();
+  await call(session, DELETE_TOOL, {
+    ...removal(designId, "C1"),
+    action_id: `delete_mislabelled_${designId}`,
+    entities: [
+      { entityId: "C2", entityKind: "part", reason: "C1 is unused" },
+      { entityId: "C2", entityKind: "part" },
+    ],
+  });
+  const { envelope } = (await waiting(designId)).at(-1)! as {
+    envelope: { operations: Array<{ title: string; summary: string }> };
+  };
+  const { symbol } = (await domain!.designer.getSchematicProjection(
+    designId,
+  ))!.parts.find((part) => part.reference === "C2")!;
+  const [explained, unexplained] = envelope.operations;
+  assert.equal(explained!.title, `Delete part C2 (${symbol.name})`);
+  assert.equal(explained!.summary, "Agent's reason: C1 is unused");
+  assert.equal(unexplained!.title, explained!.title);
+  assert.equal(unexplained!.summary, "The agent gave no reason.");
+});
+
+test("active session allowances are listed with the proposals until their session ends", async () => {
+  const { session, designId, first } = await agentWithPendingDeletions();
+  assert.deepEqual((await undecided()).grants, []);
+  assert.equal((await allowSession(first)).status, 201);
+  const [grant, ...others] = (await undecided(designId)).grants;
+  assert.deepEqual(others, []);
+  const { chatId, scopeKey, toolName, kind } = await stored(first);
+  assert.equal(grant!.chatId, chatId);
+  assert.equal(grant!.scopeKey, scopeKey);
+  assert.equal(grant!.toolName, toolName);
+  assert.equal(grant!.proposalKind, kind);
+  assert.equal(grant!.designId, designId);
+  assert.equal(
+    grant!.source,
+    (await domain!.service.host.store.conversations.getChat(chatId))!.title,
+  );
+  assert.equal((await undecided()).grants.length, 1);
+  assert.deepEqual((await undecided("other")).grants, []);
+  await mcp("DELETE", session);
+  assert.deepEqual((await undecided()).grants, []);
+});
+
+test("listing reads each design's head once and never its projection", async () => {
+  const { designId } = await agentWithPendingDeletions();
+  const getDesign = mock.method(domain!.designer, "getDesign");
+  const getDesignHead = mock.method(domain!.designer, "getDesignHead");
+  assert.equal((await waiting(designId)).length, 2);
+  assert.equal(getDesign.mock.callCount(), 0);
+  assert.equal(getDesignHead.mock.callCount(), 1);
+});
+
+test("one unreadable proposal does not hide the others", async () => {
+  const { designId, first, second } = await agentWithPendingDeletions();
+  const { database } = domain!.service.host.store as NodeSqliteAssistantStore;
+  const damage = (envelope: string) =>
+    database.run("UPDATE proposals SET envelope = $envelope WHERE id = $id", {
+      $envelope: envelope,
+      $id: first,
+    });
+  damage("{");
+  assert.deepEqual(await waitingIds(designId), [second]);
+  assert.deepEqual(await waitingIds(), [second]);
+
+  damage("{}");
+  const [unreadable, healthy] = await waiting(designId);
+  assert.equal(healthy!.id, second);
+  assert.equal(healthy!.unreadable, undefined);
+  assert.equal(unreadable!.id, first);
+  assert.equal(unreadable!.unreadable, true);
+  assert.equal(unreadable!.toolName, DELETE_TOOL);
+  assert.equal((await approve(first)).status, 403);
+  assert.equal(
+    (await proposalRequest(domain!, first, "reject", {})).status,
+    200,
+  );
+  assert.deepEqual(await waitingIds(), [second]);
+});
+
+test("proposals whose design or chat is gone stay listed so the user can reject them", async () => {
+  const { designId, first, second } = await agentWithPendingDeletions();
+  await deleteDesign(designId);
+  assert.deepEqual(await waitingIds(), [first, second]);
+  const [gone] = await waiting();
+  assert.equal(gone!.currentRevision, null);
+  assert.equal(gone!.designName, null);
+  const { store } = domain!.service.host;
+  await store.conversations.deleteChat((await stored(first)).chatId);
+  for (const item of await waiting()) assert.equal(item.source, null);
 });

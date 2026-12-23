@@ -19,6 +19,7 @@ import type { ContextResolver } from "../context-resolver";
 import { ACTION_ID_DESC, isValidActionId } from "./action-id";
 import {
   buildProjectionIndex,
+  describeSchematicEntity,
   planNetConnect,
   resolvePartTarget,
   resolvePinTarget,
@@ -3285,8 +3286,10 @@ export function makeDesignerProposeSchematicDeletionsTool(
         operations.push({
           id: `${proposalId}:delete:${operations.length}`,
           kind: "designer.delete_entity",
-          title: `Delete ${entity.entityKind}`,
-          summary: entity.reason ?? `Delete ${entity.entityKind} ${entityId}.`,
+          title: `Delete ${describeSchematicEntity(schematic, entity.entityKind, entityId)}`,
+          summary: entity.reason
+            ? `Agent's reason: ${entity.reason}`
+            : "The agent gave no reason.",
           riskLevel: "destructive",
           payload: {
             type: "delete_entity",
