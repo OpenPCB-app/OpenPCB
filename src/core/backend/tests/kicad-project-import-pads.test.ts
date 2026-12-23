@@ -393,6 +393,7 @@ function projectZip(board: string): Uint8Array {
       fileName: fileName!,
       text: text!,
     })),
+    new Date(0),
   );
 }
 
