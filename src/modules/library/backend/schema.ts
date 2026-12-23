@@ -74,6 +74,16 @@ export const footprints = sqliteTable(
   }),
 );
 
+/** The row as it was before `footprint-frame-repair.ts` converted it. */
+export const footprintFrameBackups = sqliteTable(
+  "library_footprint_frame_backups",
+  {
+    footprintId: text("footprint_id").primaryKey(),
+    dataJson: text("data_json").notNull(),
+    backedUpAt: text("backed_up_at").notNull(),
+  },
+);
+
 export const footprintModels = sqliteTable("library_footprint_models", {
   footprintId: text("footprint_id")
     .primaryKey()

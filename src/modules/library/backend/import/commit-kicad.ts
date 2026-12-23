@@ -15,7 +15,11 @@ import {
   buildPlaceholderFootprintDataJson,
   findPlaceholderFootprintId,
 } from "../builtins/placeholder-footprint";
-import { ImportValidationError, parseImportBundle } from "./inspect-kicad";
+import {
+  ImportValidationError,
+  parseImportBundle,
+  validateImportedSymbol,
+} from "./inspect-kicad";
 import type { CommitKicadRequest, CommitKicadResponse } from "./types";
 import {
   type FootprintWithPads,
@@ -23,6 +27,8 @@ import {
   validateSymbolPinsCoverFootprintPads,
 } from "./validate-pads";
 import { buildIdentityPinMapJson } from "./pinmap";
+import { classifyFootprintData } from "./footprint-frame-class";
+import { frameProvenance } from "./frame-qualification";
 
 function trimOrEmpty(value: string): string {
   return value.trim();
@@ -111,7 +117,9 @@ function findExistingFootprintId(
 
     if (
       rowSourceHash === sourceHash &&
-      rowNormalizedId === normalizedFootprintId
+      rowNormalizedId === normalizedFootprintId &&
+      // Never hand out a row that is still stored mirrored or unproven.
+      classifyFootprintData(data).frameClass === "kicad-converted"
     ) {
       return row.id;
     }
@@ -119,75 +127,21 @@ function findExistingFootprintId(
   return null;
 }
 
-/** Drill fields the installed `@openpcb/kicad-import` preview represents. */
-export interface KicadDrillCapability {
-  plating: boolean;
-  slots: boolean;
-}
-
-// One NPTH pad with an oval (slotted) drill: the preview keeps `plated` /
-// `drillSlotMm` only once the package can represent them.
-const DRILL_PROBE_FOOTPRINT = `(footprint "openpcb_drill_capability_probe" (layer "F.Cu")
-  (pad "" np_thru_hole oval (at 0 0) (size 0.6 1.7) (drill oval 0.6 1.7) (layers "*.Cu" "*.Mask")))`;
-
-let probedDrillCapability: KicadDrillCapability | null = null;
-let drillCapabilityOverride: KicadDrillCapability | null = null;
-
-function probeDrillCapability(): KicadDrillCapability {
-  try {
-    const bundle = parseImportBundle({
-      symbolLibrary: null,
-      footprints: [
-        { fileName: "drill-probe.kicad_mod", content: DRILL_PROBE_FOOTPRINT },
-      ],
-    });
-    const pad = bundle.normalizedFootprints[0]?.preview.pads[0];
-    if (!pad) return { plating: false, slots: false };
-    return { plating: "plated" in pad, slots: "drillSlotMm" in pad };
-  } catch {
-    return { plating: false, slots: false };
-  }
-}
-
-/** Feature-detected once per process (H14 §3.7); fail closed on probe error. */
-export function kicadDrillCapability(): KicadDrillCapability {
-  if (drillCapabilityOverride) return drillCapabilityOverride;
-  probedDrillCapability ??= probeDrillCapability();
-  return probedDrillCapability;
-}
-
-export function setKicadDrillCapabilityForTesting(
-  capability: KicadDrillCapability | null,
-): void {
-  drillCapabilityOverride = capability;
-}
-
 /**
- * Unnumbered pads are mechanical (NPTH pegs, mounting holes) and are only
- * accepted once plating and slots survive into the preview; until then a
- * drilled unnumbered pad would import as a plated round hole, so it is
- * rejected with a reason the import wizard can show as is.
+ * A KiCad footprint is imported whole or not at all: a lost hole or missing
+ * copper would only show up on the finished board. Pads without a number are
+ * fine here. They are pegs, mounting holes, shields and fiducials.
  */
-function validateImportedFootprintPads(footprint: FootprintWithPads): void {
-  const capability = kicadDrillCapability();
-  if (capability.plating && capability.slots) {
-    validateFootprintPads(footprint, { allowUnnumberedPads: true });
-    return;
-  }
-  // The pinned parser drops `(drill oval …)` diameters, so a through-hole
-  // layer counts as a hole too.
-  const drilledUnnumbered = footprint.pads.some(
-    (pad) =>
-      (pad.number ?? "").trim().length === 0 &&
-      ((typeof pad.drillDiameterMm === "number" && pad.drillDiameterMm > 0) ||
-        pad.layer === "*.Cu"),
-  );
-  if (drilledUnnumbered) {
+export function validateImportedFootprint(
+  footprint: FootprintWithPads,
+  blockers: readonly string[] | undefined,
+): void {
+  if (blockers && blockers.length > 0) {
     throw new ImportValidationError(
-      `Footprint "${footprint.name}" has non-plated or slotted holes this version can't represent yet.`,
+      `Footprint "${footprint.name}" can't be imported correctly yet: ${blockers.join("; ")}.`,
     );
   }
-  validateFootprintPads(footprint);
+  validateFootprintPads(footprint, { allowUnnumberedPads: true });
 }
 
 function dedupeTags(values: readonly string[]): string[] {
@@ -220,6 +174,7 @@ export function commitKicadImport(
       "Selected symbol is not present in import payload",
     );
   }
+  validateImportedSymbol(parsed, selectedSymbol);
 
   const selectedFootprint = symbolOnlyImport
     ? null
@@ -251,11 +206,14 @@ export function commitKicadImport(
     );
   }
 
-  // Strict pad validation — empty pad numbers or zero-pad footprints fail at
-  // import time, not later on the PCB tab. Pin↔pad subset enforced when both
+  // Lost holes, unrepresentable copper and zero-pad footprints fail at import
+  // time, not later on the PCB tab. Pin↔pad subset enforced when both
   // a symbol and footprint are selected (skipped for symbol-only import).
   if (selectedFootprint) {
-    validateImportedFootprintPads(selectedFootprint.preview);
+    validateImportedFootprint(
+      selectedFootprint.preview,
+      parsed.footprintBlockers[selectedFootprint.id],
+    );
     validateSymbolPinsCoverFootprintPads(
       selectedSymbol,
       selectedFootprint.preview,
@@ -324,6 +282,7 @@ export function commitKicadImport(
           fileName: parsed.raw.footprintFileByName[selectedFootprint.name],
           importedAt: now,
           sourceHash: selectedFootprint.sourceHash,
+          ...frameProvenance(selectedFootprint.preview),
         },
         parser: {
           warnings: rawFootprint?.warnings ?? [],

@@ -1,5 +1,5 @@
 /**
- * Installed-package frame detection (H13 §3.2.4, KF1).
+ * K→C transform version of the KiCad intake (H13 §3.2.4, KF1).
  *
  * Reads `KICAD_FOOTPRINT_TRANSFORM_VERSION` off the installed
  * `@openpcb/kicad-import` structurally, so this file typechecks against the
@@ -20,6 +20,17 @@ export function installedKicadTransformVersion(): number | null {
   return typeof v === "number" && Number.isInteger(v) && v >= 1 ? v : null;
 }
 
+/** The transform version this repository's own conversion implements (KF1 §2). */
+export const KICAD_INTAKE_TRANSFORM_VERSION = 1;
+
+/**
+ * The K→C transform version of a freshly parsed footprint: the package's own when
+ * it converts, else the one `kicad-footprint-canonical.ts` applies.
+ */
+export function kicadIntakeTransformVersion(): number {
+  return installedKicadTransformVersion() ?? KICAD_INTAKE_TRANSFORM_VERSION;
+}
+
 /** Reads the producer stamp from a server-built preview (never from a client payload). */
 export function readPreviewFrame(
   preview: unknown,
@@ -28,8 +39,16 @@ export function readPreviewFrame(
   return parseFootprintFrame((preview as { frame?: unknown }).frame);
 }
 
+/** `{ frame }` for a row's `provenance`, from the stamp on a server-built preview. */
+export function frameProvenance(preview: unknown): {
+  frame?: FootprintFrameProvenance;
+} {
+  const frame = readPreviewFrame(preview);
+  return frame ? { frame } : {};
+}
+
 export function isKicadConversionQualified(): boolean {
   return QUALIFIED_KICAD_TRANSFORM_VERSIONS.includes(
-    installedKicadTransformVersion() ?? -1,
+    kicadIntakeTransformVersion(),
   );
 }

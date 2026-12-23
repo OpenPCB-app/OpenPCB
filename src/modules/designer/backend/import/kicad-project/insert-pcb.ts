@@ -6,10 +6,12 @@
  *   1. Seed PCB placements from those schematic parts (via the existing
  *      syncPcbPlacementsFromSchematic helper), then override each placement's
  *      positionMm / rotationDeg / layer with the values from the .kicad_pcb.
+ *      Every KiCad coordinate and angle goes through the import's one
+ *      `KicadBoardFrame` (KF1); none is read directly here.
  *   2. Insert PcbTrace entities — one polyline per KiCad segment with two
  *      points. Retain the parser's source net name beside a null id; commit
- *      resolves exact named-net hints inside the same transaction after all
- *      copper is inserted. Anonymous or unmatched hints remain unassigned.
+ *      resolves it inside the same transaction after all copper is inserted,
+ *      through the pads of that net. A net it can't identify stays unassigned.
  *   3. Insert PcbVia entities with the same source-name provenance.
  */
 
@@ -42,13 +44,16 @@ import {
 import type {
   ParsedKicadPcb,
   ParsedKicadPcbFootprint,
-  ParsedKicadPcbPoint,
   ParsedKicadPcbZone,
 } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import { schematicParts } from "../../schema";
 import { eq } from "drizzle-orm";
+import {
+  KICAD_CANONICAL_FRAME_V1,
+  type KicadBoardFrame,
+  type KicadSide,
+} from "./kicad-frame";
 
-const NM_PER_MM = 1_000_000;
 const COPPER_LAYERS: readonly PcbCopperLayerId[] = [
   "F.Cu",
   "In1.Cu",
@@ -74,7 +79,10 @@ export interface PcbInsertOptions {
   pcb: ParsedKicadPcb;
   /** refdes → partId map produced by insert-schematic. */
   partIdByRefdes: Map<string, string>;
+  /** Board centre, already in OpenPCB coordinates. */
   boardCenterMm: { x: number; y: number };
+  /** The import's one KiCad → OpenPCB frame. */
+  frame?: KicadBoardFrame;
 }
 
 export function insertPcbEntities(
@@ -82,6 +90,7 @@ export function insertPcbEntities(
   options: PcbInsertOptions,
   timestamp: string,
 ): PcbInsertResult {
+  const frame = options.frame ?? KICAD_CANONICAL_FRAME_V1;
   const result: PcbInsertResult = {
     placementsSeeded: 0,
     placementsRepositioned: 0,
@@ -120,6 +129,7 @@ export function insertPcbEntities(
   result.placementsSeeded = seeded.length;
 
   const placementByPartId = new Map(seeded.map((p) => [p.partId, p]));
+  const placedPartIds = new Set<string>();
 
   // Reposition each seeded placement using the .kicad_pcb footprint's at/layer.
   for (const fp of options.pcb.footprints) {
@@ -134,14 +144,23 @@ export function insertPcbEntities(
     }
     const placement = placementByPartId.get(partId);
     if (!placement) continue;
-    const layer = pickCopperLayer(fp.layer);
-    const mirrored = layer === "B.Cu";
+    // The library footprint was taken from the first instance of a reference.
+    if (placedPartIds.has(partId)) {
+      result.warnings.push({
+        code: "pcb_placement_skipped_no_part",
+        severity: "warning",
+        message: `PCB footprint '${fp.reference}' (${fp.libId}) repeats a reference that is already placed; placement skipped.`,
+      });
+      continue;
+    }
+    placedPartIds.add(partId);
+    const side = footprintSide(fp);
     const repositioned: PcbPlacedPart = {
       ...placement,
-      positionMm: { x: fp.at.xMm, y: fp.at.yMm },
-      rotationDeg: normalize360(fp.rotationDeg),
-      layer,
-      mirrored,
+      positionMm: frame.pointMm(fp.at),
+      rotationDeg: frame.placementRotationDeg(fp.rotationDeg, side),
+      layer: side === "back" ? "B.Cu" : "F.Cu",
+      mirrored: frame.placementMirrored(side),
     };
     upsertPcbPlacement(tx, options.designId, repositioned, timestamp);
     result.placementsRepositioned += 1;
@@ -152,6 +171,8 @@ export function insertPcbEntities(
   let arcDerivedCount = 0;
   for (const segment of options.pcb.segments) {
     const layer = pickCopperLayer(segment.layer);
+    const start = frame.point(segment.start);
+    const end = frame.point(segment.end);
     const trace: PcbTrace = {
       id: crypto.randomUUID(),
       // Commit resolves exact named hints after insertion, preserving this
@@ -161,24 +182,13 @@ export function insertPcbEntities(
       netClassId: "default",
       layer,
       widthMm: segment.widthMm,
-      pointsNm: [
-        {
-          x: Math.round(segment.start.xMm * NM_PER_MM),
-          y: Math.round(segment.start.yMm * NM_PER_MM),
-        },
-        {
-          x: Math.round(segment.end.xMm * NM_PER_MM),
-          y: Math.round(segment.end.yMm * NM_PER_MM),
-        },
-      ],
-      segmentMode: isAxisAligned(segment.start, segment.end)
-        ? "manhattan-90"
-        : "manhattan-45",
+      pointsNm: [start, end],
+      segmentMode:
+        start.x === end.x || start.y === end.y
+          ? "manhattan-90"
+          : "manhattan-45",
     };
-    if (
-      trace.pointsNm[0]!.x === trace.pointsNm[1]!.x &&
-      trace.pointsNm[0]!.y === trace.pointsNm[1]!.y
-    ) {
+    if (start.x === end.x && start.y === end.y) {
       result.segmentsDropped += 1;
       continue;
     }
@@ -204,7 +214,7 @@ export function insertPcbEntities(
       netId: null,
       netName: v.netName ?? null,
       netClassId: "default",
-      centerMm: { x: v.at.xMm, y: v.at.yMm },
+      centerMm: frame.pointMm(v.at),
       diameterMm: v.sizeMm,
       drillMm: v.drillMm,
       fromLayer,
@@ -232,8 +242,8 @@ export function insertPcbEntities(
   }
 
   // ─── Zones + keepouts (S3a contract §8) ───
-  insertKeepouts(tx, options, timestamp, result);
-  insertZones(tx, options, timestamp, result);
+  insertKeepouts(tx, options, frame, timestamp, result);
+  insertZones(tx, options, frame, timestamp, result);
   if (result.zonesInserted > 0 || result.keepoutsInserted > 0) {
     result.warnings.push({
       code: "pcb_zones_imported",
@@ -256,13 +266,14 @@ export function insertPcbEntities(
 function insertKeepouts(
   tx: DbClient,
   options: PcbInsertOptions,
+  frame: KicadBoardFrame,
   timestamp: string,
   result: PcbInsertResult,
 ): void {
   for (const k of options.pcb.keepouts) {
     const layers = warnNonCopperLayers(k.layers, "Rule area", k.name, result);
     if (layers.length === 0) continue;
-    const pointsMm = toPointsMm(k.polygonPointsMm);
+    const pointsMm = k.polygonPointsMm.map(frame.pointMm);
     if (!warnRingValid(pointsMm, "Rule area", k.name, result)) continue;
     // Holes included: ignoring one only widens the forbidden area, which is
     // the safe direction for a rule area (contract §8).
@@ -291,13 +302,15 @@ function insertKeepouts(
 function insertZones(
   tx: DbClient,
   options: PcbInsertOptions,
+  frame: KicadBoardFrame,
   timestamp: string,
   result: PcbInsertResult,
 ): void {
   for (const z of options.pcb.zones) {
     const layers = warnNonCopperLayers(z.layers, "Zone", z.name, result);
     if (layers.length === 0) continue;
-    const pointsMm = toPointsMm(z.polygonPointsMm);
+    const pointsMm = z.polygonPointsMm.map(frame.pointMm);
+    const holesMm = z.holes.map((hole) => hole.map(frame.pointMm));
     if (!warnRingValid(pointsMm, "Zone", z.name, result)) continue;
     if (z.fillModeHatch) {
       result.warnings.push({
@@ -313,7 +326,7 @@ function insertZones(
         message: `Zone ${zoneLabel(z.name)} has ${z.extraContours} additional outline(s); only the first was imported.`,
       });
     }
-    const region = buildZoneRegion(pointsMm, z.holes);
+    const region = buildZoneRegion(pointsMm, holesMm);
     // A cutout that survives flattening as an unusable ring is never DROPPED
     // (that would pour more copper than drawn): the zone comes in disabled,
     // keeping the holes, and the user fixes it (copper-pour contract §11).
@@ -338,7 +351,7 @@ function insertZones(
         tx,
         options.designId,
         // A fresh region per row: two layers must not alias one points array.
-        buildZone(z, layer, buildZoneRegion(pointsMm, z.holes), holesUsable, timestamp),
+        buildZone(z, layer, buildZoneRegion(pointsMm, holesMm), holesUsable, timestamp),
         timestamp,
       );
       result.zonesInserted += 1;
@@ -349,9 +362,11 @@ function insertZones(
 /** Outline plus its cutouts; an empty cutout list leaves the key off (§11). */
 function buildZoneRegion(
   pointsMm: readonly PcbPointMm[],
-  holes: readonly ParsedKicadPcbPoint[][],
+  holes: readonly PcbPointMm[][],
 ): PcbZone["region"] {
-  const holesMm = holes.map(toPointsMm).filter((hole) => hole.length >= 3);
+  const holesMm = holes
+    .filter((hole) => hole.length >= 3)
+    .map((hole) => hole.map((p) => ({ x: p.x, y: p.y })));
   return {
     kind: "polygon",
     pointsMm: pointsMm.map((p) => ({ x: p.x, y: p.y })),
@@ -433,10 +448,6 @@ function warnRingValid(
   return false;
 }
 
-function toPointsMm(points: readonly ParsedKicadPcbPoint[]): PcbPointMm[] {
-  return points.map((p) => ({ x: p.xMm, y: p.yMm }));
-}
-
 function zoneLabel(name: string | null): string {
   return name ? `'${name}'` : "(unnamed)";
 }
@@ -446,33 +457,8 @@ function pickCopperLayer(layer: string): PcbCopperLayerId {
   return isCopperLayerId(layer) ? layer : "F.Cu";
 }
 
-function normalize360(value: number): number {
-  return ((Math.round(value) % 360) + 360) % 360;
-}
-
-function isAxisAligned(
-  a: { xMm: number; yMm: number },
-  b: { xMm: number; yMm: number },
-): boolean {
-  return a.xMm === b.xMm || a.yMm === b.yMm;
-}
-
-export function adjustBoardCenter(outline: ParsedKicadPcb["boardOutline"]): {
-  x: number;
-  y: number;
-} {
-  if (!outline) return { x: 0, y: 0 };
-  return {
-    x: (outline.minXMm + outline.maxXMm) / 2,
-    y: (outline.minYMm + outline.maxYMm) / 2,
-  };
-}
-
-/**
- * Re-export for tests: build a footprint summary string for logging.
- */
-export function summarizeFootprint(fp: ParsedKicadPcbFootprint): string {
-  return `${fp.reference} (${fp.libId}) @ ${fp.at.xMm.toFixed(2)},${fp.at.yMm.toFixed(2)} mm on ${fp.layer}`;
+export function footprintSide(fp: ParsedKicadPcbFootprint): KicadSide {
+  return fp.layer === "B.Cu" ? "back" : "front";
 }
 
 /**

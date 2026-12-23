@@ -133,6 +133,7 @@ export const KICAD_IMPORT_WARNING_ENTRIES = [
   capability("component_unresolved", "components", PERMANENT, "part", "Some parts couldn't be imported and are missing from the design"),
   capability("schematic_part_detail_unavailable", "components", PERMANENT, "part", "Some library parts had no placement data and were left out"),
   capability("pcb_placement_skipped_no_part", "components", PERMANENT, "footprint", "PCB footprints without a matching schematic symbol were left out"),
+  capability("pcb_pads_mismatch", "components", PERMANENT, "placement", "Some pads don't match the KiCad board"),
   capability("footprint_missing_lib_id", "components", PERMANENT, "footprint", "Footprints without a library ID were skipped"),
   capability("footprint_manufacturing_token_unsupported", "components", "footprint_changed", "placement", "Some footprints use pad or footprint manufacturing settings this version can't represent yet, so their copper, mask or paste would differ from KiCad"),
   cosmetic("footprint_cosmetic_token_unsupported", "components", "Some footprint silkscreen or fabrication details couldn't be imported"),

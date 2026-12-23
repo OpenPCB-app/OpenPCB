@@ -19,7 +19,10 @@ import {
   symbols,
 } from "../schema";
 import { getDb } from "../queries";
+import { validateImportedFootprint } from "./commit-kicad";
+import { frameProvenance } from "./frame-qualification";
 import { ImportValidationError, parseImportBundle } from "./inspect-kicad";
+import { validateSymbolPins } from "./validate-symbol";
 import type { CommitKicadResponse } from "./types";
 import {
   validateFootprintPads,
@@ -93,9 +96,7 @@ export function commitDrawnImport(
 
   // Build symbol model from drawn source
   const symbolSource = input.drawnSymbol.source;
-  if (!symbolSource.pins || symbolSource.pins.length === 0) {
-    throw new ImportValidationError("Drawn symbol must have at least one pin");
-  }
+  validateSymbolPins(symbolSource.name, symbolSource.pins ?? []);
 
   const symbolModel = buildSymbolRenderModel(symbolSource, {
     preserveOrigin: true,
@@ -178,7 +179,10 @@ export function commitDrawnImport(
     if (!selectedFp) {
       throw new ImportValidationError("Selected footprint not found in files");
     }
-    validateFootprintPads(selectedFp.preview);
+    validateImportedFootprint(
+      selectedFp.preview,
+      parsed.footprintBlockers[selectedFp.id],
+    );
     validateSymbolPinsCoverFootprintPads(symbolSource, selectedFp.preview);
     const rawFp = parsed.raw.footprintById[selectedFp.id];
     pinMapJson = buildIdentityPinMapJson(symbolSource, selectedFp.preview);
@@ -192,6 +196,7 @@ export function commitDrawnImport(
         fileName: parsed.raw.footprintFileByName[selectedFp.name],
         importedAt: now,
         sourceHash: selectedFp.sourceHash,
+        ...frameProvenance(selectedFp.preview),
       },
       parser: { warnings: rawFp?.warnings ?? [] },
       normalized: selectedFp,

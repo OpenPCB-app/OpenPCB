@@ -5,10 +5,11 @@ Cross-item contract (H13 / OPENPCB-61, slice OP1). Not a numbered hardening sess
 OpenPCB: footprint import, project import, schematic import, library migration, CoreLibrary packing,
 3D, export.
 
-Status: the contract is binding now. The shared-package conversion (`@openpcb/kicad-import` 0.2.0,
-SH1) and the code that implements the rules below land in later H13 slices (OP2..OP13). Until
-`kicad-import-v0.2.0` is pinned (OP7), the pinned 0.1.2 importer still stores footprint geometry in
-the K frame; the qualification rules in §6 exist to tell the two apart.
+Status: binding and implemented. The pinned `@openpcb/kicad-import` 0.1.2 still copies KiCad's
+numbers as they are, so the conversion runs in this repository, at the library intake boundary
+(`src/modules/library/backend/import/kicad-footprint-canonical.ts`). A package that exports
+`KICAD_FOOTPRINT_TRANSFORM_VERSION` converts for itself, and that module then only passes its result
+on. The conversion is never applied twice.
 
 ## 1. Frames
 
@@ -118,11 +119,11 @@ converts again.
 
 | Data path | The ONE transform site | Everything downstream |
 |---|---|---|
-| `.kicad_mod` to library (wizard, ZIP, drawn+imported, project ingestion, CoreLibrary batch import) | `kicadPointToCanonical` / `kicadPadToCanonical` in `@openpcb/kicad-import` `src/frame.ts`, called only from the `build-preview-models.ts` footprint functions | stores C. `raw` stays K by contract and is never rendered. Any reader comparing `raw` with `preview` goes through the §2 geometry relation of the preview's stamped transform version |
+| `.kicad_mod` to library (wizard, ZIP, drawn+imported, project ingestion, CoreLibrary batch import) | `canonicalKicadFootprint` in `library/backend/import/kicad-footprint-canonical.ts`, called through `parseImportBundle`; once the package is qualified, `src/frame.ts` in `@openpcb/kicad-import` | stores C. `raw` stays K by contract and is never rendered. Any reader comparing `raw` with `preview` goes through the §2 geometry relation of the preview's stamped transform version |
 | `.kicad_pcb` board-instance footprint to library form | `unplaceBoardFootprint` (K to K normalization: un-rotate angles, un-flip back side; `src/shared/kicad-frame/`), then the row above | as above |
 | `.kicad_pcb` board items (placements, tracks, arcs, vias, zones, keepouts, outline, board graphics) and `.kicad_sch` positions | `KicadBoardFrame` in `kicad-frame.ts`, called by H14's `frame-port.ts` call sites | C |
-| Legacy library rows | re-derivation from `raw` through the first row (OP8) | C |
-| CoreLibrary `.opclib` | precomputed at pack time through the first row (CL2) | C; intake verifies signature and stamp |
+| Legacy library rows, and rows of an `.opclib` packed before the conversion | `builtins/footprint-frame-repair.ts`: re-derivation from `raw` through the first row, or a plain mirror of the stored model when the source text is gone | C |
+| CoreLibrary `.opclib` packed after it | precomputed at pack time through the first row (CL2) | C; intake verifies signature and stamp |
 | Snapshots, projections, undo, save/reopen, cloud sync, export | **none** | C |
 
 Guard (test, OP9): `kicad-frame-boundary.test.ts` reads the source of the designer import planner
@@ -154,7 +155,7 @@ interface FootprintFrameProvenance {
   frame: "openpcb-y-up";
   origin: "kicad-converted" | "authored";
   transformVersion: number;   // kicad-converted: >= 1; authored: 0
-  tool: string;               // "@openpcb/kicad-import" | "openpcb-editor" | "ipc-7351b" | "parametric:<id>"
+  tool: string;               // "openpcb/kicad-footprint-canonical" | "@openpcb/kicad-import" | "openpcb-editor" | "ipc-7351b" | "parametric:<id>"
 }
 ```
 
@@ -168,25 +169,33 @@ classification, never from `source_id` and never copied. Clones and cloud repack
 launder a stamp: an unsigned row with a lying stamp fails the geometry relation. Stamps whose
 `transformVersion` is not in `QUALIFIED_KICAD_TRANSFORM_VERSIONS` (currently `[1]`) are `ambiguous`.
 
-The producer of `kicad-converted` data (`@openpcb/kicad-import` >= 0.2.0) stamps every preview it
-builds. The installed package version is detected by the presence of
-`KICAD_FOOTPRINT_TRANSFORM_VERSION`; on 0.1.2 detection returns null and nothing qualifies.
+Both producers of `kicad-converted` data stamp every preview they build. The class is computed
+whenever a row is read (`import/footprint-frame-class.ts`) and is not stored; a placement snapshot
+carries the class its row had. `signed-pack` trust is reserved for packs that ship no `raw`; nothing
+grants it yet.
 
 ## 6. Qualification and blocking rules
 
 - **Intake is qualification-based.** A KiCad footprint is accepted as `kicad-converted` only if the
   installed package is qualified, the server-built preview carries a matching stamp, and the §2
-  relation holds for its raw pads. Unqualified input is rejected when
-  `library.footprintIntakeQuarantine` is on and stored as `legacy-kicad-ydown` otherwise.
-  A `.opclib` is accepted only when every footprint classifies as `kicad-converted` or `authored`.
+  relation holds for its raw pads. A footprint whose copper or holes the model can't hold is refused
+  with the reason. `library.footprintIntakeQuarantine` still refuses all of it in release builds until
+  the user lifts it. A `.opclib` packed before the conversion is converted while it is installed; a
+  footprint that can't be proven keeps its geometry and blocks export where it is placed.
 - **Legacy data is never auto-flipped in place on designs.** Placed copper is never moved. A design
   is classified from its placements' library snapshots (and a sticky legacy-project-import finding
   for boards imported before this contract); legacy or ambiguous designs are blocked from
-  manufacturing export in every build. Resolution is by user command under undo
-  (`refresh_part_footprint`, same-footprint mode) or by re-import of the project.
-- **Library rows** are rewritten only when `user.local`, proven legacy by geometry, and only after a
-  whole-DB snapshot plus a per-row backup of the prior `data_json` (OP8, re-pin-gated). Pack rows
-  are never rewritten.
+  manufacturing export in every build (`export/footprint-frame-gate.ts`, code
+  `FOOTPRINT_FRAME_UNQUALIFIED`), and the editor says so in one notice. Resolution is by user command
+  under undo (`refresh_part_footprint`) or by re-import of the project. A footprint whose copper reads
+  the same in both frames (two pads on the x axis) never blocks.
+- **Library rows** are rewritten on start-up only when proven legacy, and only after a whole-DB
+  snapshot (`<database>.before-footprint-conversion`, written once) plus a per-row backup of the prior
+  `data_json` in `library_footprint_frame_backups`. This includes the installed rows of a pack, which
+  a re-import would not refresh; the pack file is never touched.
+- **SOT-23 transistors of the beta core packs** were wired E-B-C, which only fitted real B-E-C parts
+  because the footprint was mirrored. Their pin map is corrected together with the footprint, never
+  separately.
 - `designer.outputQuarantine` (release) stays on until the user signs off. The frame blocker is
   data-driven and independent of any flag.
 

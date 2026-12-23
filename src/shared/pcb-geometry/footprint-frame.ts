@@ -13,7 +13,7 @@ import type {
   LibraryFootprintFrameClass,
   LibraryFootprintFrameEvidence,
 } from "../../sdks/library/types";
-import { rawPointMm, rawPolyPoints } from "./raw-graphics";
+import { mirrorRawGraphicY, rawPointMm, rawPolyPoints } from "./raw-graphics";
 
 // Derived from the SDK so this module imports `sdks` types only (H13 §3.11).
 type FootprintPreview = NonNullable<
@@ -471,4 +471,27 @@ function graphicsRelation(
   if (verbatimOnly > 0 && convertedOnly > 0) return "neither";
   if (verbatimOnly > 0) return "verbatim";
   return convertedOnly > 0 ? "converted-v1" : "invariant";
+}
+
+/**
+ * The raw KiCad graphics of a library row in the frame of the PLACED preview.
+ * The library may have been converted after the part was placed, so the placed
+ * geometry decides; the row's stamp only breaks a tie.
+ */
+export function rawGraphicsInPreviewFrame(
+  preview: FootprintPreview | null | undefined,
+  data: Record<string, unknown> | null | undefined,
+): Array<{ type?: string; layer?: string; data?: unknown }> {
+  const raw = data?.raw as { pads?: unknown; graphics?: unknown } | undefined;
+  if (!Array.isArray(raw?.graphics)) return [];
+  const graphics = raw.graphics.filter(
+    (g) => typeof g === "object" && g !== null,
+  ) as Array<{ type?: string; layer?: string; data?: unknown }>;
+  const relation = rawFrameRelation(preview, raw.pads, raw.graphics);
+  const provenance = data?.provenance as { frame?: unknown } | undefined;
+  const converted =
+    relation === "converted-v1" ||
+    (relation !== "verbatim" &&
+      parseFootprintFrame(provenance?.frame)?.origin === "kicad-converted");
+  return converted ? graphics.map(mirrorRawGraphicY) : graphics;
 }

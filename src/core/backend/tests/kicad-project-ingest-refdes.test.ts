@@ -5,13 +5,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { parseSexpr, type SExpr } from "@openpcb/kicad-parsers";
 import {
-  buildFootprintRawMap,
+  readBoardFootprintNodes,
   synthesizeFootprintContent,
 } from "../../../modules/designer/backend/import/kicad-project/ingest-library";
 
 function footprintNodeFrom(pcbSource: string, libId: string) {
-  const node = buildFootprintRawMap(pcbSource).get(libId);
+  const node = readBoardFootprintNodes(pcbSource).find((n) => n[1] === libId);
   if (!node) throw new Error(`fixture has no footprint '${libId}'`);
   return node;
 }
@@ -77,10 +78,11 @@ describe("synthesizeFootprintContent", () => {
     expect(out).toContain("(pad 1 smd rect");
   });
 
-  test("does not mutate the source node — the raw map stays reusable", () => {
-    const map = buildFootprintRawMap(PCB_KICAD8);
-    const node = map.get("Resistor_SMD:R_0201_0603Metric");
-    if (!node) throw new Error("fixture missing");
+  test("does not mutate the source node — the board nodes stay reusable", () => {
+    const node = footprintNodeFrom(
+      PCB_KICAD8,
+      "Resistor_SMD:R_0201_0603Metric",
+    );
 
     synthesizeFootprintContent(node);
 
@@ -100,15 +102,25 @@ describe("synthesizeFootprintContent", () => {
     );
   });
 
-  test("only the first board instance is kept, and it is normalized", () => {
-    // buildFootprintRawMap keeps the FIRST instance per lib_id — that is
-    // exactly why the literal used to leak. Assert the leak is closed.
-    const map = buildFootprintRawMap(PCB_KICAD8);
-    expect(map.size).toBe(1);
-    const out = synthesizeFootprintContent(
-      map.get("Resistor_SMD:R_0201_0603Metric")!,
-    );
-    expect(out).not.toContain("R6");
-    expect(out).not.toContain("R7");
+  test("every board instance is read, and each one is normalized", () => {
+    const nodes = readBoardFootprintNodes(PCB_KICAD8);
+    expect(nodes).toHaveLength(2);
+    for (const node of nodes) {
+      const out = synthesizeFootprintContent(node);
+      expect(out).toContain("REF**");
+      expect(out).not.toContain("R6");
+      expect(out).not.toContain("R7");
+    }
+  });
+
+  test("a number-like pad name survives the text round trip", () => {
+    const [node] = readBoardFootprintNodes(`(kicad_pcb
+      (footprint "Lib:Part" (layer "F.Cu")
+        (pad "01" smd rect (at 0 0)) (pad "1E1" smd rect (at 1 0))))`);
+    const pads = parseSexpr(synthesizeFootprintContent(node!)) as SExpr[][];
+    expect(pads.filter((n) => n[0] === "pad").map((n) => n[1])).toEqual([
+      "01",
+      "1E1",
+    ]);
   });
 });

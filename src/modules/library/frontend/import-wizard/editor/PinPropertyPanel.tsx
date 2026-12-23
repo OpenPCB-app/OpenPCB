@@ -71,6 +71,14 @@ interface PinRowProps {
 }
 
 function PinRow({ pin, selected }: PinRowProps): ReactElement {
+  const duplicate = useSymbolEditorStore(
+    (s) =>
+      pin.number.trim() !== "" &&
+      s.pins.some(
+        (other) =>
+          other.id !== pin.id && other.number.trim() === pin.number.trim(),
+      ),
+  );
   // Local drafts for text / number inputs. Kept in sync with the prop so
   // external store updates (undo/redo, paste, etc.) propagate to the UI
   // without clobbering the user's in-progress typing.
@@ -132,7 +140,12 @@ function PinRow({ pin, selected }: PinRowProps): ReactElement {
                 e.currentTarget.blur();
               }
             }}
-            className="h-6 w-full rounded border border-slate-300 bg-white px-1.5 font-mono text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            aria-invalid={duplicate}
+            className={`h-6 w-full rounded border bg-white px-1.5 font-mono text-[11px] text-slate-900 dark:bg-slate-900 dark:text-slate-100 ${
+              duplicate
+                ? "border-status-danger"
+                : "border-slate-300 dark:border-slate-700"
+            }`}
           />
         </label>
         <label className="min-w-0 flex-1 space-y-0.5">

@@ -1,4 +1,5 @@
 import { commentAttachmentResponse } from "./comments/attachment-response";
+import { assertFootprintFramesExportable } from "./export/footprint-frame-gate";
 import { assertNetIdentityExportable } from "./net-identity/export-gate";
 import { registerNetIdentityRoutes } from "./net-identity/routes";
 import {
@@ -3541,6 +3542,9 @@ export function registerRoutes(
     const pcb = await store.getPcbProjection(designId);
     if (!pcb) throw new NotFoundError(`Design '${designId}' not found`);
     assertNetIdentityExportable(pcb);
+    assertFootprintFramesExportable(
+      await store.getFootprintFrameReport(designId, pcb),
+    );
     const schematic = await store.getSchematicProjection(designId);
     const overrides = await store.listBomOverrides(designId);
     return textResponse(
@@ -3558,6 +3562,9 @@ export function registerRoutes(
       const pcb = await store.getPcbProjection(designId);
       if (!pcb) throw new NotFoundError(`Design '${designId}' not found`);
       assertNetIdentityExportable(pcb);
+      assertFootprintFramesExportable(
+        await store.getFootprintFrameReport(designId, pcb),
+      );
       const schematic = await store.getSchematicProjection(designId);
       const overrides = await store.listBomOverrides(designId);
 

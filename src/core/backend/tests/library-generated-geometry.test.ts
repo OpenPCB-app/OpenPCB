@@ -18,6 +18,7 @@ import {
   resolveGeneratedFootprint,
   UnqualifiedGeneratorError,
 } from "../../../modules/library/backend/import/resolve-generated-footprint";
+import { OFFERED_TEMPLATES } from "../../../modules/library/shared/template-policy";
 import { installedIpcQualification } from "../../../modules/library/shared/generator-qualification";
 
 const LEGACY_INSTALLED = installedIpcQualification() === null;
@@ -74,7 +75,7 @@ describe("template reproductions", () => {
         resolveGeneratedFootprint({
           generator: { kind: "template", templateId: template, params: values },
         }),
-      ).toThrow("overlap");
+      ).toThrow(UnqualifiedGeneratorError);
     });
   }
 
@@ -91,7 +92,7 @@ describe("template reproductions", () => {
   });
 
   for (const values of VALID_MOUNTING_ARRAYS) {
-    test(`valid all-"" mounting array ${JSON.stringify(values)} is accepted`, () => {
+    test(`mounting array ${JSON.stringify(values)} is clean, but not offered`, () => {
       const source = getTemplate("mounting-array")!.generate(values).source;
       expect(source.pads.every((p) => p.number === "")).toBe(true);
       expect(generatedGeometryDefects(source.pads)).toEqual([]);
@@ -99,9 +100,45 @@ describe("template reproductions", () => {
         resolveGeneratedFootprint({
           generator: { kind: "template", templateId: "mounting-array", params: values },
         }),
-      ).not.toThrow();
+      ).toThrow("isn't available");
     });
   }
+
+  test("a header that doesn't match the real part is refused", () => {
+    const header = (params: ParamValues) => () =>
+      resolveGeneratedFootprint({
+        generator: {
+          kind: "template",
+          templateId: "pin-header",
+          params: { rows: 2, pinsPerRow: 5, pitchMm: 2.54, ...params },
+        },
+      });
+    expect(header({ orientation: "horizontal" })).toThrow("swapped");
+    expect(header({ mount: "smd" })).toThrow("don't match real parts");
+    expect(header({ orientation: "horizontal", rows: 1 })).not.toThrow();
+  });
+
+  test("every offered template saves, with pins counted as in KiCad", () => {
+    expect(OFFERED_TEMPLATES.map((t) => t.id)).toEqual(["pin-header", "screw-terminal"]);
+    for (const template of OFFERED_TEMPLATES) {
+      const params = defaultValues(template.schema);
+      expect(() =>
+        resolveGeneratedFootprint({
+          generator: { kind: "template", templateId: template.id, params },
+        }),
+      ).not.toThrow();
+    }
+    // KiCad PinHeader_2x05_P2.54mm_Vertical, y up: 1 (0,0), 2 (2.54,0), 3 (0,-2.54).
+    const [a, b, c] = resolveGeneratedFootprint({
+      generator: {
+        kind: "template",
+        templateId: "pin-header",
+        params: { rows: 2, pinsPerRow: 5, pitchMm: 2.54 },
+      },
+    }).source.pads.map((pad) => pad.centerMm);
+    const turn = (b!.x - a!.x) * (c!.y - a!.y) - (b!.y - a!.y) * (c!.x - a!.x);
+    expect(turn).toBeCloseTo(-(2.54 ** 2), 6);
+  });
 
   test("every template's defaults generate clean geometry", () => {
     for (const template of PARAMETRIC_TEMPLATES) {

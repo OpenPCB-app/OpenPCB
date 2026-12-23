@@ -21,7 +21,6 @@ import {
   buildInspectReport,
   resolveProjectFiles,
 } from "../../../modules/designer/backend/import/kicad-project/inspect";
-import { setKicadDrillCapabilityForTesting } from "../../../modules/library/backend/import/commit-kicad";
 
 function isolateTestDb(label: string): void {
   resetSharedSqliteForTesting();
@@ -173,8 +172,10 @@ function buildSampleProjectEntries(): Array<{ name: string; bytes: Uint8Array }>
         (symbol "Device:R"
           (property "Reference" "R" (at 0 0 0))
           (property "Value" "R" (at 0 0 0))
-          (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
-          (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2"))
+          (symbol "R_1_1"
+            (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
+            (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2"))
+          )
         )
       )
       (symbol
@@ -266,8 +267,9 @@ function buildOffGridProjectZip(): Uint8Array {
         (symbol "Device:R"
           (property "Reference" "R" (at 0 0 0))
           (property "Value" "R" (at 0 0 0))
-          (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
-          (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2"))))
+          (symbol "R_1_1"
+            (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
+            (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2")))))
       ${symbol("R1", 50.0123, 60.0457, "11111111-1111-1111-1111-111111111111")}
       ${symbol("R2", -7.3331, 12.7019, "22222222-2222-2222-2222-222222222222")})`.trim();
   const pcbContent = `
@@ -305,9 +307,10 @@ function buildUsbCPegProjectZip(): Uint8Array {
         (symbol "Connector:USB_C_Pegs"
           (property "Reference" "J" (at 0 0 0))
           (property "Value" "USB_C_Pegs" (at 0 0 0))
-          (pin power_in line (at -5.08 2.54 0) (length 2.54) (name "VBUS") (number "A4"))
-          (pin power_in line (at -5.08 0 0) (length 2.54) (name "GND") (number "A1"))
-          (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "SHIELD") (number "S1"))))
+          (symbol "USB_C_Pegs_1_1"
+            (pin power_in line (at -5.08 2.54 0) (length 2.54) (name "VBUS") (number "A4"))
+            (pin power_in line (at -5.08 0 0) (length 2.54) (name "GND") (number "A1"))
+            (pin passive line (at -5.08 -2.54 0) (length 2.54) (name "SHIELD") (number "S1")))))
       (symbol (lib_id "Connector:USB_C_Pegs") (at 50 60 0) (unit 1)
         (uuid "33333333-3333-3333-3333-333333333333")
         (property "Reference" "J1" (at 0 0 0))
@@ -427,8 +430,8 @@ describe("KiCad project import (F3)", () => {
     expect(result.designName).toBe("blinky");
     expect(result.applied.copperLayerCount).toBe(2);
     expect(result.applied.boardOutline).toBe(true);
-    // Default 3 netclasses + 1 incoming "Power" (Default merges) = 4 unique.
-    expect(result.applied.netClassesIngested).toBeGreaterThanOrEqual(3);
+    // The project's own two classes, without OpenPCB's built-in ones.
+    expect(result.applied.netClassesIngested).toBe(2);
     // Full pipeline runs end-to-end now; nothing deferred for a complete
     // project with at least one resolvable schematic part.
     expect(result.applied.deferred).toEqual([]);
@@ -559,22 +562,23 @@ describe("KiCad project import (F3)", () => {
     const sch = (await sdk.getSchematicProjection(designId))!;
     const placement = (ref: string) =>
       pcb.placements.find((p) => p.reference === ref)!;
-    expect(placement("R1").positionMm).toEqual({ x: 25.4031, y: 20.0177 });
+    expect(placement("R1").positionMm).toEqual({ x: 25.4031, y: -20.0177 });
     expect(placement("R2")).toMatchObject({
-      positionMm: { x: -3.0071, y: 12.3459 },
-      rotationDeg: 90,
+      positionMm: { x: -3.0071, y: -12.3459 },
+      // KiCad 90° on the back: 90 + 180 in the mirrored placement (KF1 §3).
+      rotationDeg: 270,
       layer: "B.Cu",
       mirrored: true,
     });
     expect(pcb.traces.map((t) => t.pointsNm)).toEqual([
       [
-        { x: 24_453_100, y: 20_017_700 },
-        { x: 10_001_300, y: 20_017_700 },
+        { x: 24_453_100, y: -20_017_700 },
+        { x: 10_001_300, y: -20_017_700 },
       ],
     ]);
     const part = (ref: string) => sch.parts.find((p) => p.reference === ref)!;
-    expect(part("R1").positionNm).toEqual({ x: 50_012_300, y: 60_045_700 });
-    expect(part("R2").positionNm).toEqual({ x: -7_333_100, y: 12_701_900 });
+    expect(part("R1").positionNm).toEqual({ x: 50_012_300, y: -60_045_700 });
+    expect(part("R2").positionNm).toEqual({ x: -7_333_100, y: -12_701_900 });
 
     // Reopen (fresh runtime, same file): nothing is snapped on load.
     resetSharedSqliteForTesting();
@@ -629,52 +633,32 @@ describe("KiCad project import (F3)", () => {
     expect(partAfter("R2")).toEqual(part("R2"));
   });
 
-  // T-247 (H14 P0): J1 stays rejected, with a human reason, until the
-  // installed kicad-import represents plating and slots; then it imports.
-  test("USB-C J1 with unnumbered NPTH pegs: rejected without drill capability", async () => {
-    isolateTestDb("f3-j1-no-capability");
-    setKicadDrillCapabilityForTesting({ plating: false, slots: false });
-    try {
-      const sdk = await bootRuntime();
-      const result = await sdk.commitKicadProject({
-        archiveFileName: "usbc.zip",
-        archiveBytes: buildUsbCPegProjectZip(),
-      });
-      const unresolved = result.warnings.filter(
-        (w) => w.code === "component_unresolved",
-      );
-      expect(unresolved).toHaveLength(1);
-      expect(unresolved[0]!.message).toStartWith("J1: ");
-      expect(unresolved[0]!.message).toContain(
-        "has non-plated or slotted holes this version can't represent yet.",
-      );
-      expect(unresolved[0]!.message).not.toContain("empty number");
-      const sch = (await sdk.getSchematicProjection(result.designId))!;
-      expect(sch.parts.find((p) => p.reference === "J1")).toBeUndefined();
-    } finally {
-      setKicadDrillCapabilityForTesting(null);
-    }
-  });
-
-  test("USB-C J1 with unnumbered NPTH pegs: imported with drill capability", async () => {
-    isolateTestDb("f3-j1-capability");
-    setKicadDrillCapabilityForTesting({ plating: true, slots: true });
-    try {
-      const sdk = await bootRuntime();
-      const result = await sdk.commitKicadProject({
-        archiveFileName: "usbc.zip",
-        archiveBytes: buildUsbCPegProjectZip(),
-      });
-      expect(
-        result.warnings.filter((w) => w.code === "component_unresolved"),
-      ).toEqual([]);
-      const sch = (await sdk.getSchematicProjection(result.designId))!;
-      expect(sch.parts.find((p) => p.reference === "J1")).toBeDefined();
-      const pcb = (await sdk.getPcbProjection(result.designId))!;
-      expect(pcb.placements.find((p) => p.reference === "J1")).toBeDefined();
-    } finally {
-      setKicadDrillCapabilityForTesting(null);
-    }
+  // T-247: unplated pegs and the slotted shield pad are part of the footprint.
+  test("USB-C J1 with unnumbered NPTH pegs and a slotted shield pad is imported", async () => {
+    isolateTestDb("f3-j1");
+    const sdk = await bootRuntime();
+    const result = await sdk.commitKicadProject({
+      archiveFileName: "usbc.zip",
+      archiveBytes: buildUsbCPegProjectZip(),
+    });
+    expect(
+      result.warnings.filter((w) => w.code === "component_unresolved"),
+    ).toEqual([]);
+    const sch = (await sdk.getSchematicProjection(result.designId))!;
+    expect(sch.parts.find((p) => p.reference === "J1")).toBeDefined();
+    const pcb = (await sdk.getPcbProjection(result.designId))!;
+    const j1 = pcb.placements.find((p) => p.reference === "J1");
+    expect(j1).toBeDefined();
+    // Every hole of the source block: two pegs and the shield slot.
+    expect(
+      j1!.footprint.preview!.pads.map((p) => [p.number, p.drillDiameterMm]),
+    ).toEqual([
+      ["", 0.65],
+      ["", 0.65],
+      ["A4", undefined],
+      ["A1", undefined],
+      ["S1", 0.6],
+    ]);
   });
 
   test("commit rejects ZIP missing .kicad_pcb", async () => {

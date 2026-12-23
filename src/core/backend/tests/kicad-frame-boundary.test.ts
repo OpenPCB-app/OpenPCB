@@ -4,10 +4,8 @@
  * (`.yMm`, or a bbox `.minYMm` / `.maxYMm`) outside `kicad-frame.ts`,
  * `frame-port.ts` or an allow-listed parser file.
  *
- * `PRE_H14_CALL_SITES` is a ratchet, not an exemption: the importer files H13 may
- * not edit still convert verbatim until H14 S3/S6/S10 route them through
- * `frame-port.ts`. Each entry must still exist and still dereference, so the list
- * can only shrink.
+ * `PRE_H14_CALL_SITES` was the ratchet for importer files that still copied KiCad
+ * coordinates verbatim. All of them now go through the frame; the list stays empty.
  */
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -20,11 +18,7 @@ const IMPORT_DIR = path.resolve(
 const FRAME_FILES = new Set(["kicad-frame.ts", "frame-port.ts"]);
 /** Files that read KiCad source units on purpose (H14 census). None yet. */
 const PARSER_FILES = new Set<string>([]);
-const PRE_H14_CALL_SITES = new Map<string, string>([
-  ["commit.ts", "H14 S6/S10 (outline bbox + polygon)"],
-  ["insert-pcb.ts", "H14 S6 (placements, tracks, vias, zones, keepouts)"],
-  ["insert-schematic.ts", "H14 S3 (symbols, pins, labels, wires)"],
-]);
+const PRE_H14_CALL_SITES = new Map<string, string>([]);
 const K_FRAME_Y = /\.(?:y|minY|maxY)Mm\b/;
 
 function sourceFiles(dir: string): string[] {
@@ -59,11 +53,7 @@ describe("KiCad frame boundary (exactly-once rule)", () => {
     expect(offenders).toEqual([]);
   });
 
-  test("the pre-H14 allow-list only shrinks", () => {
-    for (const [file, owner] of PRE_H14_CALL_SITES) {
-      const full = path.join(IMPORT_DIR, file);
-      const stale = !files.includes(full) || !K_FRAME_Y.test(code(full));
-      expect({ file, owner, stale }).toEqual({ file, owner, stale: false });
-    }
+  test("no importer file is exempt any more", () => {
+    expect([...PRE_H14_CALL_SITES.keys()]).toEqual([]);
   });
 });

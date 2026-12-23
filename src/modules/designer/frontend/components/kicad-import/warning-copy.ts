@@ -93,6 +93,13 @@ const COPY: Record<string, ImportWarningCopy> = {
     blocker: "capability",
     showItems: true,
   },
+  pcb_pads_mismatch: {
+    group: "components",
+    summary:
+      "Some pads don't match the KiCad board. Check these parts before you order.",
+    blocker: "capability",
+    showItems: true,
+  },
   footprint_missing_lib_id: {
     group: "components",
     summary: "Footprints without a library ID were skipped.",
@@ -151,6 +158,12 @@ const COPY: Record<string, ImportWarningCopy> = {
     summary: "No board outline was found; a default board size is used.",
     blocker: "capability",
   },
+  board_outline_approximated: {
+    group: "geometry",
+    summary:
+      "The board outline couldn't be fully rebuilt; the nearest closed shape is used.",
+    blocker: "capability",
+  },
   layers_missing: {
     group: "geometry",
     summary: "The board file has no layer list.",
@@ -178,6 +191,11 @@ const COPY: Record<string, ImportWarningCopy> = {
   arc_tessellated: {
     group: "geometry",
     summary: "Curved tracks were converted to straight segments.",
+  },
+  footprint_instance_variants: {
+    group: "library",
+    summary:
+      "Footprints placed with different settings were added to the library as separate variants.",
   },
   hierarchical_sheets_flattened: SHEETS_FLATTENED,
   hierarchical_sheets_flattened_summary: SHEETS_FLATTENED,

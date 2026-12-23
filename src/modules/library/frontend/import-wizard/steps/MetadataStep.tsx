@@ -3,8 +3,20 @@ import { useShallow } from "zustand/react/shallow";
 import { useImportWizardStore } from "../useImportWizardStore";
 import { useSymbolEditorStore } from "../editor";
 import { useFootprintEditorStore } from "../footprint-editor";
+import {
+  missingPinNumbers,
+  unusedPadNumbers,
+} from "../../footprint-generator/footprint-validation";
 import { TagTokenInput } from "../../components/TagTokenInput";
 import { useLibraryTags } from "../../hooks/useLibraryTags";
+
+/** "Pad 3 has" / "Pads 3, 4 and 2 more have". */
+function numberList(noun: string, numbers: readonly string[]): string {
+  if (numbers.length === 1) return `${noun} ${numbers[0]} has`;
+  const shown = numbers.slice(0, 8);
+  const rest = numbers.length - shown.length;
+  return `${noun}s ${shown.join(", ")}${rest > 0 ? ` and ${rest} more` : ""} have`;
+}
 
 interface MetadataStepProps {
   backendURL: string | null | undefined;
@@ -75,30 +87,25 @@ export const MetadataStep = memo(function MetadataStep({
     }
   }, [generatedFootprint, tagsDirty, tags, setTags]);
 
-  // Pin count: drawn editor pins, or parsed symbol pin count
-  const drawnPinCount = useSymbolEditorStore((s) => s.pins.length);
-  const expectedPinCount =
+  const drawnPins = useSymbolEditorStore((s) => s.pins);
+  const drawnPads = useFootprintEditorStore((s) => s.pads);
+  const pinNumbers = (
     symbolSource === "draw"
-      ? drawnPinCount
-      : (inspectData?.symbols.find((s) => s.id === selectedSymbolId)
-          ?.pinCount ?? null);
-
-  // Pad count: drawn editor, preset-generated, or parsed footprint
-  const drawnFpPadCount = useFootprintEditorStore((s) => s.pads.length);
-  const padCount =
+      ? drawnPins
+      : (inspectData?.symbols.find((s) => s.id === selectedSymbolId)?.preview
+          .pins ?? [])
+  ).map((pin) => pin.number ?? "");
+  const pads =
     footprintSource === "draw"
-      ? drawnFpPadCount
-      : footprintSource === "preset" && generatedFootprint
-        ? generatedFootprint.source.pads.length
+      ? drawnPads
+      : footprintSource === "preset"
+        ? (generatedFootprint?.source.pads ?? [])
         : (inspectData?.footprints.find((f) => f.id === selectedFootprintId)
-            ?.padCount ?? null);
-
-  const countMismatch =
-    expectedPinCount !== null &&
-    padCount !== null &&
-    padCount > 0 &&
-    expectedPinCount > 0 &&
-    expectedPinCount !== padCount;
+            ?.preview.pads ?? []);
+  const pinsWithoutPad =
+    pads.length > 0 ? missingPinNumbers(pinNumbers, pads) : [];
+  const padsWithoutPin =
+    pinNumbers.length > 0 ? unusedPadNumbers(pinNumbers, pads) : [];
 
   const symbolWarningCount = inspectData
     ? inspectData.warnings.filter((w) => w.scope === "symbol").length
@@ -196,16 +203,19 @@ export const MetadataStep = memo(function MetadataStep({
           </div>
         )}
 
-        {countMismatch && (
+        {pinsWithoutPad.length > 0 ? (
+          <p role="alert" className="mt-4 text-xs text-status-danger">
+            {numberList("Pin", pinsWithoutPad)} no pad with the same number in
+            this footprint. Choose another footprint or correct the numbers.
+          </p>
+        ) : null}
+
+        {padsWithoutPin.length > 0 ? (
           <div className="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300">
-            Pin/pad count mismatch:{" "}
-            <span className="font-semibold">{expectedPinCount}</span> pin
-            {expectedPinCount !== 1 ? "s" : ""} vs{" "}
-            <span className="font-semibold">{padCount}</span> pad
-            {padCount !== 1 ? "s" : ""}. Auto-mapping by number may leave some
-            unconnected.
+            {numberList("Pad", padsWithoutPin)} no pin in the symbol and will
+            not be connected to any net.
           </div>
-        )}
+        ) : null}
 
         {totalWarnings === 0 && inspectData && (
           <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300">

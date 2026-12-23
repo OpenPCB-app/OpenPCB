@@ -19,7 +19,7 @@ function component(): LibraryComponentPlacementDetail {
 }
 
 function context(runtime: IdentityRuntime): CoreBackendModuleContext {
-  const library = { resolveComponentForPlacement: async () => component(), getDefaultFootprintRefs: async () => ({}) };
+  const library = { resolveComponentForPlacement: async () => component(), getDefaultFootprintRefs: async () => ({}), classifyPlacedFootprintFrames: async () => ({}) };
   return { moduleId: "designer", manifest: { id: "designer", label: "Designer", version: "0.1.0", apiVersion: 2,
     namespace: "openpcb.designer", kind: "space", enabled: true, availability: "all", sidebar: { label: "Designer", icon: "CircuitBoard", order: 1 },
     runtime: { backendEntry: "module.backend.ts", frontendEntry: "module.frontend.ts" }, dependsOn: [], defaultPinned: false },

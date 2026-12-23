@@ -1,4 +1,4 @@
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
   CoreBackendModuleContext,
@@ -105,6 +105,7 @@ import {
   replacePcbZones,
 } from "./pcb/pcb-store";
 import { loadPcbProjection, netNamesFromSchematic } from "./pcb/pcb-projection";
+import type { FootprintFrameReport } from "./export/footprint-frame-gate";
 import { historyEmpty, summarizeHistory } from "./history-state";
 import {
   hydrateSessionHistory,
@@ -184,28 +185,57 @@ function resolveLibrarySdk(ctx: CoreBackendModuleContext): LibrarySDK {
   return sdk;
 }
 
+/** A KiCad board imported before the importer converted it (KF1 §4) is mirrored as a whole. */
+function isMirroredKicadImport(db: DbClient, designId: string): boolean {
+  const imported = db
+    .select({
+      frame: sql<string | null>`json_extract(${commandLog.commandJson}, '$.frame.frame')`,
+    })
+    .from(commandLog)
+    .where(
+      and(
+        eq(commandLog.designId, designId),
+        eq(commandLog.commandType, "import_kicad_project"),
+      ),
+    )
+    .get();
+  return imported !== undefined && imported.frame !== "kicad-canonical-v1";
+}
+
 /**
  * Attach `footprintStale` to every part: the library's current default
- * footprint id or sourceHash differs from the part's snapshot. A component the
- * library no longer has is NOT stale.
+ * footprint id or sourceHash differs from the part's snapshot, or the snapshot
+ * is mirrored and the library's copy no longer is. A component the library no
+ * longer has is NOT stale. `footprintFrame` goes on parts that block export.
  */
 async function markStaleFootprints(
   ctx: CoreBackendModuleContext,
   projection: DesignerSchematicProjection,
 ): Promise<DesignerSchematicProjection> {
   if (projection.parts.length === 0) return projection;
-  const refs = await resolveLibrarySdk(ctx).getDefaultFootprintRefs(
+  const library = resolveLibrarySdk(ctx);
+  const refs = await library.getDefaultFootprintRefs(
     projection.parts.map((part) => part.componentId),
+  );
+  const frames = await library.classifyPlacedFootprintFrames(
+    projection.parts.map((part) => ({ key: part.id, snapshot: part.footprint })),
   );
   return {
     ...projection,
     parts: projection.parts.map((part) => {
       const ref = refs[part.componentId];
+      const frame = frames[part.id];
+      const wrongFrame = frame === "mirrored" || frame === "unproven";
       const stale =
         !!ref &&
         (ref.footprintId !== part.footprint.footprintId ||
-          (ref.sourceHash ?? null) !== (part.footprint.sourceHash ?? null));
-      return { ...part, footprintStale: stale };
+          (ref.sourceHash ?? null) !== (part.footprint.sourceHash ?? null) ||
+          (wrongFrame && ref.frameClass === "kicad-converted"));
+      return {
+        ...part,
+        footprintStale: stale,
+        ...(wrongFrame ? { footprintFrame: frame } : {}),
+      };
     }),
   };
 }
@@ -262,6 +292,11 @@ export interface DesignerStore {
     designId: string,
   ): Promise<DesignerSchematicProjection | null>;
   getPcbProjection(designId: string): Promise<DesignerPcbProjection | null>;
+  /** Placed footprints whose orientation blocks manufacturing export (KF1 §6). */
+  getFootprintFrameReport(
+    designId: string,
+    pcb: DesignerPcbProjection,
+  ): Promise<FootprintFrameReport>;
   getBomProjection(designId: string): Promise<BomProjection | null>;
   /** Persist the latest DRC report for a design (upsert); `provenance` = H19 stamp. */
   saveDrcResult(
@@ -808,7 +843,26 @@ export function createDesignerStore(
       // `footprintStale` needs LibrarySDK, which the pure projection reader
       // does not have — it is attached here, once per read, from one batched
       // lookup over the distinct componentIds.
-      return markStaleFootprints(ctx, projection);
+      const marked = await markStaleFootprints(ctx, projection);
+      return isMirroredKicadImport(db, designId)
+        ? { ...marked, mirroredKicadImport: true }
+        : marked;
+    },
+
+    async getFootprintFrameReport(designId, pcb) {
+      const frames = await resolveLibrarySdk(ctx).classifyPlacedFootprintFrames(
+        pcb.placements.map((p) => ({ key: p.id, snapshot: p.footprint })),
+      );
+      const references = (frame: string) =>
+        pcb.placements
+          .filter((p) => frames[p.id] === frame)
+          .map((p) => p.reference)
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      return {
+        mirroredKicadImport: isMirroredKicadImport(db, designId),
+        mirrored: references("mirrored"),
+        unproven: references("unproven"),
+      };
     },
 
     async getPcbProjection(designId) {

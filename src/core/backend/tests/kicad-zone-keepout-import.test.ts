@@ -121,8 +121,8 @@ describe("KiCad zone import (S3a §8)", () => {
         pointsMm: [
           { x: 0, y: 0 },
           { x: 10, y: 0 },
-          { x: 10, y: 10 },
-          { x: 0, y: 10 },
+          { x: 10, y: -10 },
+          { x: 0, y: -10 },
         ],
       });
     }
@@ -211,10 +211,10 @@ describe("KiCad zone import (S3a §8)", () => {
     expect(region?.kind).toBe("polygon");
     expect(region?.kind === "polygon" ? region.holesMm : null).toEqual([
       [
-        { x: 3, y: 3 },
-        { x: 7, y: 3 },
-        { x: 7, y: 7 },
-        { x: 3, y: 7 },
+        { x: 3, y: -3 },
+        { x: 7, y: -3 },
+        { x: 7, y: -7 },
+        { x: 3, y: -7 },
       ],
     ]);
     expect(codes).not.toContain("zone_hole_invalid_import");
@@ -244,7 +244,7 @@ describe("KiCad zone import (S3a §8)", () => {
   test("an arc in a hole contour is flattened OUTWARD (the cutout may only grow)", () => {
     // A half-disc cutout: (3,5) → arc through (5,3) → (7,5), closed straight.
     // Outward means every chord vertex sits OUTSIDE the true arc, i.e. farther
-    // from the arc centre (5,5) than the 2 mm radius.
+    // from the arc centre — KiCad (5,5), here (5,−5) — than the 2 mm radius.
     const ARC_HOLE = `(polygon (pts (xy 3 5) (arc (start 3 5) (mid 5 3) (end 7 5))))`;
     const { zones } = runImport(
       board(`(zone (net 2) (layer "F.Cu") ${RECT} ${ARC_HOLE})`),
@@ -252,7 +252,7 @@ describe("KiCad zone import (S3a §8)", () => {
     const region = zones[0]?.region;
     const hole = region?.kind === "polygon" ? (region.holesMm ?? [])[0] ?? [] : [];
     expect(hole.length).toBeGreaterThan(3);
-    const radii = hole.map((p) => Math.hypot(p.x - 5, p.y - 5));
+    const radii = hole.map((p) => Math.hypot(p.x - 5, p.y + 5));
     expect(Math.max(...radii)).toBeGreaterThan(2);
     expect(Math.min(...radii)).toBeGreaterThanOrEqual(2 - 1e-9);
   });

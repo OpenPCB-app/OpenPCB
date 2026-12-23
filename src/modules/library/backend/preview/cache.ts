@@ -23,7 +23,7 @@ import { renderFootprintToSvg, renderSymbolToSvg } from "./render-svg";
  * fill conventions, viewBox math). The prefix is baked into the cache key
  * so older cached SVGs are skipped without manual table truncation.
  */
-const RENDERER_VERSION = "v3";
+const RENDERER_VERSION = "v4";
 
 export type PreviewKind = "symbol" | "footprint";
 export type PreviewTheme = "light" | "dark" | "auto";

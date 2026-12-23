@@ -5,21 +5,20 @@ import { eventToEditorMm } from "../../grid-snap";
 
 /**
  * Pin tool — click to place a pin at the snapped location.
- * Auto-generates sequential pin numbers. Name defaults to the pin number.
+ * Gives each pin the lowest free number. Name defaults to the pin number.
  * Rotation defaults to 180° (pin pointing left, body-end on right).
  */
-export function createPinTool(): EditorTool {
-  let pinCounter = 1;
+function nextPinNumber(pins: readonly { number: string }[]): string {
+  const used = new Set(pins.map((pin) => pin.number.trim()));
+  let next = 1;
+  while (used.has(String(next))) next++;
+  return String(next);
+}
 
+export function createPinTool(): EditorTool {
   return {
     id: "pin",
     cursor: "crosshair",
-
-    onActivate() {
-      // Count existing pins to set starting number
-      const state = useSymbolEditorStore.getState();
-      pinCounter = state.pins.length + 1;
-    },
 
     onDeactivate() {
       useSymbolEditorStore.getState().setPreviewGraphic(null);
@@ -30,16 +29,17 @@ export function createPinTool(): EditorTool {
       const point = eventToEditorMm(event, store);
       const defaults = store.pinDefaults;
 
+      const number = nextPinNumber(store.pins);
+
       store.pushSnapshot();
       store.addPin({
-        name: String(pinCounter),
-        number: String(pinCounter),
+        name: number,
+        number,
         electricalType: defaults.electricalType,
         positionMm: point,
         lengthMm: defaults.lengthMm,
         rotationDeg: defaults.rotationDeg,
       });
-      pinCounter++;
     },
 
     onPointerMove(event: InteractionEvent) {

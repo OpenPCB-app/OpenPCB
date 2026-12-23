@@ -492,8 +492,10 @@ is 0); `min_track_width` → `minimums.traceWidthMm`; `min_via_diameter` →
 `minimums.viaDiameterMm`; `min_through_hole_diameter` → `minimums.drillSizeMm` and
 `minimums.viaDrillMm` (KiCad has one drill minimum); `min_via_annular_width` →
 `minimums.annularRingMm`; `min_hole_to_hole` → `minimums.holeToHoleMm`;
-`min_copper_edge_clearance` → `clearance.copperToBoardEdgeMm`. `min_hole_clearance`
-(hole-to-copper) has no OpenPCB field (S11). The board's per-kind clearances take the `Default`
+`min_copper_edge_clearance` → `clearance.copperToBoardEdgeMm`; `min_hole_clearance` →
+`clearance.copperToHoleMm`. A minimum the project leaves out takes KiCad's own default (from its
+source, 8.0 and 9.0), because that is what KiCad checks. The board gets the project's net classes
+only: OpenPCB's built-in Power and GND classes, which nets get by name, are not added. The board's per-kind clearances take the `Default`
 net class clearance (KiCad's working clearance for unclassed nets) — the floor stays the
 project's `min_clearance`, which reproduces KiCad's "class clearance, floored by the board
 minimum" semantics. Per-net assignments: `classes[].nets` (v6) and `netclass_patterns`

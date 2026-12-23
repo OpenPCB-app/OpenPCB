@@ -76,6 +76,11 @@ export interface DesignerSchematicProjection {
   nets: DesignerDerivedNet[];
   /** Derived naming diagnostics; absent on projections from older clients. */
   netDiagnostics?: DesignerNetDiagnostic[];
+  /**
+   * The board came from a KiCad project import that stored it mirrored. Only a
+   * new import fixes it. Set by the store's `getSchematicProjection`.
+   */
+  mirroredKicadImport?: true;
 }
 
 export interface DesignerNetDiagnostic {
@@ -1453,6 +1458,12 @@ export interface DesignerPlacedPart {
    * Fix with `refresh_part_footprint`.
    */
   footprintStale?: boolean;
+  /**
+   * The placed footprint still has KiCad's Y-down geometry (`mirrored`) or can't
+   * be shown not to (`unproven`); both block manufacturing export. Absent when
+   * fine. Same source as `footprintStale`.
+   */
+  footprintFrame?: "mirrored" | "unproven";
   pins: DesignerPin[];
   propertiesJson: PartPropertiesJson;
 }

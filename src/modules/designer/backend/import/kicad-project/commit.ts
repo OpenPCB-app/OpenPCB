@@ -5,7 +5,7 @@ import { assertQualifiedProjectImport } from "../../capability-quarantine";
  * Full pipeline:
  *   1. Parse + inspect (counts, warnings, components-reuse-vs-missing). No DB writes.
  *   2. Library-ingest project-embedded symbols + footprints; cache componentId
- *      per (symbolLibId, footprintLibId) pair and per refdes. Each library
+ *      per distinct (symbol, footprint content) and per refdes. Each library
  *      `commitKicadImport` call manages its own transaction; ingest rows are
  *      content-hashed so a partial failure leaves no orphans of concern.
  *   3. Pre-resolve LibraryComponentPlacementDetail for each ingested component
@@ -14,9 +14,14 @@ import { assertQualifiedProjectImport } from "../../capability-quarantine";
  *        a. Insert design head.
  *        b. Insert flattened schematic entities (parts + pins, labels,
  *           power primitives, wires).
- *        c. Initialize durable identity and resolve named-net class assignments.
- *        d. Insert board settings and PCB entities, then resolve named hints.
- *        e. Insert synthetic `import_kicad_project` command-log row.
+ *        c. Initialize durable identity.
+ *        d. Insert PCB entities, bind their nets and the net classes through the
+ *           pads each KiCad net has, and insert the board settings.
+ *        e. Compare the imported pads with the `.kicad_pcb` pads.
+ *        f. Insert synthetic `import_kicad_project` command-log row.
+ *
+ * KiCad is Y-down, OpenPCB Y-up. One `KicadBoardFrame` is chosen per import and
+ * handed to every step that reads a KiCad coordinate or angle (KF1).
  *
  * Hierarchical sheets are flattened at parse time: every .kicad_sch file in
  * the archive is parsed independently and merged into one flat sheet.
@@ -38,14 +43,15 @@ import type {
   LibrarySDK,
 } from "../../../../../sdks/library";
 import { parsePcbLayerCount } from "../../../../../sdks/designer";
-import { DEFAULT_HOLE_TO_HOLE_MM } from "../../../../../shared/drc/rule-resolver";
 import { MODULE_SDK_TOKENS } from "../../../../../sdks";
 import type { CoreBackendModuleContext } from "../../../../../core/contracts/modules/backend-module";
 import { resolveCaptureRuntime } from "../../capture";
 import { designEventsFor } from "../../design-events";
 import { commandLog, designHeads, pcbEntities } from "../../schema";
 import { createDefaultPcbBoardSettings } from "../../pcb/pcb-defaults";
-import { serializePcbBoardSettings } from "../../pcb/pcb-store";
+import { loadPcbPlacements, serializePcbBoardSettings } from "../../pcb/pcb-store";
+import { correlateNetPads } from "../../pcb/net-pad-correlation";
+import { loadSchematicProjection } from "../../projection-read";
 import { parseKicadSchematic } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
 import { parseKicadPcb } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import {
@@ -53,13 +59,29 @@ import {
   resolveProjectFiles,
   type ResolvedProjectFiles,
 } from "./inspect";
-import { ingestProjectComponents } from "./ingest-library";
+import { buildBoardShape, type ImportedBoardShape } from "./board-outline";
+import {
+  ingestProjectComponents,
+  readBoardFootprintNodes,
+  selectImportFrame,
+} from "./ingest-library";
 import { ingestProjectModels } from "./ingest-models";
 import { insertSchematicEntities } from "./insert-schematic";
-import { adjustBoardCenter, insertPcbEntities } from "./insert-pcb";
+import { insertPcbEntities } from "./insert-pcb";
+import {
+  boardImportFrameStamp,
+  type KicadBBoxMm,
+  type KicadBoardFrame,
+} from "./kicad-frame";
+import { kicadImportWarning } from "./report";
+import { checkImportedPads } from "./verify-pads";
 import { flattenSheets } from "./flatten-sheets";
 import { initializeNetIdentity } from "../../net-identity/sync";
-import { resolveImportedNetHints, resolvePerNetClassAssignments } from "./net-references";
+import {
+  netsByKicadPads,
+  resolveImportedNetHints,
+  resolvePerNetClassAssignments,
+} from "./net-references";
 
 type DbClient = BetterSQLite3Database<Record<string, unknown>>;
 
@@ -103,24 +125,26 @@ export async function commitKicadProjectImport(
   if (namedZeroNet) {
     throw new ValidationError(`KiCad net ordinal 0 cannot have a nonblank name ('${namedZeroNet.name}').`);
   }
-  const settings = buildBoardSettings(
-    report,
-    timestamp,
-    pcb.boardOutlinePolygon,
-  );
+  const frame = selectImportFrame();
+  const footprintNodes = readBoardFootprintNodes(files.pcbContent);
+  const boardShape = buildBoardShape(pcb, frame);
+  const settings = buildBoardSettings(report, timestamp, boardShape, frame);
   const warnings: KicadProjectImportWarning[] = [
     ...report.warnings,
     ...flatten.warnings,
   ];
+  if (boardShape.approximated) {
+    warnings.push(kicadImportWarning("board_outline_approximated"));
+  }
 
   // Step 2 — library ingestion. Outside the design transaction because the
   // library module opens its own transactions per commit; ingestion is
   // idempotent (content-hashed) so partial progress on retry is fine.
-  const ingestion = await ingestProjectComponents(ctx, {
+  const ingestion = ingestProjectComponents(ctx, {
     schematics,
     pcb,
-    pcbSource: files.pcbContent,
-    preexistingLookup: options.libraryComponentLookup,
+    footprintNodes,
+    frame,
   });
   for (const unresolved of ingestion.unresolved) {
     warnings.push({
@@ -128,6 +152,14 @@ export async function commitKicadProjectImport(
       severity: "warning",
       message: `${unresolved.refdes}: ${unresolved.reason}`,
     });
+  }
+
+  if (ingestion.variantFootprintLibIds.length > 0) {
+    warnings.push(
+      kicadImportWarning("footprint_instance_variants", {
+        details: { items: ingestion.variantFootprintLibIds },
+      }),
+    );
   }
 
   // Step 2b — attach 3D models bundled in the project ZIP to their footprints.
@@ -200,6 +232,7 @@ export async function commitKicadProjectImport(
           schematics,
           componentByRefdes: ingestion.componentByRefdes,
           placementDetailByComponentId,
+          frame,
         },
         timestamp,
       );
@@ -207,11 +240,34 @@ export async function commitKicadProjectImport(
       // Allocate once from the complete schematic before persisting any
       // references; later projection reads must not migrate this new import.
       const nets = initializeNetIdentity(tx, designId, "kicad-import", timestamp);
+      const pcbResult = insertPcbEntities(
+        tx,
+        {
+          designId,
+          pcb,
+          partIdByRefdes: schematic.partIdByRefdes,
+          boardCenterMm: settings.outline.centerMm,
+          frame,
+        },
+        timestamp,
+      );
+      const placements = loadPcbPlacements(tx, designId);
+      const padNets = padNetIds(
+        correlateNetPads(loadSchematicProjection(tx, designId)!, placements),
+      );
+      const byPads = netsByKicadPads(
+        pcb,
+        placements,
+        schematic.partIdByRefdes,
+        padNets,
+      );
+      resolveImportedNetHints(tx, designId, nets, warnings, timestamp, byPads);
       const assignments = resolvePerNetClassAssignments(
         nets,
         settings,
         report.netClassAssignments ?? {},
         warnings,
+        byPads,
       );
       tx.insert(pcbEntities).values({
         id: crypto.randomUUID(), designId, kind: "board_settings",
@@ -219,17 +275,16 @@ export async function commitKicadProjectImport(
         createdAt: timestamp, updatedAt: timestamp,
       }).run();
 
-      const pcbResult = insertPcbEntities(
-        tx,
-        {
-          designId,
-          pcb,
-          partIdByRefdes: schematic.partIdByRefdes,
-          boardCenterMm: adjustBoardCenter(pcb.boardOutline),
-        },
-        timestamp,
-      );
-      resolveImportedNetHints(tx, designId, nets, warnings, timestamp);
+      const padMismatch = checkImportedPads({
+        pcb,
+        footprintNodes,
+        frame,
+        layerCount: settings.layerCount,
+        placements,
+        partIdByRefdes: schematic.partIdByRefdes,
+        padNetIds: padNets,
+      });
+      if (padMismatch) warnings.push(padMismatch);
 
       // Synthetic command-log row — informational, marks the design as
       // KiCad-imported in undo/history traces.
@@ -245,6 +300,8 @@ export async function commitKicadProjectImport(
             projectName: report.projectName,
             schematicSheetCount: report.schematicSheetCount,
             ingestedComponents: ingestion.entries.length,
+            // The store treats an import without the canonical stamp as mirrored.
+            frame: boardImportFrameStamp(frame),
           }),
           resultJson: JSON.stringify({
             partsInserted: schematic.partsInserted,
@@ -342,41 +399,61 @@ export async function inspectKicadProjectFromBytes(
   return { files, report };
 }
 
+/** `${placementId}|${padNumber}` → net id, as the PCB projection binds pads. */
+function padNetIds(
+  correlation: ReturnType<typeof correlateNetPads>,
+): Map<string, string> {
+  return new Map(
+    [...correlation.netPads].flatMap(([netId, pads]) =>
+      pads.map((pad) => [`${pad.placementId}|${pad.padNumber}`, netId] as const),
+    ),
+  );
+}
+
 /** Map parsed report → PcbBoardSettings, falling back to OpenPCB defaults. */
 function buildBoardSettings(
   report: Awaited<ReturnType<typeof buildInspectReport>>,
   timestamp: string,
-  polygonPoints: Array<{ xMm: number; yMm: number }> | null,
+  shape: ImportedBoardShape,
+  frame: KicadBoardFrame,
 ): PcbBoardSettings {
   const base = createDefaultPcbBoardSettings(timestamp);
   const layerCount = pickLayerCount(report.copperLayerCount, base.layerCount);
-  const outline = pickOutline(
-    report.boardOutlineMm,
-    base.outline,
-    polygonPoints,
-  );
+  const outline =
+    shape.outline ??
+    boundingOutline(report.boardOutlineMm, frame) ??
+    base.outline;
   const netClasses = mergeNetClasses(base.netClasses, report.netClasses);
   return {
     ...base,
     layerCount,
     outline,
+    ...(shape.cutouts.length > 0 ? { cutouts: shape.cutouts } : {}),
     netClasses,
     designRules: applyKicadDesignRules(base.designRules, report),
   };
 }
 
-/** A KiCad minimum that is present; 0 is legitimate, so never truthiness. */
-function isFiniteNumber(v: number | undefined): v is number {
-  return typeof v === "number" && Number.isFinite(v);
-}
+/**
+ * What KiCad checks when the project file leaves a minimum out
+ * (`include/board_design_settings.h` and the `BOARD_DESIGN_SETTINGS`
+ * constructor, KiCad 8.0 and 9.0).
+ */
+const KICAD_DEFAULT_RULES = {
+  minClearanceMm: 0,
+  minTrackWidthMm: 0,
+  minViaDiameterMm: 0.5,
+  minThroughHoleMm: 0.3,
+  minViaAnnularMm: 0.1,
+  minHoleToHoleMm: 0.25,
+  minHoleClearanceMm: 0.25,
+  minCopperEdgeClearanceMm: 0.5,
+};
 
 /**
  * KiCad's project minimums and its `Default` class clearance → OpenPCB's
- * design rules (rule-semantics contract §12.3). Every mapping is 1:1 and every
- * source field is optional: an absent KiCad minimum keeps OpenPCB's default
- * rather than inventing a number. A KiCad minimum of 0 is legitimate (its own
- * `min_clearance` default is 0) and must survive, so the guard is
- * "is a finite number", never truthiness.
+ * design rules (rule-semantics contract §12.3), so a board is checked here
+ * against the rules it was drawn to.
  *
  * The board's per-kind clearances take the KiCad `Default` class clearance —
  * KiCad's working clearance for unclassed nets — while the FLOOR stays the
@@ -387,9 +464,7 @@ function applyKicadDesignRules(
   base: PcbDesignRules,
   report: Awaited<ReturnType<typeof buildInspectReport>>,
 ): PcbDesignRules {
-  const rules = report.designRules ?? {};
-  const num = (v: number | undefined, fallback: number): number =>
-    isFiniteNumber(v) ? v : fallback;
+  const rules = { ...KICAD_DEFAULT_RULES, ...report.designRules };
   const defaultClearanceMm = report.netClasses.find(
     (nc) => nc.name.toLowerCase() === "default",
   )?.clearanceMm;
@@ -409,37 +484,22 @@ function applyKicadDesignRules(
           viaToViaMm: working,
         }
       : {}),
-    copperToBoardEdgeMm: num(
-      rules.minCopperEdgeClearanceMm,
-      base.clearance.copperToBoardEdgeMm,
-    ),
+    copperToBoardEdgeMm: rules.minCopperEdgeClearanceMm,
     // `min_hole_clearance` is KiCad's copper-to-hole rule — OpenPCB's
-    // `copperToHoleMm` (batch-DRC contract 06 §4). Optional on both sides: a
-    // project without it leaves the key absent, which reads as the copper ↔
-    // edge rule, so no board is retroactively tightened.
-    ...(isFiniteNumber(rules.minHoleClearanceMm)
-      ? { copperToHoleMm: rules.minHoleClearanceMm }
-      : {}),
+    // `copperToHoleMm` (batch-DRC contract 06 §4).
+    copperToHoleMm: rules.minHoleClearanceMm,
   };
-  // KiCad has ONE drill minimum; it floors both the plain drill and the via
-  // drill (§12.3).
-  const drillMm = num(rules.minThroughHoleMm, base.minimums.drillSizeMm);
   const minimums: PcbDesignRules["minimums"] = {
     ...base.minimums,
-    traceWidthMm: num(rules.minTrackWidthMm, base.minimums.traceWidthMm),
-    drillSizeMm: drillMm,
-    viaDrillMm:
-      typeof rules.minThroughHoleMm === "number" &&
-      Number.isFinite(rules.minThroughHoleMm)
-        ? rules.minThroughHoleMm
-        : base.minimums.viaDrillMm,
-    annularRingMm: num(rules.minViaAnnularMm, base.minimums.annularRingMm),
-    viaDiameterMm: num(rules.minViaDiameterMm, base.minimums.viaDiameterMm),
-    holeToHoleMm: num(
-      rules.minHoleToHoleMm,
-      base.minimums.holeToHoleMm ?? DEFAULT_HOLE_TO_HOLE_MM,
-    ),
-    clearanceMm: num(rules.minClearanceMm, base.minimums.clearanceMm ?? 0),
+    traceWidthMm: rules.minTrackWidthMm,
+    // KiCad has ONE drill minimum; it floors both the plain drill and the via
+    // drill (§12.3).
+    drillSizeMm: rules.minThroughHoleMm,
+    viaDrillMm: rules.minThroughHoleMm,
+    annularRingMm: rules.minViaAnnularMm,
+    viaDiameterMm: rules.minViaDiameterMm,
+    holeToHoleMm: rules.minHoleToHoleMm,
+    clearanceMm: rules.minClearanceMm,
   };
   return { ...base, clearance, minimums };
 }
@@ -453,41 +513,18 @@ function pickLayerCount(
   return fromKicad >= 2 ? parsePcbLayerCount(fromKicad) : fallback;
 }
 
-function pickOutline(
-  fromKicad: {
-    minXMm: number;
-    minYMm: number;
-    maxXMm: number;
-    maxYMm: number;
-  } | null,
-  fallback: PcbBoardSettings["outline"],
-  polygonPoints: Array<{ xMm: number; yMm: number }> | null,
-): PcbBoardSettings["outline"] {
-  if (!fromKicad) return fallback;
-  const widthMm = Math.max(1, fromKicad.maxXMm - fromKicad.minXMm);
-  const heightMm = Math.max(1, fromKicad.maxYMm - fromKicad.minYMm);
-  const centerMm = {
-    x: (fromKicad.minXMm + fromKicad.maxXMm) / 2,
-    y: (fromKicad.minYMm + fromKicad.maxYMm) / 2,
-  };
-  // Prefer a polygon outline when the parser chained Edge.Cuts into a closed
-  // loop — preserves rounded corners and cutouts. Bbox kept on the polygon
-  // payload so non-polygon-aware consumers (fab presets, 3D shell) still
-  // work without traversing the point list.
-  if (polygonPoints && polygonPoints.length >= 3) {
-    return {
-      kind: "polygon",
-      widthMm,
-      heightMm,
-      centerMm,
-      pointsMm: polygonPoints.map((p) => ({ x: p.xMm, y: p.yMm })),
-    };
-  }
+/** The Edge.Cuts bounding box, for a board whose edges form no closed loop. */
+function boundingOutline(
+  extent: KicadBBoxMm | null,
+  frame: KicadBoardFrame,
+): PcbBoardSettings["outline"] | null {
+  if (!extent) return null;
+  const { minXMm, minYMm: bottomMm, maxXMm, maxYMm: topMm } = frame.bboxMm(extent);
   return {
     kind: "rect",
-    widthMm,
-    heightMm,
-    centerMm,
+    widthMm: Math.max(1, maxXMm - minXMm),
+    heightMm: Math.max(1, topMm - bottomMm),
+    centerMm: { x: (minXMm + maxXMm) / 2, y: (bottomMm + topMm) / 2 },
   };
 }
 
@@ -495,28 +532,36 @@ function mergeNetClasses(
   defaults: PcbNetClass[],
   fromKicad: Awaited<ReturnType<typeof buildInspectReport>>["netClasses"],
 ): PcbNetClass[] {
-  const byName = new Map<string, PcbNetClass>();
-  for (const nc of defaults) byName.set(nc.name.toLowerCase(), nc);
-  // Class ids must be unique (the design-rules save refuses duplicates), and
-  // two KiCad names can slug alike ("USB+" / "USB-").
+  const builtInDefault = defaults[0]!;
+  // OpenPCB gives nets like VBUS and GND the classes with these ids by name.
+  // KiCad has no such rule, so no imported class may take one of them. Ids must
+  // also be unique, and two KiCad names can slug alike ("USB+" / "USB-").
   const usedIds = new Set(defaults.map((nc) => nc.id));
-
+  const classes = new Map<string, PcbNetClass>();
   for (const incoming of fromKicad) {
     const key = incoming.name.toLowerCase();
-    const existing = byName.get(key);
-    const merged: PcbNetClass = {
-      id: existing?.id ?? uniqueId(slugify(incoming.name), usedIds),
+    const isDefault = key === builtInDefault.name.toLowerCase();
+    const known = isDefault
+      ? builtInDefault
+      : defaults.find((nc) => nc.name.toLowerCase() === key);
+    classes.set(key, {
+      id: isDefault
+        ? builtInDefault.id
+        : (classes.get(key)?.id ?? uniqueId(slugify(incoming.name), usedIds)),
       name: incoming.name,
-      traceWidthMm: incoming.trackWidthMm ?? existing?.traceWidthMm ?? 0.25,
-      clearanceMm: incoming.clearanceMm ?? existing?.clearanceMm ?? 0.25,
-      viaDiameterMm: incoming.viaDiameterMm ?? existing?.viaDiameterMm ?? 0.8,
-      viaDrillMm: incoming.viaDrillMm ?? existing?.viaDrillMm ?? 0.4,
-      color: existing?.color ?? "#d4d4d8",
-      defaultViaProtection: existing?.defaultViaProtection ?? "tented",
-    };
-    byName.set(key, merged);
+      traceWidthMm: incoming.trackWidthMm ?? known?.traceWidthMm ?? 0.25,
+      clearanceMm: incoming.clearanceMm ?? known?.clearanceMm ?? 0.25,
+      viaDiameterMm: incoming.viaDiameterMm ?? known?.viaDiameterMm ?? 0.8,
+      viaDrillMm: incoming.viaDrillMm ?? known?.viaDrillMm ?? 0.4,
+      color: known?.color ?? "#d4d4d8",
+      defaultViaProtection: known?.defaultViaProtection ?? "tented",
+    });
   }
-  return [...byName.values()];
+  // The first class is the one a net without a class gets.
+  const key = builtInDefault.name.toLowerCase();
+  const first = classes.get(key) ?? builtInDefault;
+  classes.delete(key);
+  return [first, ...classes.values()];
 }
 
 function uniqueId(base: string, used: Set<string>): string {

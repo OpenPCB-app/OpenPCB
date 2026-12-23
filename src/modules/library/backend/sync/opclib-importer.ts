@@ -1,3 +1,7 @@
+import {
+  convertLegacyFootprintData,
+  correctLegacyPinMaps,
+} from "../builtins/footprint-frame-repair";
 import { rejectUnqualifiedPackFootprints } from "../import/unqualified-import";
 import { and, eq, inArray } from "drizzle-orm";
 import path from "node:path";
@@ -279,6 +283,8 @@ export async function importOpclib(
 
   rejectUnqualifiedPackFootprints(pkg);
   const db = getDb(ctx);
+  // Ids whose geometry was still in the KiCad frame when the pack was built.
+  const legacyFootprintIds = new Set<string>();
 
   const result: ImportResult = {
     sourceId: lib.id,
@@ -472,8 +478,10 @@ export async function importOpclib(
 
     // 4. footprints + footprint_models
     for (const entry of pkg.manifest.footprints) {
-      const raw = readAssetJson<Record<string, unknown>>(pkg, entry.path);
-      const dataJson = JSON.stringify(raw);
+      const asset = readAssetJson<Record<string, unknown>>(pkg, entry.path);
+      const converted = convertLegacyFootprintData(asset);
+      if (converted) legacyFootprintIds.add(entry.id);
+      const dataJson = JSON.stringify(converted ?? asset);
       const exists = transactionalDb
         .select({ id: footprints.id })
         .from(footprints)
@@ -532,6 +540,7 @@ export async function importOpclib(
       upsertComponent(transactionalDb, entry, lib.id, now, result);
     }
 
+    correctLegacyPinMaps(transactionalDb, legacyFootprintIds);
     reconcileSourceRows(transactionalDb, pkg);
   });
 

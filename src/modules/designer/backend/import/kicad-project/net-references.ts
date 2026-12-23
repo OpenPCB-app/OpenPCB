@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
-import type { KicadProjectImportWarning, PcbBoardSettings } from "../../../../../sdks/designer";
+import type { KicadProjectImportWarning, PcbBoardSettings, PcbPlacedPart } from "../../../../../sdks/designer";
+import type { ParsedKicadPcb } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import type { NetReference } from "../../../../../shared/electrical-identity/references";
 import type { BoundNet } from "../../net-identity/bind";
 import { netReferenceProvenance } from "../../net-identity/reference-key";
@@ -23,22 +24,64 @@ function namedIds(nets: readonly BoundNet[]): Map<string, string[]> {
   return new Map([...ids].map(([name, matches]) => [name, [...matches].sort()]));
 }
 
-/** Import names are exact source names; neither aliases nor case repair are inferred. */
+/** KiCad net name → the nets that its pads belong to here. */
+export type NetsByPads = ReadonlyMap<string, ReadonlySet<string>>;
+
+/**
+ * KiCad's name for a net often doesn't exist here: a local label is "/TX" and an
+ * unlabelled net "Net-(D1-A)". The pads on the net identify it without a name.
+ */
+export function netsByKicadPads(
+  pcb: ParsedKicadPcb,
+  placements: readonly PcbPlacedPart[],
+  partIdByRefdes: ReadonlyMap<string, string>,
+  padNetIds: ReadonlyMap<string, string>,
+): NetsByPads {
+  const placementByPartId = new Map(placements.map((p) => [p.partId, p.id]));
+  const nets = new Map<string, Set<string>>();
+  for (const footprint of pcb.footprints) {
+    const placementId = placementByPartId.get(partIdByRefdes.get(footprint.reference) ?? "");
+    if (!placementId) continue;
+    for (const pad of footprint.pads) {
+      const netId = padNetIds.get(`${placementId}|${pad.number}`);
+      if (!pad.netName?.trim() || !netId) continue;
+      nets.set(pad.netName, (nets.get(pad.netName) ?? new Set()).add(netId));
+    }
+  }
+  return nets;
+}
+
+/**
+ * Nets a KiCad name can mean: the net of that exact name, else the net of its
+ * pads. A pin that nothing is wired to says the least, so it counts last.
+ */
+function candidateNets(
+  name: string, named: ReadonlyMap<string, readonly string[]>, byPads: NetsByPads,
+): string[] {
+  const exact = named.get(name) ?? [];
+  if (exact.length === 1) return [...exact];
+  const pads = [...(byPads.get(name) ?? [])].sort();
+  const wired = pads.filter((id) => !isLoneNetId(id));
+  const nets = wired.length > 0 ? wired : pads;
+  return nets.length === 1 ? nets : [...new Set([...exact, ...nets])].sort();
+}
+
+/** No aliases and no case repair are inferred from a name. */
 export function resolvePerNetClassAssignments(
   nets: readonly BoundNet[], settings: PcbBoardSettings, byNetName: Record<string, string>,
-  warnings: KicadProjectImportWarning[],
+  warnings: KicadProjectImportWarning[], byPads: NetsByPads = new Map(),
 ): Record<string, string> {
   const ids = namedIds(nets);
   const classes = new Map(settings.netClasses.map((entry) => [entry.name.toLowerCase(), entry.id]));
   const assignments = new Map<string, string>();
   for (const [netName, className] of Object.entries(byNetName)) {
-    const matches = ids.get(netName) ?? [];
+    const matches = candidateNets(netName, ids, byPads);
     if (matches.length === 0) {
       warnings.push({ code: "kicad_netclass_assignment_unknown_net", severity: "warning",
         message: `Net class '${className}' is assigned to net '${netName}', which this design has no net for; the assignment was skipped.` });
     } else if (matches.length > 1) {
       warnings.push({ code: "kicad_netclass_assignment_ambiguous_net", severity: "warning",
-        message: `Net class '${className}' is assigned to net '${netName}', which matches more than one named net; the assignment was skipped.` });
+        message: `Net class '${className}' is assigned to net '${netName}', which matches more than one net; the assignment was skipped.` });
     } else {
       const classId = classes.get(className.toLowerCase());
       if (classId) assignments.set(matches[0]!, classId);
@@ -99,17 +142,17 @@ function quarantineHint(
     reason: ambiguous ? "ambiguous_name" : "unknown_name", candidates, suggestedNetId: null, createdAt: timestamp });
   warnings.push({ code: ambiguous ? "kicad_net_ambiguous" : "kicad_net_unresolved", severity: "warning",
     message: `Imported ${imported.row.kind} '${provenance.refId}' net '${provenance.legacyValue}' ${
-      ambiguous ? "matches more than one named net" : "has no exact named net match"
+      ambiguous ? "matches more than one net" : "has no matching net"
     }; its original hint was retained for review.` });
 }
 
 /** Caller owns the import transaction, including immutable quarantine failures. */
 export function resolveImportedNetHints(
   tx: NetIdentityDb, designId: string, nets: readonly BoundNet[],
-  warnings: KicadProjectImportWarning[], timestamp: string,
+  warnings: KicadProjectImportWarning[], timestamp: string, byPads: NetsByPads = new Map(),
 ): void {
   const ids = namedIds(nets);
-  for (const matches of ids.values()) for (const id of matches) {
+  for (const matches of [...ids.values(), ...byPads.values()]) for (const id of matches) {
     requireValid(isDurableNetIdOf(id, designId) || isLoneNetId(id), "kicad.nets", "named candidate must belong to this design");
   }
   // Validate every fresh row before changing one; malformed source must not be
@@ -117,7 +160,7 @@ export function resolveImportedNetHints(
   for (const imported of readImportedCopper(tx, designId)) {
     const { row, raw, reference } = imported;
     if (reference.netId !== null || !reference.netName?.trim()) continue;
-    const matches = ids.get(reference.netName) ?? [];
+    const matches = candidateNets(reference.netName, ids, byPads);
     if (matches.length !== 1) {
       quarantineHint(tx, designId, imported, matches, warnings, timestamp);
       continue;

@@ -32,6 +32,7 @@ import {
 import { placementMirrorX, transformPadCenterMm } from "./pad-geometry";
 import { placementPads } from "./pad-geometry";
 import { shapeRingAroundOrigin } from "./pad-outline";
+import { rawGraphicsInPreviewFrame } from "./footprint-frame";
 import { rawPointMm, rawPolyPoints } from "./raw-graphics";
 import { nearRing } from "./region-rings";
 import { pointInPolygon } from "./pcb-clearance-geometry";
@@ -376,13 +377,13 @@ function collectPreview(placement: PcbPlacedPart): SidePair {
   return sides;
 }
 
-function collectRaw(data: Record<string, unknown> | null | undefined): SidePair {
+function collectRaw(
+  placement: PcbPlacedPart,
+  data: Record<string, unknown> | null | undefined,
+): SidePair {
   const sides: SidePair = { F: emptySide(), B: emptySide() };
-  const raw = (data as { raw?: { graphics?: unknown } } | null | undefined)?.raw;
-  const graphics = raw?.graphics;
-  if (!Array.isArray(graphics)) return sides;
-  for (const graphic of graphics) {
-    if (!graphic) continue;
+  const preview = placement.footprint?.preview;
+  for (const graphic of rawGraphicsInPreviewFrame(preview, data)) {
     const side = courtyardSide(graphic.layer);
     if (side) pushRawGraphic(sides[side], graphic);
   }
@@ -556,7 +557,7 @@ export function placementCourtyardRegionsMm(
   // in the raw row, never a meaningful mixture of both.
   if (!sides.F.present && !sides.B.present && lookupRaw) {
     const footprintId = placement.footprint?.footprintId;
-    if (footprintId) sides = collectRaw(lookupRaw(footprintId));
+    if (footprintId) sides = collectRaw(placement, lookupRaw(footprintId));
   }
 
   if (!sides.F.present && !sides.B.present) {
