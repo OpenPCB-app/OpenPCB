@@ -24,8 +24,8 @@ describe("canonical desktop public contracts", () => {
       expect(canonicalJson(actual.data.inAppTools.find((item) => item.name === tool.name)?.inputSchema)).toEqual(canonicalJson(tool.inputSchema));
     }
     expect(canonicalJson(actual)).not.toContain("PARITY_SECRET_CANARY_704b4b9c");
-    expect(actual.data.mcpReadOnly.tools).toHaveLength(14);
-    expect(actual.data.mcpWithWrites.tools).toHaveLength(22);
+    expect(actual.data.mcpReadOnly.tools).toHaveLength(17);
+    expect(actual.data.mcpWithWrites.tools).toHaveLength(25);
     expect(actual.data.mcpReadOnly.resources).toHaveLength(5);
     expect(actual.data.mcpWithWrites.prompts).toHaveLength(4);
     for (const tool of actual.data.inAppTools.filter((item) => item.effect === "write")) {

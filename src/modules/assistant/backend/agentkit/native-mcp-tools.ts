@@ -8,9 +8,10 @@ import { registerExtendedReadTools } from "../tools/read-tools";
 import type { NativeMcpActors } from "./native-mcp-actors";
 import type { NativeContextStore } from "./native-context-store";
 import { mcpToolResult } from "./native-mcp-result";
+import { proposalTools, type ProposalWaits } from "./native-mcp-proposals";
 
 export function createNativeMcpContributor(options: Omit<NativeToolContributorOptions, "actorScope"> & {
-  actors: NativeMcpActors; contextStore: NativeContextStore;
+  actors: NativeMcpActors; contextStore: NativeContextStore; waits: ProposalWaits;
 }): ToolSetContributor {
   return {
     namespace: "openpcb",
@@ -22,7 +23,7 @@ export function createNativeMcpContributor(options: Omit<NativeToolContributorOp
       registerExtendedReadTools(extended, options.context);
       return [...native, ...extended.list()].map((tool): AiTool => ({ definition: sessionDefinition(tool.definition),
         execute: (context, input) => runSessionTool(options, actorScope, tool, context, input) }))
-        .concat(pinTool(options, actorScope))
+        .concat(pinTool(options, actorScope), proposalTools(options, actorScope))
         .map((tool): AiTool => ({ definition: tool.definition, execute: (context, input) => executeSessionTool(options, tool, context, input) }));
     },
   };
@@ -84,6 +85,7 @@ function withProposalReference(result: AiToolResult): AiToolResult {
     outcome?: { appliedOps: number; failedOps: Array<{ error: string }> } | null };
   const failed = data.outcome?.failedOps ?? [];
   const model = result.modelData && typeof result.modelData === "object" ? result.modelData as Record<string, unknown> : {};
+  const waits = model.status === "pending" && data.status === "pending";
   // The app reads "partial" as "not fully applied"; a client must not take it for "something was applied".
   const nothingApplied = model.status === "partial" && !data.outcome?.appliedOps;
   const message = result.summary?.replace(/^partial: /, "");
@@ -94,6 +96,8 @@ function withProposalReference(result: AiToolResult): AiToolResult {
   return { ...result, ...(verdict.summary ? { summary: verdict.summary } : {}), modelData: { proposalId: data.proposalId, proposalStatus: data.status, kind: data.kind, risk: data.risk,
     designId: data.envelope?.designId, baseRevision: data.envelope?.baseRevision, failedCount: failed.length,
     ...(!result.ok && failed.length ? { errorMessage: `${data.outcome!.appliedOps} applied, ${failed.length} failed: ${failed[0]!.error}` } : {}),
+    ...(waits ? { nextStep: "The user decides this in OpenPCB. Tell them, then call assistant_await_proposal with this proposalId. " +
+      "Any other edit of this design makes the proposal impossible to apply." } : {}),
     ...model, ...(verdict.status ? { status: verdict.status } : {}), ...("errorMessage" in verdict ? { errorMessage: verdict.errorMessage } : {}) } };
 }
 

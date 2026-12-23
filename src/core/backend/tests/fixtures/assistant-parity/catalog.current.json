@@ -1,5 +1,5 @@
 {
-  "sha256": "6b40f737b1351857c95aeba9317f447bcc68d987e168031d93ee34bfd8e9e19c",
+  "sha256": "4329b7cbb99aaeec76583eeebb3a3676e8b91d9c41ba71cd5e8444d4927d2085",
   "data": {
     "formatVersion": 2,
     "scope": "Canonical AgentKit desktop contracts; pure native domain and separate MCP store; no inference or packaged qualification",
@@ -1211,6 +1211,56 @@
     "mcpReadOnly": {
       "tools": [
         {
+          "name": "assistant_await_proposal",
+          "description": "Wait until the user has decided an edit this session proposed, for at most 45 seconds. Tell the user first what waits for them in OpenPCB. If it is still pending afterwards, call this again or go on with other work; never send the edit again. Do not edit the same design meanwhile: the proposal could then no longer be applied. Any other call of this session ends the wait, so make this call alone.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "proposalId": {
+                "type": "string",
+                "description": "The proposalId from the result of the write."
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 45,
+                "description": "Default 45."
+              }
+            },
+            "required": [
+              "proposalId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "assistant_get_proposal",
+          "description": "What became of an edit this session proposed: still waiting for the user, applied (with the ids it created), rejected or failed, and why.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "proposalId": {
+                "type": "string",
+                "description": "The proposalId from the result of the write."
+              }
+            },
+            "required": [
+              "proposalId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "assistant_list_pending_proposals",
+          "description": "The edits of this session that are not finished: they wait for the user's decision in OpenPCB, or were approved and not applied yet.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        {
           "name": "designer_export_manufacturing",
           "description": "Generate the manufacturing bundle (Gerbers, Excellon drills, optional BOM and pick-and-place) and return its manifest: bundle name, per-file names and byte sizes, and any preflight warnings. File contents are NOT returned — the user exports the files themselves from the PCB editor.",
           "inputSchema": {
@@ -1620,6 +1670,56 @@
     },
     "mcpWithWrites": {
       "tools": [
+        {
+          "name": "assistant_await_proposal",
+          "description": "Wait until the user has decided an edit this session proposed, for at most 45 seconds. Tell the user first what waits for them in OpenPCB. If it is still pending afterwards, call this again or go on with other work; never send the edit again. Do not edit the same design meanwhile: the proposal could then no longer be applied. Any other call of this session ends the wait, so make this call alone.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "proposalId": {
+                "type": "string",
+                "description": "The proposalId from the result of the write."
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 45,
+                "description": "Default 45."
+              }
+            },
+            "required": [
+              "proposalId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "assistant_get_proposal",
+          "description": "What became of an edit this session proposed: still waiting for the user, applied (with the ids it created), rejected or failed, and why.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "proposalId": {
+                "type": "string",
+                "description": "The proposalId from the result of the write."
+              }
+            },
+            "required": [
+              "proposalId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "assistant_list_pending_proposals",
+          "description": "The edits of this session that are not finished: they wait for the user's decision in OpenPCB, or were approved and not applied yet.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          }
+        },
         {
           "name": "compile_circuit",
           "description": "Build a schematic from a declarative circuit-spec IR: block instances + port-level nets. Prefer this over hand placing+wiring for standard multi-part circuits — each block owns its own pin-accurate internal wiring and part values (Ohm's law etc.) are computed deterministically, so you connect only a few semantic ports and never touch pins. Part roles resolve to INSTALLED library components; a missing role is reported (import it) — parts are never substituted. The composed result is ERC-checked and auto-applied in one pass (revertible step-by-step via designer undo). Available block recipes: led_indicator (led_indicator ports: IN, GND; params: supplyV, vf, currentA). Connect nets by port ref \"<blockId>.<PORT>\" (e.g. \"led0.IN\"); name your vcc/gnd rails in `power`.",

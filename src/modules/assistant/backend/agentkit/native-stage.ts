@@ -29,6 +29,11 @@ export function nativeScope(actorScope: string, designId: string, chatId: string
   return `${actorScope}:chat:${chatId}:design:${designId}`;
 }
 
+/** The one warning of a proposal that leaves nothing of the request out. */
+export function isMalformedActionWarning(warning: string): boolean {
+  return warning.startsWith("Ignored malformed action_id");
+}
+
 export function scopeDesign(scopeKey: string): string {
   return scopeKey.slice(scopeKey.lastIndexOf(":design:") + ":design:".length);
 }
@@ -105,7 +110,7 @@ async function executeStagedProposal(
       scopeKey, risk, actorId: grant.actorId, payloadFingerprint: fingerprint, revision }));
   const placement = proposal.kind === "designer_place_components" ? proposal.envelope.payload as
     { requiresPartialConfirmation?: boolean } | undefined : undefined;
-  const malformedAction = proposal.warnings.some((warning) => warning.startsWith("Ignored malformed action_id"));
+  const malformedAction = proposal.warnings.some(isMalformedActionWarning);
   if ((risk === "destructive" && !scopedDestructiveGrant) || placement?.requiresPartialConfirmation || malformedAction ||
       proposal.truncated || nativeIdentity(proposal).expectedUnits === 0) {
     return proposalResult(proposal, context, "pending", null);
@@ -147,7 +152,7 @@ function proposalResult(
   };
 }
 
-function modelDomainOutcome(outcome: Awaited<ReturnType<ProposalService["apply"]>> | null): Record<string, unknown> {
+export function modelDomainOutcome(outcome: Awaited<ReturnType<ProposalService["apply"]>> | null): Record<string, unknown> {
   if (!outcome?.resultJson) return {};
   const decoded = JSON.parse(outcome.resultJson) as {
     designId: string;

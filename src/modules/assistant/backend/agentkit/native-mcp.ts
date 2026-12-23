@@ -5,6 +5,7 @@ import type { CoreBackendModuleContext } from "../../../../core/contracts/module
 import type { ContextResolver } from "../context-resolver";
 import type { NativeContextStore } from "./native-context-store";
 import { createNativeMcpContributor } from "./native-mcp-tools";
+import type { ProposalWaits } from "./native-mcp-proposals";
 import { createNativeContextProvider } from "./native-verification";
 import type { NativeMcpActors, NativeMcpSettings } from "./native-mcp-actors";
 import { listMcpResources, readMcpResource } from "../mcp/resources";
@@ -32,6 +33,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
   let refresh: Promise<void> = Promise.resolve();
   // The framework mints the session id after it resolves the scope; the request's headers link the two.
   const openedChats = new WeakMap<Headers, string>();
+  const waits: ProposalWaits = new Map();
   const dispose = async () => {
     retiring ??= handler;
     handler = undefined;
@@ -53,7 +55,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
         if (nextKey === key || closed) return;
         await dispose();
         if (closed) return;
-        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings, openedChats);
+        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings, openedChats, waits);
         bearer = token;
         key = nextKey;
       });
@@ -61,6 +63,8 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
       if (closed) return unavailable("OpenPCB MCP server is closed.");
       if (!settings.mcpEnabled) return unavailable("OpenPCB's MCP server is disabled. Enable it in Settings → Assistant → MCP.");
       if (!token) return unavailable("MCP server has no token configured (OPENPCB_MCP_TOKEN is unset). Restart OpenPCB.");
+      const wait = waits.get(`mcp:${request.headers.get("mcp-session-id")}`);
+      if (wait && await isToolCall(request)) wait.over = true;
       const response = await handler!.fetch(request);
       const chatId = openedChats.get(request.headers);
       const sessionId = response.headers.get("mcp-session-id");
@@ -97,7 +101,7 @@ function revokeEndpointActors(options: NativeMcpEndpointOptions): void {
 }
 
 function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: NativeMcpSettings,
-  openedChats: WeakMap<Headers, string>): McpServerHandler {
+  openedChats: WeakMap<Headers, string>, waits: ProposalWaits): McpServerHandler {
   const writesEnabled = settings.mcpAllowWrites && !options.readOnly;
   const guard: ToolGuard = {
     isVisible: ({ tool }) => tool.effect === "read" || writesEnabled,
@@ -106,7 +110,7 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
       ? { allowed: true } : { allowed: false, reason: "MCP_ACTOR_DENIED" },
   };
   const source = createStagedToolSource({
-    contributors: [createNativeMcpContributor({ ...options, store: options.host.store, proposals: options.host.proposals, readOnly: !writesEnabled })],
+    contributors: [createNativeMcpContributor({ ...options, waits, store: options.host.store, proposals: options.host.proposals, readOnly: !writesEnabled })],
     context: createNativeContextProvider(options.contextResolver), guards: [guard], writePolicy: options.host.policy,
     limits: resolveToolLimits({ preference: "large" }), clock: defaultClock, ids: defaultIds,
   });
@@ -134,6 +138,12 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
       return { chatId: chat.id, principal: "openpcb-mcp" };
     },
   });
+}
+
+async function isToolCall(request: Request): Promise<boolean> {
+  if (request.method !== "POST") return false;
+  const body = await request.clone().json().catch(() => null) as { method?: unknown } | null;
+  return body?.method === "tools/call";
 }
 
 function unavailable(message: string): Response {

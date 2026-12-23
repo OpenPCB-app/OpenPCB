@@ -127,12 +127,12 @@ async function deleteDesign(target: string) {
 }
 
 describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
-  test("22 exact tools, original resources and prompts; no provider, task or inference surface", async () => {
+  test("25 exact tools, original resources and prompts; no provider, task or inference surface", async () => {
     const inference = await watchInference();
     const session = await initialize();
     const catalog = await rpc("tools/list", undefined, session);
     const entries = (catalog.value.result as { tools: Array<{ name: string; inputSchema: unknown }> }).tools;
-    expect(entries).toHaveLength(22);
+    expect(entries).toHaveLength(25);
     for (const native of domain.registry.listDefinitions()) {
       expect(entries.find((item) => item.name === native.name)?.inputSchema).toEqual(native.inputSchema);
     }
@@ -942,5 +942,170 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
       expect(factory).toHaveBeenCalledTimes(1);
       expect(actors.sessions()).toHaveLength(0);
     } finally { release(); factory.mockRestore(); }
+  });
+
+  describe("following a proposal", () => {
+    async function stageDeletion(session: string, key: string) {
+      await call(session, "designer_use_design", { designId });
+      if (!(await snapshot()).parts.length) await call(session, "designer_place_components", placement(`for_${key}`));
+      const staged = await call(session, "designer_propose_schematic_deletions", { action_id: `delete_${key}_${designId}`, title: "Delete C1",
+        summary: "Remove C1", entities: [{ entityId: "C1", entityKind: "part" }] });
+      expect(staged.data).toMatchObject({ status: "pending", nextStep: expect.stringContaining("assistant_await_proposal") });
+      return String(staged.data.proposalId);
+    }
+    const apply = async (proposalId: string) => {
+      await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+      return proposals.apply({ proposalId, operationId: `native:${proposalId}` });
+    };
+
+    test("await answers as soon as the user has applied it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "await");
+      expect((await call(session, "assistant_get_proposal", { proposalId })).data)
+        .toMatchObject({ ok: true, proposalStatus: "pending", designId, summary: expect.stringContaining("Waiting for the user") });
+      expect((await call(session, "assistant_list_pending_proposals")).data)
+        .toMatchObject({ total: 1, proposals: [{ proposalId, kind: "designer_schematic_deletions", risk: "destructive" }] });
+      let settled = false;
+      const waiting = call(session, "assistant_await_proposal", { proposalId }).finally(() => { settled = true; });
+      await Bun.sleep(700);
+      expect(settled).toBe(false);
+      await apply(proposalId);
+      const answer = await waiting;
+      expect(answer.isError).not.toBe(true);
+      expect(answer.data).toMatchObject({ ok: true, proposalStatus: "applied", decidedBy: "user", appliedCount: 1, summary: "Applied." });
+      expect((await call(session, "assistant_list_pending_proposals")).data).toMatchObject({ total: 0, proposals: [] });
+    });
+
+    test("a rejection reaches the agent with the user's reason, and is no failed call", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "reject");
+      const waiting = call(session, "assistant_await_proposal", { proposalId });
+      await proposals.reject({ proposalId, actor: "user", decidedBy: "desktop", reason: "Keep C1" });
+      const answer = await waiting;
+      expect(answer.isError).not.toBe(true);
+      expect(answer.data).toMatchObject({ proposalStatus: "rejected", reason: "Keep C1", summary: expect.stringContaining("rejected it") });
+    });
+
+    test("the wait ends after its time, still pending", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "timeout");
+      const started = performance.now();
+      const answer = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 1 });
+      expect(performance.now() - started).toBeGreaterThan(950);
+      expect(answer.data).toMatchObject({ ok: true, proposalStatus: "pending" });
+      const tooLong = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 46 });
+      expect(tooLong.isError).toBe(true);
+    });
+
+    test("a proposal that can no longer be applied says so at once instead of waiting", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "outdated");
+      await call(session, "designer_place_components", placement("meanwhile", 1));
+      const started = performance.now();
+      const answer = await call(session, "assistant_await_proposal", { proposalId });
+      expect(performance.now() - started).toBeLessThan(3_000);
+      expect(answer.data).toMatchObject({ proposalStatus: "pending", outdated: true, baseRevision: 2, summary: expect.stringContaining("revision 2, now 3") });
+      const outcome = await apply(proposalId).catch((error: unknown) => error);
+      expect(outcome).not.toMatchObject({ status: "applied" });
+    });
+
+    test("the session's next call does not queue behind a wait, also when the client has given the wait up", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "abandoned");
+      const abandoned = new AbortController();
+      const waiting = fetch(url, { method: "POST", signal: abandoned.signal, headers: { authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": session,
+        "mcp-protocol-version": "2025-06-18" }, body: JSON.stringify({ jsonrpc: "2.0", id: 9_001, method: "tools/call",
+        params: { name: "assistant_await_proposal", arguments: { proposalId } } }) }).then((response) => response.text(), () => "gone");
+      await Bun.sleep(300);
+      await rpc("tools/list", undefined, session);
+      abandoned.abort();
+      await waiting;
+      const started = performance.now();
+      expect((await call(session, "designer_get_design_summary")).isError).not.toBe(true);
+      expect(performance.now() - started).toBeLessThan(3_000);
+
+      const first = call(session, "assistant_await_proposal", { proposalId });
+      await Bun.sleep(300);
+      const listed = await rpc("tools/list", undefined, session);
+      expect(listed.response.status).toBe(200);
+      expect(await Promise.race([first, Bun.sleep(1_200).then(() => "still waiting")])).toBe("still waiting");
+      const second = call(session, "designer_get_design_summary");
+      expect((await first).data).toMatchObject({ ok: true, proposalStatus: "pending" });
+      expect((await second).isError).not.toBe(true);
+    });
+
+    test("an approved proposal that was not applied says whether the user can still apply it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "approved");
+      await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+      const open = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 1 });
+      expect(open.data).toMatchObject({ proposalStatus: "approved", summary: expect.stringContaining("The user can apply it") });
+      expect(open.data).not.toHaveProperty("settled");
+      await call(session, "designer_place_components", placement("after_approval", 1));
+      const started = performance.now();
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "approved", outdated: true, summary: expect.stringContaining("can no longer be applied") });
+      expect(performance.now() - started).toBeLessThan(3_000);
+    });
+
+    test("a write that OpenPCB approved but never applied is not left to the user, who cannot see it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "policy");
+      await proposals.approve({ proposalId, actor: "policy", policyId: "auto-non-destructive", decidedBy: "policy" });
+      const started = performance.now();
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "approved", summary: expect.stringContaining("not completed. Read the design first") });
+      expect(performance.now() - started).toBeLessThan(3_000);
+    });
+
+    test("an edit that waited only because of its action_id was applied in full", async () => {
+      const session = await initialize();
+      await call(session, "designer_use_design", { designId });
+      const staged = await call(session, "designer_place_components", { ...placement("unused", 1), action_id: "malformed" });
+      expect(staged.data).toMatchObject({ status: "pending" });
+      const proposalId = String(staged.data.proposalId);
+      expect(await apply(proposalId)).toMatchObject({ status: "applied", appliedOps: 1, failedOps: [] });
+      expect((await call(session, "assistant_get_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "applied", appliedCount: 1, failedCount: 0, summary: "Applied." });
+    });
+
+    test("a pending proposal whose design was deleted says that it cannot be applied", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "gone");
+      await deleteDesign(designId);
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "pending", outdated: true, summary: expect.stringContaining("design was deleted") });
+    });
+
+    test("another session's proposal is unknown, also when it names the id", async () => {
+      const owner = await initialize();
+      const other = await initialize();
+      const proposalId = await stageDeletion(owner, "foreign");
+      for (const name of ["assistant_get_proposal", "assistant_await_proposal"]) {
+        const answer = await call(other, name, { proposalId });
+        expect(answer.isError).toBe(true);
+        expect(answer.data).toMatchObject({ errorCode: "PROPOSAL_NOT_FOUND" });
+        expect(JSON.stringify(answer.data)).not.toContain("designer_schematic_deletions");
+      }
+      expect((await call(other, "assistant_list_pending_proposals")).data).toMatchObject({ total: 0 });
+    });
+
+    test("ending the session ends its wait", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "ended");
+      const chatId = (await store.proposals.get(proposalId))!.chatId;
+      const waiting = call(session, "assistant_await_proposal", { proposalId }).catch((error: unknown) => error);
+      await Bun.sleep(300);
+      const started = performance.now();
+      await endpoint.closeChat(chatId);
+      await waiting;
+      expect(performance.now() - started).toBeLessThan(3_000);
+      const reads = spyOn(store.proposals, "get");
+      await Bun.sleep(1_200);
+      expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
+      reads.mockRestore();
+      expect((await store.proposals.get(proposalId))!.status).toBe("pending");
+    });
   });
 });
