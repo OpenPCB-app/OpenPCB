@@ -228,4 +228,27 @@ describe("coordinated net identity activity", () => {
     expect(coordinator.queue.snapshot("design")).toMatchObject({ revision: 1, pending: 0, retained: [] });
     expect(store.getState().entries).toEqual([]);
   });
+
+  it("a refusal its caller shows leaves nothing to review and lets the next edit through", async () => {
+    const refusal = { ok: false, code: "PCB_COPPER_ILLEGAL", revision: 0, violations: [] };
+    api.dispatch.mockResolvedValueOnce(refusal).mockResolvedValueOnce(success(1));
+    const coordinator = new DesignerCommandCoordinator(api);
+    const [first, second] = await Promise.allSettled([
+      coordinator.dispatch("design", command, { refusalShown: true }), coordinator.dispatch("design", command, { refusalShown: true }),
+    ]);
+    expect(first).toMatchObject({ status: "rejected", reason: { dispatchResult: refusal } });
+    expect(second).toMatchObject({ status: "fulfilled", value: { revision: 1 } });
+    expect(coordinator.queue.snapshot("design").retained).toEqual([]);
+  });
+
+  it("a conflict or an unknown outcome is kept for review even so", async () => {
+    api.dispatch.mockResolvedValueOnce({ ok: false, code: "REVISION_CONFLICT", conflict: { expected: 0, actual: 1 } });
+    const conflicted = new DesignerCommandCoordinator(api);
+    await expect(conflicted.dispatch("design", command, { refusalShown: true })).rejects.toThrow("Design changed elsewhere");
+    expect(conflicted.queue.snapshot("design").retained).toHaveLength(1);
+    api.dispatch.mockRejectedValueOnce(new Error("lost"));
+    const lost = new DesignerCommandCoordinator(api);
+    await expect(lost.dispatch("design", command, { refusalShown: true })).rejects.toThrow("lost");
+    expect(lost.queue.snapshot("design").retained).toHaveLength(1);
+  });
 });

@@ -9,6 +9,7 @@ import type {
 import type { ProjectionPour } from "../../../../../shared/rendering/copper-fill/projection-pours";
 import { useProjectionPours } from "./use-projection-pours";
 import { ViaLayer } from "./ViaLayer";
+import { createPcbVisualState } from "../pcb-visual-state";
 
 const pad = (id: string, x: number, netId: string): PcbFreePad =>
   ({
@@ -171,7 +172,16 @@ describe("ViaLayer", () => {
       protection: "tented",
       provenance: "route",
     } as unknown as PcbVia;
-    const markup = renderToStaticMarkup(<ViaLayer vias={[via]} />);
+    const markup = renderToStaticMarkup(
+      <ViaLayer
+        vias={[via]}
+        layerCount={2}
+        visualState={createPcbVisualState({
+          displayMode: "normal",
+          activeLayer: "F.Cu",
+        })}
+      />,
+    );
     expect(markup.match(/<mesh[\s>]/g)?.length ?? 0).toBe(1);
   });
 });

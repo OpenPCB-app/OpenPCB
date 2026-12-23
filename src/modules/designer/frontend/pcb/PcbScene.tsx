@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  type ComponentProps,
   type ReactElement,
 } from "react";
 import * as THREE from "three";
@@ -31,10 +32,7 @@ import {
 } from "../lib/footprint-labels";
 import { nearestRatsnestPad } from "./tools/route-target";
 import { FootprintRenderLayer } from "../../../../shared/frontend/canvas/scene";
-import {
-  flipLayerSide,
-  placementContributingLayers,
-} from "../../../../shared/frontend/canvas/scene/layer-side";
+import { flipLayerSide } from "../../../../shared/frontend/canvas/scene/layer-side";
 import { EDAText } from "../../../../shared/frontend/canvas/primitives/EDAText";
 import { GridShader } from "../../../../shared/frontend/canvas/primitives/GridShader";
 import {
@@ -43,6 +41,11 @@ import {
   effectiveRenderOrder,
 } from "../../../../shared/frontend/canvas/layers";
 import { useCanvasTheme } from "../../../../shared/frontend/canvas/theme";
+import type {
+  BoundsMm,
+  FootprintRenderSourcePad,
+} from "../../../../shared/rendering/types";
+import { contentBoundsMm, outlineBoundsMm } from "./pcb-content-bounds";
 import { isEditableOutline, outlineVertices } from "./pcb-outline-edit";
 import { TraceLayer } from "./layers/TraceLayer";
 import { TracePreviewLayer } from "./layers/TracePreviewLayer";
@@ -55,7 +58,10 @@ import { ZoneOutlineLayer } from "./layers/ZoneOutlineLayer";
 // barrel: the barrel also re-exports the keepout predicates, which pull the
 // geometry kernel in for no reason here.
 import type { EffectiveKeepout } from "../../../../shared/pcb-areas/copper-zones";
-import { placementSideLayer } from "../../../../shared/rendering/pad-copper-layers";
+import {
+  placementSideLayer,
+  resolvePadCopperLayers,
+} from "../../../../shared/rendering/pad-copper-layers";
 import { ViaLayer } from "./layers/ViaLayer";
 import { DrillHighlightLayer, DrillHoleCutoutLayer } from "./layers/DrillLayer";
 import { FreePadLayer } from "./layers/FreePadLayer";
@@ -104,7 +110,7 @@ import {
 import type { PcbSelection } from "./pcb-selection";
 import type { ViewportState } from "../types";
 import {
-  createPcbVisualState,
+  boardLayerOpacity,
   layerOpacity,
   shouldRenderCopperLayer,
   type PcbVisualState,
@@ -115,7 +121,10 @@ const NO_ISLANDS: readonly CopperFillIsland[] = [];
 export interface PcbCameraControls {
   zoomIn(): void;
   zoomOut(): void;
+  /** Frame the board outline. */
   fit(): void;
+  /** Frame the outline and everything outside it. */
+  fitAll(): void;
   /** Center the camera on a board-space point (mm), zooming in if too far out. */
   centerOnMm(point: { x: number; y: number }): void;
 }
@@ -123,30 +132,37 @@ export interface PcbCameraControls {
 /** Stable empty reference so `useMemo` deps don't churn on absent cutouts. */
 const EMPTY_CUTOUTS: readonly PcbBoardCutout[] = [];
 
-function fitCameraToOutline(
+function fitCamera(
   camera: THREE.OrthographicCamera,
   gl: THREE.WebGLRenderer,
-  outline: PcbBoardOutline,
+  bounds: BoundsMm,
+  mirror: boolean,
 ): void {
-  const { widthMm, heightMm, centerMm } = outline;
   const canvasWidth = gl.domElement.clientWidth;
   const canvasHeight = gl.domElement.clientHeight;
-  const paddedWidth = widthMm * 1.15;
-  const paddedHeight = heightMm * 1.15;
+  const paddedWidth = (bounds.maxX - bounds.minX) * 1.15;
+  const paddedHeight = (bounds.maxY - bounds.minY) * 1.15;
   const zoom = Math.max(
     1,
     Math.min(canvasWidth / paddedWidth, canvasHeight / paddedHeight, 500),
   );
-  camera.position.set(centerMm.x, centerMm.y, camera.position.z);
+  const centerX = (bounds.minX + bounds.maxX) / 2;
+  camera.position.set(
+    mirror ? -centerX : centerX,
+    (bounds.minY + bounds.maxY) / 2,
+    camera.position.z,
+  );
   camera.zoom = zoom;
   camera.updateProjectionMatrix();
 }
 
 function FitBoardOnMount({
-  outline,
+  projection,
+  mirror,
   initialViewport,
 }: {
-  outline: PcbBoardOutline;
+  projection: DesignerPcbProjection;
+  mirror: boolean;
   initialViewport?: ViewportState | null;
 }): null {
   const camera = useThree((s) => s.camera) as THREE.OrthographicCamera;
@@ -163,7 +179,7 @@ function FitBoardOnMount({
       camera.zoom = initialViewport.zoom;
       camera.updateProjectionMatrix();
     } else {
-      fitCameraToOutline(camera, gl, outline);
+      fitCamera(camera, gl, contentBoundsMm(projection), mirror);
     }
     invalidate();
     // runs only on mount; PcbCanvas remounts (key=designId) on design switch
@@ -174,17 +190,19 @@ function FitBoardOnMount({
 }
 
 function CameraControlsBridge({
-  outline,
+  projection,
+  mirror,
   onReady,
 }: {
-  outline: PcbBoardOutline;
+  projection: DesignerPcbProjection;
+  mirror: boolean;
   onReady: (controls: PcbCameraControls | null) => void;
 }): null {
   const camera = useThree((s) => s.camera) as THREE.OrthographicCamera;
   const gl = useThree((s) => s.gl);
   const invalidate = useThree((s) => s.invalidate);
-  const outlineRef = useRef(outline);
-  outlineRef.current = outline;
+  const viewRef = useRef({ projection, mirror });
+  viewRef.current = { projection, mirror };
 
   useEffect(() => {
     const controls: PcbCameraControls = {
@@ -199,7 +217,18 @@ function CameraControlsBridge({
         invalidate();
       },
       fit() {
-        fitCameraToOutline(camera, gl, outlineRef.current);
+        const { projection, mirror } = viewRef.current;
+        fitCamera(
+          camera,
+          gl,
+          outlineBoundsMm(projection.board.outline),
+          mirror,
+        );
+        invalidate();
+      },
+      fitAll() {
+        const { projection, mirror } = viewRef.current;
+        fitCamera(camera, gl, contentBoundsMm(projection), mirror);
         invalidate();
       },
       centerOnMm(point) {
@@ -557,7 +586,7 @@ function BoardFill({
     if (visualState.boardTintOpacity <= 0) return theme.pcbCanvas.boardFill;
     const base = new THREE.Color(theme.pcbCanvas.boardFill);
     const tint = new THREE.Color(
-      layerColor(visualState.activeLayer ?? "F.Cu"),
+      layerColor(visualState.activeLayer),
     );
     base.lerp(tint, visualState.boardTintOpacity);
     return `#${base.getHexString()}`;
@@ -866,21 +895,44 @@ const PCB_HIDDEN_LAYERS: ReadonlySet<string> = new Set([
   "B.Fabrication",
 ]);
 
+/** Pads of one part that share an opacity. */
+function PadGroup({
+  opacity,
+  ...props
+}: Omit<
+  ComponentProps<typeof FootprintRenderLayer>,
+  "layerOpacity" | "dimmedLayers"
+> & { opacity: number }): ReactElement {
+  // A new opacity makes the shared layer build a new pad mesh, which it fills
+  // only when its pad inputs change; a fresh empty set is such a change.
+  const refill = useMemo(() => {
+    void opacity;
+    return new Set<string>();
+  }, [opacity]);
+  return (
+    <FootprintRenderLayer
+      {...props}
+      dimmedLayers={refill}
+      layerOpacity={() => opacity}
+    />
+  );
+}
+
 function PlacementRender({
   placement,
   positionOverrideMm,
   visibleLayers,
   visualState,
-  padNetIds,
-  layerOpacity,
+  stackup,
+  layerOpacity: sliderOpacity,
   viewSide = "top",
 }: {
   placement: PcbPlacedPart;
   positionOverrideMm?: PcbPointMm;
   visibleLayers: ReadonlySet<PcbLayerId>;
   visualState: PcbVisualState;
-  padNetIds: ReadonlyMap<string, string>;
-  layerOpacity?: (layer: string) => number;
+  stackup: ReadonlySet<PcbCopperLayerId>;
+  layerOpacity: (layer: string) => number;
   viewSide?: "top" | "bottom";
 }): ReactElement | null {
   const position = positionOverrideMm ?? placement.positionMm;
@@ -933,15 +985,6 @@ function PlacementRender({
           : layer;
   }, [isBackLayer, viewSide]);
 
-  // Dim every layer the placement contributes only while a PCB layer/net focus
-  // is active. With no focused layer, all visible layers render undimmed even
-  // though the board still has a routing-active copper layer.
-  const dimmedLayers = useMemo<ReadonlySet<string> | undefined>(() => {
-    if (visualState.activeLayer === null) return undefined;
-    if (placement.layer === visualState.activeLayer) return undefined;
-    return placementContributingLayers(placement.layer);
-  }, [placement.layer, visualState.activeLayer]);
-
   const hiddenLayers = useMemo(() => {
     return new Set([
       ...PCB_HIDDEN_LAYERS,
@@ -949,17 +992,40 @@ function PlacementRender({
     ]);
   }, [visibleLayers]);
 
-  const dimmedPadNumbers = useMemo<ReadonlySet<string> | undefined>(() => {
-    if (!visualState.routeFocusActive || !visualState.activeNetId)
-      return undefined;
-    const pads = model?.pads ?? [];
-    const dimmed = new Set<string>();
-    for (const pad of pads) {
-      const netId = padNetIds.get(`${placement.id}|${pad.number}`);
-      if (netId !== visualState.activeNetId) dimmed.add(pad.number);
+  // Drawn apart from the artwork, one group per copper layer: a group has one
+  // opacity. A plated hole has copper on every layer and never fades.
+  const artwork = useMemo(() => model && { ...model, pads: [] }, [model]);
+  const padGroups = useMemo(() => {
+    const groups = new Map<PcbCopperLayerId | "all", FootprintRenderSourcePad[]>();
+    for (const pad of model?.pads ?? []) {
+      const layers = resolvePadCopperLayers(pad, placement, stackup);
+      const [first] = layers;
+      const key = layers.size === 1 && first ? first : "all";
+      groups.set(key, [...(groups.get(key) ?? []), pad]);
     }
-    return dimmed;
-  }, [model?.pads, padNetIds, placement.id, visualState]);
+    return [...groups].map(([layer, pads]) => ({
+      layer,
+      model: { ...model!, pads, graphics: [], labels: [] },
+    }));
+  }, [model, placement, stackup]);
+  const footprintProps = {
+    useLayerColors: true,
+    surface: "pcb",
+    hiddenLayers,
+    layerRemap,
+    hidePadNumbers: !isPcbLayerVisible(visibleLayers, "Metadata"),
+    padNumberRenderOrder: RENDER_ORDER.METADATA,
+    padRenderOrder: effectiveRenderOrder(
+      placementSideLayer(placement),
+      viewSide,
+      "object",
+    ),
+    drillRenderOrder: RENDER_ORDER.DRILL,
+    placeholderSubstitutions: { reference: placement.reference },
+  } as const;
+
+  const layerOpacity = (layer: string) =>
+    sliderOpacity(layer) * boardLayerOpacity(visualState, layer);
 
   // Layer-visibility filter: hide entire placement when its primary copper
   // layer is not in the visible set. Hooks stay above this return.
@@ -971,29 +1037,25 @@ function PlacementRender({
       rotation={[0, 0, rotationRad]}
       scale={[scaleX, 1, 1]}
     >
-      {model ? (
+      {artwork ? (
         <FootprintRenderLayer
-          model={model}
-          useLayerColors
-          surface="pcb"
-          hiddenLayers={hiddenLayers}
-          dimmedLayers={dimmedLayers}
-          dimmedPadNumbers={dimmedPadNumbers}
-          padDimFactor={layerFocusDimFactor(visualState)}
-          dimmedOpacity={layerFocusDimFactor(visualState)}
-          layerRemap={layerRemap}
+          {...footprintProps}
+          model={artwork}
           layerOpacity={layerOpacity}
-          hidePadNumbers={!isPcbLayerVisible(visibleLayers, "Metadata")}
-          padNumberRenderOrder={RENDER_ORDER.METADATA}
-          padRenderOrder={effectiveRenderOrder(
-            placementSideLayer(placement),
-            viewSide,
-            "object",
-          )}
-          drillRenderOrder={RENDER_ORDER.DRILL}
-          placeholderSubstitutions={{ reference: placement.reference }}
         />
       ) : null}
+      {padGroups.map(({ layer, model: pads }) => (
+        <PadGroup
+          key={layer}
+          {...footprintProps}
+          model={pads}
+          opacity={
+            layer === "all"
+              ? sliderOpacity(placementSideLayer(placement))
+              : layerOpacity(layer)
+          }
+        />
+      ))}
       {isEmptyModel ? (
         <PlacementPlaceholder reference={placement.reference} />
       ) : null}
@@ -1265,42 +1327,12 @@ function OverlayTextSelectionOutline({
   );
 }
 
-type PcbLayerSide = "top" | "bottom";
-
-function focusedLayerSide(layer: PcbCopperLayerId | null): PcbLayerSide | null {
-  if (layer === null) return null;
-  if (layer === "B.Cu") return "bottom";
-  return "top";
-}
-
-function maskOpacityForSide(
-  visualState: PcbVisualState,
-  side: PcbLayerSide,
-): number {
-  if (visualState.routeFocusActive) return 0.16;
-  const focusedSide = focusedLayerSide(visualState.activeLayer);
-  // In all-layers mode the solder-mask pass is contextual only. A high-opacity
-  // black mask plane physically sits above bottom copper and makes B.Cu look
-  // incorrectly dimmed even when no layer is focused.
-  if (focusedSide === null) return 0.08;
-  return focusedSide === side ? 0.18 : 0.05;
-}
-
-function pasteOpacityForSide(
-  visualState: PcbVisualState,
-  side: PcbLayerSide,
-): number {
-  if (visualState.routeFocusActive) return 0.25;
-  const focusedSide = focusedLayerSide(visualState.activeLayer);
-  if (focusedSide === null) return 0.85;
-  return focusedSide === side ? 0.45 : 0.08;
-}
-
-function layerFocusDimFactor(visualState: PcbVisualState): number {
-  if (visualState.routeFocusActive) return 0.18;
-  if (visualState.activeLayer !== null) return 0.14;
-  return 0.32;
-}
+/**
+ * The solder mask is context only: a denser plane would sit above the bottom
+ * copper and make it look dimmed.
+ */
+const MASK_OPACITY = 0.08;
+const PASTE_OPACITY = 0.85;
 
 function SelectionHandle({ x, y }: { x: number; y: number }): ReactElement {
   const { theme } = useCanvasTheme();
@@ -1527,13 +1559,8 @@ interface PcbSceneProps {
   ratsnestVisible?: boolean;
   /** Board view orientation. `"bottom"` mirrors the scene horizontally. */
   viewSide?: "top" | "bottom";
-  /**
-   * Non-active layer emphasis (KiCad-style Normal/Dim/Solo). When unset,
-   * defaults to `"normal"` and matches pre-Phase-6 behavior. Trace and via
-   * layers consume this via the existing `inactive` channel — Solo collapses
-   * non-active copper to hidden, Dim keeps the existing 50%-opacity dim.
-   */
-  displayMode?: "normal" | "dim" | "solo";
+  /** Active layer and how the other layers are drawn (Normal / Dim / Hide). */
+  visualState: PcbVisualState;
   /**
    * Active route session for dynamic ratsnest guidance. When set, the static
    * ratsnest segments anchored at the route's start pad are hidden and a
@@ -1589,18 +1616,18 @@ interface PcbSceneProps {
   tuneSpanPreview?: AutoroutePreviewTrace | null;
   /**
    * Bundle-routing ghost lanes — the live N-lane preview while the user
-   * routes the shared centerline. `ok` lanes render committed-look;
-   * `degraded` lanes (offset couldn't be built for the current cursor —
-   * stale last-good geometry shown instead) render amber so they never
-   * blink out mid-drag. Both batched into one LineSegments2 each.
+   * routes the shared centerline, each at its own net's width. `degraded`
+   * lanes (offset couldn't be built for the current cursor — stale last-good
+   * geometry shown instead) render amber so they never blink out mid-drag.
    */
   bundlePreview?: {
     layer: PcbCopperLayerId;
-    widthMm: number;
-    okPolylinesNm: ReadonlyArray<ReadonlyArray<{ x: number; y: number }>>;
-    degradedPolylinesNm: ReadonlyArray<
-      ReadonlyArray<{ x: number; y: number }>
-    >;
+    lanes: ReadonlyArray<{
+      id: string;
+      widthMm: number;
+      pointsNm: ReadonlyArray<{ x: number; y: number }>;
+      degraded: boolean;
+    }>;
   } | null;
   /** Collected bundle pads (mm) — amber rings mark them in-scene. */
   bundlePadsMm?: ReadonlyArray<{ id: string; x: number; y: number }> | null;
@@ -1622,9 +1649,6 @@ interface PcbSceneProps {
    * flipped, rendered translucent so the user sees where each part came from.
    */
   previewFromMarkers?: PcbPlacedPart[] | null;
-  routeFocusActive?: boolean;
-  routeFocusLayer?: PcbCopperLayerId;
-  focusedLayer?: PcbCopperLayerId | null;
   /**
    * Rubber-band marquee overlay rendered inside the mirror group so selection
    * rect aligns with board content in both top and bottom view.
@@ -1684,7 +1708,7 @@ export function PcbScene({
   highlightedNetId,
   ratsnestVisible = true,
   viewSide = "top",
-  displayMode = "normal",
+  visualState,
   routeGuide = null,
   routePreview = null,
   liveRouteViolations = [],
@@ -1698,9 +1722,6 @@ export function PcbScene({
   routePendingVias = null,
   previewBasePlacements = null,
   previewFromMarkers = null,
-  routeFocusActive = false,
-  routeFocusLayer,
-  focusedLayer = null,
   marqueeOverlay = null,
   measurement = null,
   snapTarget = null,
@@ -1732,13 +1753,11 @@ export function PcbScene({
     highlightedNetId,
     ratsnestVisible,
     viewSide,
-    displayMode,
+    visualState,
     routeGuide,
     routePreview,
     previewBasePlacements,
     previewFromMarkers,
-    routeFocusActive,
-    focusedLayer,
     marqueeOverlay,
     measurement,
     alignmentGuides,
@@ -1844,31 +1863,9 @@ export function PcbScene({
   // Pointer events compensate via `interactionCoordinateTransform`.
   const mirror = viewSide === "bottom";
   const sceneScaleX = mirror ? -1 : 1;
-  const activeCopperLayer: PcbCopperLayerId =
-    projection.board.activeLayer === "B.Cu" ||
-    projection.board.activeLayer === "In1.Cu" ||
-    projection.board.activeLayer === "In2.Cu"
-      ? projection.board.activeLayer
-      : "F.Cu";
-  const visualState = useMemo(
-    () =>
-      createPcbVisualState({
-        displayMode,
-        activeLayer: routeFocusActive
-          ? (routeFocusLayer ?? routePreview?.layer ?? activeCopperLayer)
-          : focusedLayer,
-        routeNetId: routeGuide?.netId ?? null,
-        routeFocusActive,
-      }),
-    [
-      activeCopperLayer,
-      displayMode,
-      routeFocusActive,
-      routeFocusLayer,
-      focusedLayer,
-      routeGuide?.netId,
-      routePreview?.layer,
-    ],
+  const stackup = useMemo<ReadonlySet<PcbCopperLayerId>>(
+    () => new Set(copperLayersForCount(projection.board.layerCount)),
+    [projection.board.layerCount],
   );
   // Selected polygon zones / keepouts. Board zones have no ring to outline and
   // a hidden layer must not leave an orphan outline behind — the same
@@ -1899,13 +1896,6 @@ export function PcbScene({
     );
   }, [projection.keepouts, selection?.keepoutIds, visibleLayers, visualState]);
 
-  // Pad → net map driving route-focus dimming. The authoritative schematic↔PCB
-  // correlation (`padNets`) is written on every projection load, so it covers
-  // every correlated pad regardless of routing state.
-  const padNetIds = useMemo<ReadonlyMap<string, string>>(
-    () => new Map(Object.entries(projection.padNets ?? {})),
-    [projection.padNets],
-  );
   // Per-layer opacity overrides from the panel's slider. Multiplied against
   // the layer's display-mode opacity so dim + per-layer attenuation compose.
   const perLayerOpacity = usePcbViewStore((s) => s.viewState.perLayerOpacity);
@@ -1930,11 +1920,12 @@ export function PcbScene({
     () => [...projectionPours.values()].reverse(),
     [projectionPours],
   );
-  const effectiveHighlightedNetId = visualState.routeFocusActive
+  // While routing, copper of every other net is an obstacle: only the airwires
+  // are scoped to the routed net.
+  const copperNetId = visualState.routing ? null : highlightedNetId;
+  const airwireNetId = visualState.routing
     ? visualState.activeNetId
-    : visualState.activeLayer === null
-      ? highlightedNetId
-      : null;
+    : highlightedNetId;
 
   // Real vias + uncommitted session vias for ViaLayer only (pending vias stay
   // out of the pour geometry — same-net by construction).
@@ -1960,16 +1951,11 @@ export function PcbScene({
             key={layer}
             traces={projection.traces}
             layer={layer}
-            highlightedNetId={effectiveHighlightedNetId}
+            highlightedNetId={copperNetId}
             selectedTraceIds={selection?.traceIds}
             inactiveOpacity={
-              // Base layer opacity (dims off-active-layer traces during
-              // route-focus too — e.g. top traces fade while routing bottom).
-              // Within the active layer, net scoping (highlightedNetId/dim
-              // buckets) handles same-net-bright vs other-net-dim.
               layerOpacity(visualState, layer) * layerOpacityFor(layer)
             }
-            dimOpacity={visualState.inactiveNetOpacity}
             mirror={mirror}
             viewSide={viewSide}
           />
@@ -2035,47 +2021,36 @@ export function PcbScene({
           opacity={0.6}
         />
       ) : null}
-      {bundlePreview && bundlePreview.okPolylinesNm.length > 0 ? (
+      {bundlePreview?.lanes.map((lane) => (
         <TracePreviewLayer
-          polylinesNm={bundlePreview.okPolylinesNm}
+          key={lane.id}
+          pointsNm={lane.pointsNm}
           layer={bundlePreview.layer}
-          widthMm={bundlePreview.widthMm}
+          widthMm={lane.widthMm}
           mirror={mirror}
+          {...(lane.degraded
+            ? { colorOverride: "#f59e0b", opacity: 0.7 }
+            : {})}
         />
-      ) : null}
-      {bundlePreview && bundlePreview.degradedPolylinesNm.length > 0 ? (
-        <TracePreviewLayer
-          polylinesNm={bundlePreview.degradedPolylinesNm}
-          layer={bundlePreview.layer}
-          widthMm={bundlePreview.widthMm}
-          mirror={mirror}
-          colorOverride="#f59e0b"
-          opacity={0.7}
-        />
-      ) : null}
+      ))}
       <group scale={[sceneScaleX, 1, 1]}>
         <FitBoardOnMount
-          outline={projection.board.outline}
+          projection={projection}
+          mirror={mirror}
           initialViewport={initialViewport}
         />
         {onCameraReady && (
           <CameraControlsBridge
-            outline={projection.board.outline}
+            projection={projection}
+            mirror={mirror}
             onReady={onCameraReady}
           />
         )}
         {onViewportChange && (
           <ViewportReporter onViewportChange={onViewportChange} />
         )}
-        <GridShader
-          gridSize={gridMm}
-          visible={gridVisible}
-          majorEvery={5}
-          color="#3f4754"
-          alpha={0.22}
-          majorAlpha={0.45}
-          minSpacingPx={5}
-        />
+        {/* The board canvas stays dark in both themes. */}
+        <GridShader gridSize={gridMm} visible={gridVisible} color="#94a3b8" />
         <BoardFill
           projection={projection}
           visualState={visualState}
@@ -2146,7 +2121,7 @@ export function PcbScene({
             placement={placement}
             visibleLayers={visibleLayers}
             visualState={visualState}
-            padNetIds={padNetIds}
+            stackup={stackup}
             layerOpacity={layerOpacityFor}
             viewSide={viewSide}
           />
@@ -2160,7 +2135,7 @@ export function PcbScene({
             placement={placement}
             visibleLayers={visibleLayers}
             visualState={visualState}
-            padNetIds={padNetIds}
+            stackup={stackup}
             layerOpacity={() => 0.15}
             viewSide={viewSide}
           />
@@ -2168,10 +2143,10 @@ export function PcbScene({
         {areViasVisible(visibleLayers) ? (
           <ViaLayer
             vias={viasForRender}
-            highlightedNetId={effectiveHighlightedNetId}
+            layerCount={projection.board.layerCount}
+            visualState={visualState}
+            highlightedNetId={copperNetId}
             selectedViaIds={selection?.viaIds}
-            activeLayer={projection.board.activeLayer}
-            focusNetAcrossLayers={visualState.routeFocusActive}
           />
         ) : null}
         {/* Hole cutouts are intrinsic pad/via geometry — always rendered so a
@@ -2234,10 +2209,7 @@ export function PcbScene({
             placements={renderPlacements}
             outline={projection.board.outline}
             expansionMm={projection.board.solderMaskExpansionMm}
-            opacity={
-              maskOpacityForSide(visualState, "bottom") *
-              layerOpacityFor("B.Mask")
-            }
+            opacity={MASK_OPACITY * layerOpacityFor("B.Mask")}
             viewSide={viewSide}
           />
         ) : null}
@@ -2247,9 +2219,7 @@ export function PcbScene({
             placements={renderPlacements}
             outline={projection.board.outline}
             expansionMm={projection.board.solderMaskExpansionMm}
-            opacity={
-              maskOpacityForSide(visualState, "top") * layerOpacityFor("F.Mask")
-            }
+            opacity={MASK_OPACITY * layerOpacityFor("F.Mask")}
             viewSide={viewSide}
           />
         ) : null}
@@ -2259,7 +2229,8 @@ export function PcbScene({
             placements={renderPlacements}
             expansionMm={projection.board.solderPasteExpansionMm}
             opacity={
-              pasteOpacityForSide(visualState, "bottom") *
+              PASTE_OPACITY *
+              boardLayerOpacity(visualState, "B.Paste") *
               layerOpacityFor("B.Paste")
             }
             viewSide={viewSide}
@@ -2271,7 +2242,8 @@ export function PcbScene({
             placements={renderPlacements}
             expansionMm={projection.board.solderPasteExpansionMm}
             opacity={
-              pasteOpacityForSide(visualState, "top") *
+              PASTE_OPACITY *
+              boardLayerOpacity(visualState, "F.Paste") *
               layerOpacityFor("F.Paste")
             }
             viewSide={viewSide}
@@ -2295,7 +2267,7 @@ export function PcbScene({
           projection={projection}
           dragOverride={dragOverride}
           selectedPlacementIds={selectedPlacementIds}
-          highlightedNetId={effectiveHighlightedNetId}
+          highlightedNetId={airwireNetId}
           visible={
             ratsnestVisible && isPcbLayerVisible(visibleLayers, "Metadata")
           }

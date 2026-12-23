@@ -3919,13 +3919,7 @@ function SchematicScene({
 
   return (
     <>
-      <GridShader
-        gridSize={SCHEMATIC_GRID_MM}
-        visible={gridVisible}
-        color={t.gridColor}
-        alpha={t.gridAlpha}
-        majorAlpha={t.gridMajorAlpha}
-      />
+      <GridShader gridSize={SCHEMATIC_GRID_MM} visible={gridVisible} />
 
       {projection ? (
         <>

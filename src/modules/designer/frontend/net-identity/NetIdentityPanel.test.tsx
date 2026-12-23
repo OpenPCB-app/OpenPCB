@@ -55,7 +55,33 @@ function button(label: string): HTMLButtonElement {
 const click = async (label: string) => { await act(async () => button(label).click()); };
 const issue = (httpStatus: number, type = "other") => new DesignerApiProblemError(httpStatus, { status: httpStatus, type, title: "Refused", detail: "Cannot restore" });
 
+const header = () => host.querySelector<HTMLButtonElement>("section > div:first-child button")!;
+const shown = () => !host.querySelector<HTMLElement>("section > div:last-child")!.hidden;
+
 describe("net identity panel", () => {
+  it("is one quiet line after the results while every reference is in order", async () => {
+    server = status({ groups: [], orphanedCopperCount: 0 }); await render();
+    expect(header().textContent).toBe("Net references: all in order");
+    expect(shown()).toBe(false);
+    expect(host.querySelector("section")!.className).toBe("order-last");
+    await act(async () => header().click());
+    expect(shown()).toBe(true);
+  });
+  it("names what lost its net, and stays ahead of the results", async () => {
+    server = status({ groups: [group({ copper: { traceIds: ["a", "b"], viaIds: ["v"], freePadIds: [], zoneIds: [] } })], orphanedCopperCount: 3 });
+    await render();
+    expect(header().textContent).toBe("2 traces, 1 via lost their net — fix");
+    expect(host.querySelector("section")!.className).toBe("");
+    server = status({ groups: [], orphanedCopperCount: 0, inertRuleReferenceCount: 1 });
+    await click("Refresh identity status and active nets");
+    expect(header().textContent).toBe("1 rule names a net that is gone — fix");
+  });
+  it("opens by itself when the status cannot be read", async () => {
+    api.getNetIdentity.mockRejectedValue(new Error("offline")); await render();
+    expect(header().textContent).toBe("Net references need attention");
+    expect(shown()).toBe(true);
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain("offline");
+  });
   it("shows status, exact provenance, enabled/disabled counts and active-ID choices without readiness claims", async () => {
     await render();
     expect(host.textContent).toContain("Status: active · durable · revision 7");

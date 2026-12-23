@@ -86,9 +86,16 @@ import { TooltipProvider } from "@shared/frontend/ui/tooltip";
 import type { DockTabItem } from "@shared/frontend/ui/dock-tabs";
 import { CanvasZoomCluster } from "@shared/frontend/ui/canvas-zoom-cluster";
 
+const BADGE_CLASS = {
+  error: "text-status-danger",
+  warning: "text-status-warning",
+} as const;
+
 const MIN_LEFT = 240;
 const MAX_LEFT = 520;
 const DEFAULT_LEFT = 260;
+/** CSS defines 1 in as 96 px, so 100% shows a board at its real size. */
+const CSS_PX_PER_MM = 96 / 25.4;
 const DEFAULT_COMPONENT_LIMIT = 8;
 const RECENT_PLACEMENTS_KEY = "openpcb:designer:recents";
 const RECENT_PLACEMENTS_CAP = 20;
@@ -459,6 +466,12 @@ function DesignerSpaceInner({
     setPcbRefreshToken((token) => token + 1);
     await Promise.all([actions.refreshProjection(), actions.refreshHistory()]);
   }, [actions, state.commandScope]);
+  // The PCB canvas shows every refusal itself, so a refused edit pauses nothing.
+  const dispatchPcbCommand = useCallback<typeof actions.dispatchCommand>(
+    (command) => actions.dispatchCommand(command, { refusalShown: true }),
+    [actions],
+  );
+
   const openChangeFootprint = useCallback(
     (partId: string) => {
       const parts = state.projection?.parts ?? [];
@@ -656,6 +669,7 @@ function DesignerSpaceInner({
 
   const onPcbViewportChange = useCallback(
     (zoom: number, posX: number, posY: number) => {
+      setZoomPercent(Math.round((zoom / CSS_PX_PER_MM) * 100));
       if (state.selectedDesignId)
         viewportRef.current.set(`pcb:${state.selectedDesignId}`, {
           zoom,
@@ -994,6 +1008,10 @@ function DesignerSpaceInner({
   const drcIssueCount = drcSummary
     ? drcSummary.errors + drcSummary.warnings
     : 0;
+  // Undefined until a report exists: "0" would read as "checked, clean".
+  const drcStatusCount = drcSummary ? drcIssueCount : undefined;
+  const drcSeverity = drcSummary?.errors ? "error" : "warning";
+  const ercSeverity = ercReport?.summary.errors ? "error" : "warning";
 
   // Schematic part id → value. The PCB projection carries no value field, so the
   // PCB Components list / Properties "Value" row read it from here (the
@@ -1031,8 +1049,7 @@ function DesignerSpaceInner({
             id: "drc",
             label: "DRC",
             badge: drcIssueCount > 0 ? drcIssueCount : undefined,
-            badgeClassName:
-              drcIssueCount > 0 ? "text-status-danger" : undefined,
+            badgeClassName: BADGE_CLASS[drcSeverity],
           },
           { id: "assistant", label: "Assistant" },
         ];
@@ -1045,7 +1062,7 @@ function DesignerSpaceInner({
             // Only badge once a report exists — "0" before the first run would
             // read as "checked, clean".
             badge: ercReport && ercCount > 0 ? ercCount : undefined,
-            badgeClassName: ercCount > 0 ? "text-status-danger" : undefined,
+            badgeClassName: BADGE_CLASS[ercSeverity],
           },
           { id: "assistant", label: "Assistant" },
         ];
@@ -1054,7 +1071,15 @@ function DesignerSpaceInner({
       default:
         return [];
     }
-  }, [drcIssueCount, ercCount, ercReport, noTabsOpen, state.activeView]);
+  }, [
+    drcIssueCount,
+    drcSeverity,
+    ercCount,
+    ercReport,
+    ercSeverity,
+    noTabsOpen,
+    state.activeView,
+  ]);
 
   // The persisted tab may not exist in this view (e.g. DRC while on 3D).
   const activeDockTab: DockTab =
@@ -1390,8 +1415,7 @@ function DesignerSpaceInner({
 
       {!noTabsOpen && state.activeView === "pcb" ? (
         <>
-          {/* PcbCanvas portals its docked toolbar / parameter row here. Both
-              collapse to zero height while empty. */}
+          {/* PcbCanvas portals its docked toolbar and tool row here. */}
           <div ref={setPcbToolbarSlot} className="shrink-0" />
           <div ref={setPcbParamRowSlot} className="shrink-0" />
         </>
@@ -1475,7 +1499,6 @@ function DesignerSpaceInner({
                 <CanvasZoomCluster
                   onZoomIn={() => canvasRef.current?.zoomIn()}
                   onZoomOut={() => canvasRef.current?.zoomOut()}
-                  onFit={() => canvasRef.current?.fit()}
                 />
               ) : null}
             </>
@@ -1491,7 +1514,7 @@ function DesignerSpaceInner({
                   autoLayoutSignedIn={autoLayoutSignedIn}
                   commandRevision={state.commandQueue?.revision}
                   commandScope={state.commandScope}
-                  dispatchCommand={actions.dispatchCommand}
+                  dispatchCommand={dispatchPcbCommand}
                   runHistory={actions.runHistory}
                   notifyExternalRevisionBump={
                     actions.notifyExternalRevisionBump
@@ -1680,16 +1703,15 @@ function DesignerSpaceInner({
 
       {!noTabsOpen && state.activeView === "pcb" ? (
         <DesignerStatusBar
+          savingCount={state.commandQueue?.pending}
           showCursor
           zoom={zoomPercent}
           gridEditor="pcb"
           activeLayer={pcbActiveLayer}
           hint={pcbHint}
           selection={pcbSelectionSummary}
-          drcCount={
-            pcbLiveDrc ??
-            (drcSummary ? drcSummary.errors + drcSummary.warnings : 0)
-          }
+          drcCount={pcbLiveDrc ?? drcStatusCount}
+          drcSeverity={pcbLiveDrc !== null ? "error" : drcSeverity}
           onDrcClick={() => setDrcPanelOpen(true)}
           unresolvedFootprintCount={pcbUnresolvedFootprints.length}
           onUnresolvedFootprintsClick={() => {
@@ -1706,10 +1728,11 @@ function DesignerSpaceInner({
       ) : null}
       {!noTabsOpen && state.activeView === "drc" ? (
         <DesignerStatusBar
-          zoom={zoomPercent}
+          savingCount={state.commandQueue?.pending}
           hint=""
           selection="—"
-          drcCount={drcSummary ? drcSummary.errors + drcSummary.warnings : 0}
+          drcCount={drcStatusCount}
+          drcSeverity={drcSeverity}
           onDrcClick={() => {
             actions.setActiveView("pcb");
             setDrcPanelOpen(true);
@@ -1718,6 +1741,7 @@ function DesignerSpaceInner({
       ) : null}
       {!noTabsOpen && state.activeView === "schem" ? (
         <DesignerStatusBar
+          savingCount={state.commandQueue?.pending}
           showCursor
           gridEditor="schematic"
           cursorSource="schematic"
@@ -1725,6 +1749,7 @@ function DesignerSpaceInner({
           hint={schemHint}
           selection={selectionSummary}
           drcCount={ercReport ? ercCount : undefined}
+          drcSeverity={ercSeverity}
           drcLabel="ERC"
           drcTitle="Electrical rule violations"
           onDrcClick={handleToggleErcDock}

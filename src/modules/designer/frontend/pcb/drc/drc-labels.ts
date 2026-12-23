@@ -4,6 +4,7 @@ import type {
   DrcReport,
   DrcRuleCode,
   DrcSeverity,
+  DrcViolation,
 } from "../../../../../sdks";
 import { NON_OVERRIDABLE } from "../../../../../shared/drc/severity";
 
@@ -178,7 +179,45 @@ export function resolveAnchorLabel(
   }
 }
 
-/** A renderable/hit-testable DRC marker — one per non-waived violation with a location. */
+/** Most severe first; the order of every DRC list. */
+export const SEVERITY_RANK: Record<DrcSeverity, number> = {
+  error: 0,
+  warning: 1,
+  info: 2,
+};
+
+/**
+ * The part a finding lies wholly inside — its own silkscreen over its own pad.
+ * Null as soon as anything else is involved: then the place matters, not the part.
+ */
+export function ownPartId(violation: DrcViolation): string | null {
+  let partId: string | null = null;
+  for (const anchor of violation.anchors) {
+    if (anchor.kind !== "pad" && anchor.kind !== "placement") return null;
+    if (partId !== null && partId !== anchor.placementId) return null;
+    partId = anchor.placementId;
+  }
+  return partId;
+}
+
+/** Findings in list order, with those inside the same part put together. */
+export function groupByPart<V extends DrcViolation>(
+  violations: readonly V[],
+): Array<{ key: string; violations: V[] }> {
+  const groups = new Map<string, V[]>();
+  for (const violation of violations) {
+    const key = ownPartId(violation) ?? violation.id;
+    const group = groups.get(key);
+    if (group) group.push(violation);
+    else groups.set(key, [violation]);
+  }
+  return [...groups].map(([key, members]) => ({ key, violations: members }));
+}
+
+/**
+ * A renderable/hit-testable DRC marker: one per place, and one for all the
+ * findings inside a part, which would otherwise hide the part they point at.
+ */
 export interface DrcMarker {
   id: string;
   x: number;
@@ -186,6 +225,8 @@ export interface DrcMarker {
   severity: DrcSeverity;
   selected: boolean;
   hovered: boolean;
+  /** Findings this marker stands for. */
+  count: number;
 }
 
 /**
@@ -200,17 +241,28 @@ export function buildDrcMarkers(
   waivedIds: readonly string[] | undefined,
 ): DrcMarker[] {
   const waived = new Set(waivedIds ?? []);
-  const out: DrcMarker[] = [];
-  for (const v of report?.violations ?? []) {
-    if (!v.locationMm || (!NON_OVERRIDABLE.has(v.code) && waived.has(v.id))) continue;
-    out.push({
+  const located = (report?.violations ?? []).flatMap((v) =>
+    v.locationMm && (NON_OVERRIDABLE.has(v.code) || !waived.has(v.id))
+      ? [{ ...v, locationMm: v.locationMm }]
+      : [],
+  );
+  return groupByPart(located).map(({ violations }) => {
+    // The marker stands where the finding is that the user is looking at.
+    const v =
+      violations.find((member) => member.id === selectedId) ??
+      violations.reduce((worst, member) =>
+        SEVERITY_RANK[member.severity] < SEVERITY_RANK[worst.severity]
+          ? member
+          : worst,
+      );
+    return {
       id: v.id,
       x: v.locationMm.x,
       y: v.locationMm.y,
       severity: v.severity,
       selected: v.id === selectedId,
       hovered: v.id === hoveredId,
-    });
-  }
-  return out;
+      count: violations.length,
+    };
+  });
 }

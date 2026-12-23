@@ -14,6 +14,9 @@ function pad(id: string, x: number, y: number, netId = `net-${id}`): BundlePad {
     padId: id,
     netId,
     netName: netId.toUpperCase(),
+    netClassId: "default",
+    widthMm: 0.25,
+    clearanceMm: 0.2,
     centerNm: { x: x * MM, y: y * MM },
   };
 }
@@ -21,9 +24,6 @@ function pad(id: string, x: number, y: number, netId = `net-${id}`): BundlePad {
 const TOGGLE_DEFAULTS = {
   layer: "F.Cu",
   segmentMode: "manhattan-45",
-  widthMm: 0.25,
-  netClassId: "default",
-  pitchNm: 500_000,
 } as const;
 
 function toggle(state: BundleToolState, p: BundlePad): BundleToolState {
@@ -40,11 +40,11 @@ function session(state: BundleToolState) {
 }
 
 describe("bundleToolReducer", () => {
-  test("first pad starts the session with the carried defaults", () => {
+  test("first pad starts the session at its own class pitch", () => {
     const s = session(toggle(initialBundleToolState, pad("u1|1", 0, 0)));
     expect(s.pads.map((p) => p.padId)).toEqual(["u1|1"]);
     expect(s.layer).toBe("F.Cu");
-    expect(s.pitchNm).toBe(500_000);
+    expect(s.pitchNm).toBe(451_000);
     expect(s.waypointsNm).toEqual([]);
   });
 
@@ -87,17 +87,22 @@ describe("bundleToolReducer", () => {
     state = bundleToolReducer(state, {
       kind: "nudge-pitch",
       direction: 1,
-      minPitchNm: 450_000,
     });
-    expect(session(state).pitchNm).toBe(550_000);
+    expect(session(state).pitchNm).toBe(501_000);
     for (let i = 0; i < 10; i += 1) {
       state = bundleToolReducer(state, {
         kind: "nudge-pitch",
         direction: -1,
-        minPitchNm: 450_000,
       });
     }
-    expect(session(state).pitchNm).toBe(450_000);
+    expect(session(state).pitchNm).toBe(451_000);
+  });
+
+  test("a wider net opens the pitch for every lane", () => {
+    const power = { ...pad("p", 0, 1), widthMm: 0.5, clearanceMm: 0.3 };
+    const state = toggle(toggle(initialBundleToolState, pad("a", 0, 0)), power);
+    expect(session(state).pitchNm).toBe(801_000);
+    expect(session(state).pads.map((p) => p.widthMm)).toEqual([0.25, 0.5]);
   });
 
   test("set-pitch replaces the pitch (diff-pair gap adoption)", () => {

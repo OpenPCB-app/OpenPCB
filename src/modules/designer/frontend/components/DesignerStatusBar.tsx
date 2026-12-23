@@ -18,10 +18,12 @@ interface DesignerStatusBarProps {
   /** Snap/grid pitch; omit when the editor has no grid snapping in effect. */
   gridMm?: number;
   gridEditor?: GridEditor;
-  /** Zoom, in percent. */
-  zoom: number;
+  /** Percent. Left out in views without a canvas. */
+  zoom?: number;
   selection: string;
   drcCount?: number;
+  /** The worst severity in `drcCount`; it colours the segment. */
+  drcSeverity?: "error" | "warning";
   /** When provided, the DRC segment becomes a button that opens the DRC tab. */
   onDrcClick?: () => void;
   /** Parts with no usable footprint (PCB only); chip hidden when 0/absent. */
@@ -38,6 +40,8 @@ interface DesignerStatusBarProps {
   cursorSource?: "pcb" | "schematic";
   /** Active copper layer chip (PCB only). */
   activeLayer?: PcbLayerId | null;
+  /** Edits sent but not yet confirmed by the backend. */
+  savingCount?: number;
   /** Contextual tool hint; fills the remaining width. */
   hint?: string;
   /** Board view side chip; omitted when unknown. */
@@ -98,11 +102,13 @@ export function DesignerStatusBar({
   onDrcClick,
   unresolvedFootprintCount,
   onUnresolvedFootprintsClick,
+  drcSeverity = "error",
   drcLabel = "DRC",
   drcTitle = "Design rule violations",
   showCursor = false,
   cursorSource = "pcb",
   activeLayer,
+  savingCount = 0,
   hint = "",
   viewSide,
   unit = "mm",
@@ -128,10 +134,12 @@ export function DesignerStatusBar({
           <span className="text-text-strong">{gridMm.toFixed(2)} mm</span>
         </StatusSegment>
       )}
-      <StatusSegment>
-        <span className="text-text-caps">zoom</span>
-        <span className="text-text-strong">{zoom.toFixed(0)}%</span>
-      </StatusSegment>
+      {zoom !== undefined && (
+        <StatusSegment>
+          <span className="text-text-caps">zoom</span>
+          <span className="text-text-strong">{zoom.toFixed(0)}%</span>
+        </StatusSegment>
+      )}
       {activeLayer ? (
         <StatusSegment>
           <span
@@ -146,6 +154,11 @@ export function DesignerStatusBar({
       <StatusSegment flex sans className="text-text-tertiary">
         {hint}
       </StatusSegment>
+      {savingCount > 0 ? (
+        <StatusSegment sans className="text-text-tertiary">
+          <span role="status">Saving design… {savingCount} pending</span>
+        </StatusSegment>
+      ) : null}
       {unresolvedFootprintCount !== undefined && unresolvedFootprintCount > 0 ? (
         <StatusSegment
           title="Parts with no usable footprint — nets on them cannot be routed"
@@ -172,10 +185,14 @@ export function DesignerStatusBar({
             ? { onClick: onDrcClick, "aria-label": `${drcCount} ${drcLabel}` }
             : {})}
         >
-          <SeverityDiamond severity={drcCount > 0 ? "error" : "info"} />
+          <SeverityDiamond severity={drcCount > 0 ? drcSeverity : "info"} />
           <span
             className={
-              drcCount > 0 ? "font-medium text-status-danger" : undefined
+              drcCount === 0
+                ? undefined
+                : drcSeverity === "error"
+                  ? "font-medium text-status-danger"
+                  : "font-medium text-status-warning"
             }
           >
             {drcCount}

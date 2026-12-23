@@ -19,7 +19,7 @@ import type {
   PcbTrace,
   PcbVia,
 } from "../../../../../sdks";
-import { placementMirrorX } from "../../../../../sdks/designer/pcb-helpers";
+import { padWorldPositionMm } from "../../../../../shared/pcb-geometry/pad-geometry";
 import type { RoutePosture } from "../tools/route-tool-state";
 import { matchAxis, sortFeatures, type AxisFeature } from "./axis-match";
 import type { RayGuide, RouteGuide } from "./guide-types";
@@ -29,27 +29,6 @@ const NM_TO_MM = 1 / 1_000_000;
 interface Pt {
   x: number;
   y: number;
-}
-
-/** Local→world transform (rotation snapped to 90°, optional X-mirror). */
-function transformLocal(
-  localMm: Pt,
-  rotationDeg: number,
-  mirrored: boolean,
-): Pt {
-  const r = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
-  const mx = mirrored ? -localMm.x : localMm.x;
-  const my = localMm.y;
-  switch (r) {
-    case 90:
-      return { x: -my, y: mx };
-    case 180:
-      return { x: -mx, y: -my };
-    case 270:
-      return { x: my, y: -mx };
-    default:
-      return { x: mx, y: my };
-  }
 }
 
 /** Foot of the perpendicular from `p` onto the line through `origin` with unit `dir`. */
@@ -136,15 +115,7 @@ export function computeRouteGuides(input: {
   for (const pl of placements) {
     const pads = pl.footprint.preview?.pads ?? [];
     for (const pad of pads) {
-      const off = transformLocal(
-        pad.centerMm,
-        pl.rotationDeg,
-        placementMirrorX(pl),
-      );
-      pushPoint(
-        { x: pl.positionMm.x + off.x, y: pl.positionMm.y + off.y },
-        `${pl.id}|${pad.number}`,
-      );
+      pushPoint(padWorldPositionMm(pl, pad), `${pl.id}|${pad.number}`);
     }
   }
   for (const t of traces) {

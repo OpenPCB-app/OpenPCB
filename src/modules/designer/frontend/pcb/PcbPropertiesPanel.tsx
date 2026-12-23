@@ -4,6 +4,7 @@ import {
   Circle,
   LayoutGrid,
   Package,
+  Spline,
   Square,
   Type,
 } from "lucide-react";
@@ -13,23 +14,19 @@ import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { TableHeaderRow, TableRow } from "@shared/frontend/ui/data-table";
 import {
-  PCB_LAYER_COLORS,
-  PCB_LAYER_LABELS,
-} from "../../../../shared/frontend/canvas/layers";
-import {
   FreeHolePanel,
   FreePadPanel,
   KeepoutPanel,
+  LayerValue,
   OverlayTextPanel,
+  TracePanel,
+  ViaPanel,
   ZonePanel,
   type PcbInspectorSelection,
 } from "./PcbSelectionInspector";
 import type { PcbSelection } from "./pcb-selection";
 
 const PAD_COLS = "32px 1fr 88px";
-
-const LAYER_COLORS = PCB_LAYER_COLORS as Record<string, string | undefined>;
-const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 interface PcbPropertiesPanelProps {
   selection: PcbSelection;
@@ -43,6 +40,13 @@ interface PcbPropertiesPanelProps {
    * the designer shell passes the schematic projection's map through.
    */
   partValues: ReadonlyMap<string, string>;
+  onUpdateTrace(id: string, patch: { widthMm: number }): Promise<unknown>;
+  onDeleteTrace(id: string): Promise<void>;
+  onUpdateVia(
+    id: string,
+    patch: { diameterMm?: number; drillMm?: number },
+  ): Promise<unknown>;
+  onDeleteVia(id: string): Promise<void>;
   onUpdateFreeHole(id: string, patch: { drillMm?: number }): Promise<void>;
   onDeleteFreeHole(id: string): Promise<void>;
   onUpdateFreePad(
@@ -100,22 +104,6 @@ function DockHeader({
   );
 }
 
-function LayerValue({ layer }: { layer: string }): ReactElement {
-  const color = LAYER_COLORS[layer];
-  const label = LAYER_LABELS[layer];
-  return (
-    <span className="flex items-center gap-1.5">
-      <span
-        aria-hidden
-        className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
-        style={{ backgroundColor: color }}
-      />
-      <span className="truncate font-sans">{label ?? layer}</span>
-      <span className="shrink-0 font-mono text-text-disabled">{layer}</span>
-    </span>
-  );
-}
-
 /**
  * PCB Properties tab body (design D2 §7). Portalled by `PcbCanvas` into the
  * right dock; it renders the board settings when nothing is selected, the
@@ -128,6 +116,10 @@ export function PcbPropertiesPanel({
   boardPanel,
   inspectorSelection,
   partValues,
+  onUpdateTrace,
+  onDeleteTrace,
+  onUpdateVia,
+  onDeleteVia,
   onUpdateFreeHole,
   onDeleteFreeHole,
   onUpdateFreePad,
@@ -153,9 +145,48 @@ export function PcbPropertiesPanel({
   ];
   const total = counts.reduce((sum, [, n]) => sum + n, 0);
 
-  // 1. Single free primitive → the existing per-kind panels.
+  const netNameOf = (netId: string | null): string | null =>
+    netId === null ? null : (projection.netNames[netId] ?? netId);
+
+  // 1. Single item with a panel of its own.
   if (total === 1 && inspectorSelection) {
     switch (inspectorSelection.kind) {
+      case "trace":
+        return (
+          <div className="flex min-h-0 flex-col">
+            <DockHeader
+              icon={<Spline />}
+              title={netNameOf(inspectorSelection.trace.netId) ?? "Trace"}
+              kind="Trace"
+            />
+            <TracePanel
+              key={inspectorSelection.trace.id}
+              trace={inspectorSelection.trace}
+              netName={netNameOf(inspectorSelection.trace.netId)}
+              onUpdate={(patch) =>
+                onUpdateTrace(inspectorSelection.trace.id, patch)
+              }
+              onDelete={() => onDeleteTrace(inspectorSelection.trace.id)}
+            />
+          </div>
+        );
+      case "via":
+        return (
+          <div className="flex min-h-0 flex-col">
+            <DockHeader
+              icon={<Circle />}
+              title={netNameOf(inspectorSelection.via.netId) ?? "Via"}
+              kind="Via"
+            />
+            <ViaPanel
+              key={inspectorSelection.via.id}
+              via={inspectorSelection.via}
+              netName={netNameOf(inspectorSelection.via.netId)}
+              onUpdate={(patch) => onUpdateVia(inspectorSelection.via.id, patch)}
+              onDelete={() => onDeleteVia(inspectorSelection.via.id)}
+            />
+          </div>
+        );
       case "freeHole":
         return (
           <div className="flex min-h-0 flex-col">
@@ -356,9 +387,7 @@ export function PcbPropertiesPanel({
     }
   }
 
-  // 3. Anything else that is selected (traces, vias, multi-selection) →
-  //    counts by kind. `total >= 1` so a single trace/via never falls through
-  //    to the board state while the status bar reports "1 selected".
+  // 3. Several items → counts by kind.
   if (total >= 1) {
     return (
       <div className="flex min-h-0 flex-col">

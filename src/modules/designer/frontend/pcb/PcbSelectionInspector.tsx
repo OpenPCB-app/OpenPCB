@@ -9,6 +9,8 @@ import type {
   PcbKeepoutRestrictions,
   PcbLayerCount,
   PcbOverlayText,
+  PcbTrace,
+  PcbVia,
   PcbZone,
   PcbZoneIslandRemoval,
   PcbZoneNetRef,
@@ -19,7 +21,15 @@ import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { Button } from "@shared/frontend/ui/button";
 import { overlayTextReadsBackwards } from "@shared/rendering/pcb/artwork/overlay-text";
+import {
+  PCB_LAYER_COLORS,
+  PCB_LAYER_LABELS,
+} from "../../../../shared/frontend/canvas/layers";
 import { netRefForPick } from "./tools/area-tool-options";
+import { routeLengthMm } from "./tools/route-hud-model";
+
+const LAYER_COLORS = PCB_LAYER_COLORS as Record<string, string | undefined>;
+const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 type PcbOverlayLayer =
   | "F.SilkS"
@@ -31,6 +41,8 @@ type PcbOverlayLayer =
   | "Edge.Cuts";
 
 export type PcbInspectorSelection =
+  | { kind: "trace"; trace: PcbTrace }
+  | { kind: "via"; via: PcbVia }
   | { kind: "freeHole"; hole: PcbFreeHole }
   | { kind: "freePad"; pad: PcbFreePad }
   | { kind: "overlayText"; text: PcbOverlayText }
@@ -70,6 +82,7 @@ export function NumericField({
   const commit = () => {
     const n = Number(draft ?? value);
     setDraft(null);
+    if (n === value) return;
     if (Number.isFinite(n) && (min === undefined || n >= min) && n > 0) {
       onCommit(n);
     }
@@ -127,6 +140,107 @@ function DeleteRow({
       >
         {label}
       </Button>
+    </div>
+  );
+}
+
+export function LayerValue({ layer }: { layer: string }): ReactElement {
+  const color = LAYER_COLORS[layer];
+  const label = LAYER_LABELS[layer];
+  return (
+    <span className="flex items-center gap-1.5">
+      <span
+        aria-hidden
+        className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
+        style={{ backgroundColor: color }}
+      />
+      <span className="truncate font-sans">{label ?? layer}</span>
+      <span className="shrink-0 font-mono text-text-disabled">{layer}</span>
+    </span>
+  );
+}
+
+/** Net, layer, width and length of one trace; the width can be changed. */
+export function TracePanel({
+  trace,
+  netName,
+  onUpdate,
+  onDelete,
+}: {
+  trace: PcbTrace;
+  /** null = copper without a net. */
+  netName: string | null;
+  onUpdate: (patch: { widthMm: number }) => Promise<unknown>;
+  onDelete: () => Promise<void>;
+}): ReactElement {
+  return (
+    <div className="flex flex-col">
+      <PanelSectionHeader variant="uppercase" title="Trace" />
+      <PropertyGrid>
+        <PropertyRow label="Net" mono>
+          {netName ?? "No net"}
+        </PropertyRow>
+        <PropertyRow label="Layer">
+          <LayerValue layer={trace.layer} />
+        </PropertyRow>
+        <NumericField
+          label="Width"
+          value={trace.widthMm}
+          unit="mm"
+          step={0.05}
+          onCommit={(widthMm) => void onUpdate({ widthMm })}
+        />
+        <PropertyRow label="Length" mono hint="mm">
+          {routeLengthMm(trace.pointsNm).toFixed(2)}
+        </PropertyRow>
+      </PropertyGrid>
+      <DeleteRow label="Delete trace" onDelete={() => void onDelete()} />
+    </div>
+  );
+}
+
+/** Net, layers and size of one via; both diameters can be changed. */
+export function ViaPanel({
+  via,
+  netName,
+  onUpdate,
+  onDelete,
+}: {
+  via: PcbVia;
+  /** null = copper without a net. */
+  netName: string | null;
+  onUpdate: (patch: {
+    diameterMm?: number;
+    drillMm?: number;
+  }) => Promise<unknown>;
+  onDelete: () => Promise<void>;
+}): ReactElement {
+  return (
+    <div className="flex flex-col">
+      <PanelSectionHeader variant="uppercase" title="Via" />
+      <PropertyGrid>
+        <PropertyRow label="Net" mono>
+          {netName ?? "No net"}
+        </PropertyRow>
+        <PropertyRow label="Layers" mono>
+          {via.fromLayer} – {via.toLayer}
+        </PropertyRow>
+        <NumericField
+          label="Diameter"
+          value={via.diameterMm}
+          unit="mm"
+          step={0.05}
+          onCommit={(diameterMm) => void onUpdate({ diameterMm })}
+        />
+        <NumericField
+          label="Drill"
+          value={via.drillMm}
+          unit="mm"
+          step={0.05}
+          onCommit={(drillMm) => void onUpdate({ drillMm })}
+        />
+      </PropertyGrid>
+      <DeleteRow label="Delete via" onDelete={() => void onDelete()} />
     </div>
   );
 }

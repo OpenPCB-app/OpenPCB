@@ -12,6 +12,12 @@ import type {
 } from "../../../../sdks";
 import { placementMirrorX } from "../../../../sdks/designer/pcb-helpers";
 import { flipLayerSide } from "../../../../shared/frontend/canvas/scene/layer-side";
+import { padSignedDistanceMm } from "../../../../shared/pcb-geometry/pad-annular";
+import {
+  freePadCopperShape,
+  padCopperShape,
+  transformPadCenterMm,
+} from "../../../../shared/pcb-geometry/pad-geometry";
 
 const PAD_HIT_PAD_MM = 0.4;
 
@@ -46,89 +52,84 @@ export function padCopperLayer(
     : local;
 }
 
-/** Local→world transform mirroring backend pad-geometry.transformPadCenterMm. */
-function transformLocal(
-  localMm: PcbPointMm,
-  rotationDeg: number,
-  mirrored: boolean,
-): PcbPointMm {
-  const r = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
-  const mx = mirrored ? -localMm.x : localMm.x;
-  const my = localMm.y;
-  switch (r) {
-    case 90:
-      return { x: -my, y: mx };
-    case 180:
-      return { x: -mx, y: -my };
-    case 270:
-      return { x: my, y: -mx };
-    default:
-      return { x: mx, y: my };
-  }
-}
-
 export interface PadHit {
   placementId: string;
   padNumber: string;
   worldMm: PcbPointMm;
   /** Physical copper layer, or `null` for through-hole (spans all layers). */
   layer: PcbCopperLayerId | null;
+  /** From the cursor to the pad's copper; 0 on the pad. */
+  distanceMm: number;
 }
 
-/** Hit-test pads across all placements; returns the first within `tolerance + halfDim`. */
+/** Every pad under or right next to the cursor. */
+function* padHits(
+  placements: readonly PcbPlacedPart[],
+  cursorMm: PcbPointMm,
+): Generator<PadHit> {
+  for (const placement of placements) {
+    for (const pad of placement.footprint.preview?.pads ?? []) {
+      const shape = padCopperShape(placement, pad);
+      const distanceMm = Math.max(0, -padSignedDistanceMm(shape, cursorMm));
+      if (distanceMm > PAD_HIT_PAD_MM) continue;
+      yield {
+        placementId: placement.id,
+        padNumber: pad.number,
+        worldMm: shape.centerMm,
+        layer: padCopperLayer(placement, pad),
+        distanceMm,
+      };
+    }
+  }
+}
+
+/**
+ * The pad under the cursor, else the nearest one next to it: on a fine pitch
+ * the margins of several pads overlap. Pads on both sides of the board can lie
+ * on top of each other; the one on `activeLayer` wins.
+ */
 export function hitPad(
   placements: readonly PcbPlacedPart[],
   cursorMm: PcbPointMm,
+  activeLayer: PcbCopperLayerId,
 ): PadHit | null {
-  for (const placement of placements) {
-    const pads = placement.footprint.preview?.pads ?? [];
-    for (const pad of pads) {
-      const offset = transformLocal(
-        pad.centerMm,
-        placement.rotationDeg,
-        placementMirrorX(placement),
-      );
-      const cx = placement.positionMm.x + offset.x;
-      const cy = placement.positionMm.y + offset.y;
-      const halfW = pad.widthMm / 2 + PAD_HIT_PAD_MM;
-      const halfH = pad.heightMm / 2 + PAD_HIT_PAD_MM;
-      if (
-        Math.abs(cursorMm.x - cx) <= halfW &&
-        Math.abs(cursorMm.y - cy) <= halfH
-      ) {
-        return {
-          placementId: placement.id,
-          padNumber: pad.number,
-          worldMm: { x: cx, y: cy },
-          layer: padCopperLayer(placement, pad),
-        };
-      }
+  const reachable = (hit: PadHit) =>
+    hit.layer === null || hit.layer === activeLayer;
+  let best: PadHit | null = null;
+  for (const hit of padHits(placements, cursorMm)) {
+    if (
+      !best ||
+      hit.distanceMm < best.distanceMm ||
+      (hit.distanceMm === best.distanceMm && !reachable(best) && reachable(hit))
+    ) {
+      best = hit;
     }
   }
-  return null;
+  return best;
 }
 
-function inverseTransform(
-  worldDelta: PcbPointMm,
-  rotationDeg: number,
-  mirrored: boolean,
-): PcbPointMm {
-  const r = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
-  let local: PcbPointMm;
-  switch (r) {
-    case 90:
-      local = { x: worldDelta.y, y: -worldDelta.x };
-      break;
-    case 180:
-      local = { x: -worldDelta.x, y: -worldDelta.y };
-      break;
-    case 270:
-      local = { x: -worldDelta.y, y: worldDelta.x };
-      break;
-    default:
-      local = { x: worldDelta.x, y: worldDelta.y };
-  }
-  return mirrored ? { x: -local.x, y: local.y } : local;
+/** Whether the cursor is inside the bounding box of a placed part. */
+function insidePlacement(
+  placement: PcbPlacedPart,
+  cursorMm: PcbPointMm,
+): boolean {
+  const bounds = placement.footprint.preview?.bounds;
+  if (!bounds) return false;
+  const unrotated = transformPadCenterMm(
+    {
+      x: cursorMm.x - placement.positionMm.x,
+      y: cursorMm.y - placement.positionMm.y,
+    },
+    -placement.rotationDeg,
+    false,
+  );
+  const x = placementMirrorX(placement) ? -unrotated.x : unrotated.x;
+  return (
+    x >= bounds.minX &&
+    x <= bounds.maxX &&
+    unrotated.y >= bounds.minY &&
+    unrotated.y <= bounds.maxY
+  );
 }
 
 const TRACE_HIT_MM = 0.2;
@@ -202,6 +203,19 @@ export function hitTrace(
   return best;
 }
 
+/** The nearest trace on the first of `layers` that has one under the cursor. */
+export function hitTraceOnLayers(
+  traces: readonly PcbTrace[],
+  cursorMm: PcbPointMm,
+  layers: readonly PcbCopperLayerId[],
+): TraceHit | null {
+  for (const layer of layers) {
+    const hit = hitTrace(traces, cursorMm, layer);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /** Hit-test free standalone holes. Uses drill radius + small padding. */
 export function hitFreeHole(
   freeHoles: readonly PcbFreeHole[],
@@ -216,24 +230,14 @@ export function hitFreeHole(
   return null;
 }
 
-/** Hit-test free standalone pads. Bounding-box test with rotation support. */
+/** Hit-test free standalone pads. Uses the pad copper + small padding. */
 export function hitFreePad(
   freePads: readonly PcbFreePad[],
   cursorMm: PcbPointMm,
 ): PcbFreePad | null {
   for (const pad of freePads) {
-    const delta = {
-      x: cursorMm.x - pad.centerMm.x,
-      y: cursorMm.y - pad.centerMm.y,
-    };
-    const local = transformLocal(
-      { x: delta.x, y: delta.y },
-      -pad.rotationDeg,
-      false,
-    );
-    const halfW = pad.widthMm / 2 + 0.1;
-    const halfH = pad.heightMm / 2 + 0.1;
-    if (Math.abs(local.x) <= halfW && Math.abs(local.y) <= halfH) return pad;
+    if (padSignedDistanceMm(freePadCopperShape(pad), cursorMm) >= -0.1)
+      return pad;
   }
   return null;
 }
@@ -409,7 +413,8 @@ export interface HitAllInput {
   traces: readonly PcbTrace[];
   vias: readonly PcbVia[];
   cursorMm: PcbPointMm;
-  activeLayer: PcbCopperLayerId;
+  /** Copper layers on screen, the active one first. */
+  layers: readonly PcbCopperLayerId[];
   /** Optional — omitted callers keep compiling and see no zone/keepout hits. */
   zones?: readonly PcbZone[];
   keepouts?: readonly PcbKeepout[];
@@ -424,67 +429,20 @@ export interface HitAllInput {
 export function hitAll(input: HitAllInput): PcbHitCandidate[] {
   const out: PcbHitCandidate[] = [];
   const sf = input.selectionFilter;
-  // Pads — every match (not just first) so the user can cycle near stacked
-  // BGA pads. Hit-test re-uses hitPad's bounds check inline.
+  // Pads — every match (not just the nearest) so the user can cycle near
+  // stacked BGA pads.
   if (!sf || sf.pads || sf.placements) {
-    for (const placement of input.placements) {
-      const pads = placement.footprint.preview?.pads ?? [];
-      for (const pad of pads) {
-        const offset = transformLocal(
-          pad.centerMm,
-          placement.rotationDeg,
-          placementMirrorX(placement),
-        );
-        const cx = placement.positionMm.x + offset.x;
-        const cy = placement.positionMm.y + offset.y;
-        const halfW = pad.widthMm / 2 + PAD_HIT_PAD_MM;
-        const halfH = pad.heightMm / 2 + PAD_HIT_PAD_MM;
-        if (
-          Math.abs(input.cursorMm.x - cx) <= halfW &&
-          Math.abs(input.cursorMm.y - cy) <= halfH
-        ) {
-          out.push({
-            kind: "pad",
-            hit: {
-              placementId: placement.id,
-              padNumber: pad.number,
-              worldMm: { x: cx, y: cy },
-              layer: padCopperLayer(placement, pad),
-            },
-          });
-        }
-      }
+    for (const hit of padHits(input.placements, input.cursorMm)) {
+      out.push({ kind: "pad", hit });
     }
   }
-  // Traces on the active copper layer.
+  // Traces on every layer on screen, the active layer's first.
   if (!sf || sf.traces) {
-    for (const trace of input.traces) {
-      if (trace.layer !== input.activeLayer) continue;
-      const tolerance = trace.widthMm / 2 + TRACE_HIT_MM;
-      let best: TraceHit | null = null;
-      for (let i = 1; i < trace.pointsNm.length; i += 1) {
-        const a = {
-          x: trace.pointsNm[i - 1]!.x / 1_000_000,
-          y: trace.pointsNm[i - 1]!.y / 1_000_000,
-        };
-        const b = {
-          x: trace.pointsNm[i]!.x / 1_000_000,
-          y: trace.pointsNm[i]!.y / 1_000_000,
-        };
-        const proj = projectPointToSegment(input.cursorMm, a, b);
-        if (
-          proj.distance <= tolerance &&
-          (!best || proj.distance < best.distanceMm)
-        ) {
-          best = {
-            trace,
-            segmentIndex: i - 1,
-            closestMm: proj.closest,
-            distanceMm: proj.distance,
-          };
-        }
+    for (const layer of input.layers) {
+      for (const trace of input.traces) {
+        const hit = hitTrace([trace], input.cursorMm, layer);
+        if (hit) out.push({ kind: "trace", hit });
       }
-      if (best) out.push({ kind: "trace", hit: best });
     }
   }
   // Vias — all matches.
@@ -501,42 +459,25 @@ export function hitAll(input: HitAllInput): PcbHitCandidate[] {
   // Placements — bounding-box match.
   if (!sf || sf.placements) {
     for (const placement of input.placements) {
-      const bounds = placement.footprint.preview?.bounds;
-      if (!bounds) continue;
-      const delta = {
-        x: input.cursorMm.x - placement.positionMm.x,
-        y: input.cursorMm.y - placement.positionMm.y,
-      };
-      const local = inverseTransform(
-        delta,
-        placement.rotationDeg,
-        placementMirrorX(placement),
-      );
-      if (
-        local.x >= bounds.minX &&
-        local.x <= bounds.maxX &&
-        local.y >= bounds.minY &&
-        local.y <= bounds.maxY
-      ) {
+      if (insidePlacement(placement, input.cursorMm)) {
         out.push({ kind: "placement", placement });
       }
     }
   }
-  // Zones / keepouts — edge-only, restricted to the active layer to mirror
-  // the trace filter above.
+  // Zones / keepouts — edge-only, on the layers on screen.
   if (input.zones && input.zones.length > 0) {
     const zoneHit = hitZone(input.zones, input.cursorMm, {
       toleranceMm: AREA_HIT_MM,
-      layerAllowed: (l) => l === input.activeLayer,
-      activeLayer: input.activeLayer,
+      layerAllowed: (l) => input.layers.includes(l),
+      activeLayer: input.layers[0] ?? null,
     });
     if (zoneHit) out.push({ kind: "zone", zone: zoneHit.zone });
   }
   if (input.keepouts && input.keepouts.length > 0) {
     const keepout = hitKeepout(input.keepouts, input.cursorMm, {
       toleranceMm: AREA_HIT_MM,
-      layerAllowed: (l) => l === input.activeLayer,
-      activeLayer: input.activeLayer,
+      layerAllowed: (l) => input.layers.includes(l),
+      activeLayer: input.layers[0] ?? null,
     });
     if (keepout) out.push({ kind: "keepout", keepout });
   }
@@ -573,26 +514,7 @@ export function hitPlacement(
   placements: readonly PcbPlacedPart[],
   cursorMm: PcbPointMm,
 ): PcbPlacedPart | null {
-  for (const placement of placements) {
-    const bounds = placement.footprint.preview?.bounds;
-    if (!bounds) continue;
-    const delta = {
-      x: cursorMm.x - placement.positionMm.x,
-      y: cursorMm.y - placement.positionMm.y,
-    };
-    const local = inverseTransform(
-      delta,
-      placement.rotationDeg,
-      placementMirrorX(placement),
-    );
-    if (
-      local.x >= bounds.minX &&
-      local.x <= bounds.maxX &&
-      local.y >= bounds.minY &&
-      local.y <= bounds.maxY
-    ) {
-      return placement;
-    }
-  }
-  return null;
+  return (
+    placements.find((placement) => insidePlacement(placement, cursorMm)) ?? null
+  );
 }

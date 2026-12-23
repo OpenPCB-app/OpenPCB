@@ -3,7 +3,10 @@ import {
   buildRouteHudModel,
   routeLengthMm,
 } from "../../../modules/designer/frontend/pcb/tools/route-hud-model";
-import { routeKeyHints } from "../../../modules/designer/frontend/pcb/tools/route-keymap";
+import {
+  routeHintText,
+  routeKeyHints,
+} from "../../../modules/designer/frontend/pcb/tools/route-keymap";
 import type { RouteSession } from "../../../modules/designer/frontend/pcb/tools/route-tool-state";
 import type { PcbNetClass } from "../../../sdks/designer";
 
@@ -52,7 +55,7 @@ describe("routeLengthMm", () => {
 });
 
 describe("buildRouteHudModel", () => {
-  test("attributes width and via sizes to the net class", () => {
+  test("attributes the width to the net class", () => {
     const model = buildRouteHudModel({
       session: session(),
       previewPathNm: [
@@ -66,14 +69,10 @@ describe("buildRouteHudModel", () => {
     expect(model.netName).toBe("VCC");
     expect(model.widthSource).toBe("netclass");
     expect(model.netClassName).toBe("Power");
-    expect(model.viaDiameterMm).toBe(0.8);
-    expect(model.viaDrillMm).toBe(0.4);
-    expect(model.viaOverridden).toBe(false);
     expect(model.lengthMm).toBeCloseTo(10, 9);
     expect(model.drcConflictCount).toBe(0);
     // Not passed ⇒ 0, so a caller that only counts blockers is unaffected.
     expect(model.drcWarningCount).toBe(0);
-    expect(model.hints.length).toBeGreaterThan(0);
   });
 
   test("conflicts and warnings are separate counts (contract 07 §6)", () => {
@@ -89,20 +88,6 @@ describe("buildRouteHudModel", () => {
     });
     expect(model.drcConflictCount).toBe(1);
     expect(model.drcWarningCount).toBe(3);
-  });
-
-  test("via overrides win over class defaults and are flagged", () => {
-    const model = buildRouteHudModel({
-      session: session({ viaDiameterMmOverride: 1.0 }),
-      previewPathNm: [],
-      netName: null,
-      netClass: NET_CLASS,
-      drcConflictCount: 2,
-    });
-    expect(model.viaDiameterMm).toBe(1.0);
-    expect(model.viaDrillMm).toBe(0.4);
-    expect(model.viaOverridden).toBe(true);
-    expect(model.drcConflictCount).toBe(2);
   });
 
   test("session length sums accumulated runs plus the active ghost", () => {
@@ -146,7 +131,6 @@ describe("buildRouteHudModel", () => {
       drcConflictCount: 0,
     });
     expect(model.netClassName).toBeNull();
-    expect(model.viaDiameterMm).toBeNull();
     expect(model.widthSource).toBe("manual");
   });
 
@@ -194,6 +178,13 @@ describe("routeKeyHints", () => {
     expect(primary.length).toBeGreaterThanOrEqual(4);
     expect(primary.length).toBeLessThanOrEqual(6);
     expect(primary.map((h) => h.keys)).toContain("Enter");
+  });
+
+  test("the status line names each key once, Tab only with auto-finish", () => {
+    expect(routeHintText({ autoFinish: false })).toBe(
+      "Enter finish · V via to other layer · W width · ⌫ undo segment · Esc cancel · F flip elbow",
+    );
+    expect(routeHintText({ autoFinish: true })).toContain("Tab auto-finish");
   });
 
   test("idle hides session-only keys", () => {

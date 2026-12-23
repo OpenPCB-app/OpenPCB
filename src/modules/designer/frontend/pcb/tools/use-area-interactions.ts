@@ -68,8 +68,6 @@ interface AreaInteractionsWorkspace {
     keepoutId: string,
     patch: { pointsMm?: PcbPointMm[] },
   ): Promise<boolean>;
-  deleteZone(zoneId: string): Promise<void>;
-  deleteKeepout(keepoutId: string): Promise<void>;
 }
 
 export interface AreaInteractionsApi {
@@ -101,8 +99,6 @@ export interface AreaInteractionsApi {
     mode: "window" | "crossing",
     base: PcbSelection,
   ): { zoneIds: Set<string>; keepoutIds: Set<string> };
-  /** Delete every selected unlocked polygon zone / keepout. Board zones refuse. */
-  deleteSelected(selection: PcbSelection): Promise<void>;
 }
 
 function polygonPoints(zone: PcbZone): PcbPointMm[] | null {
@@ -418,29 +414,6 @@ export function useAreaInteractions({
     [keepouts, layerAllowed, zones],
   );
 
-  const deleteSelected = useCallback(
-    async (sel: PcbSelection): Promise<void> => {
-      const tasks: Array<Promise<unknown>> = [];
-      for (const id of sel.zoneIds ?? []) {
-        const zone = zones.find((z) => z.id === id);
-        // Board zones are lifecycle-controlled by the layers panel, never by
-        // Delete (contract §12.3); a locked row rejects the command anyway.
-        if (!zone || zone.region.kind !== "polygon") continue;
-        if (zone.lockedAt !== null || !layerAllowed(zone.layer)) continue;
-        tasks.push(workspace.deleteZone(id));
-      }
-      for (const id of sel.keepoutIds ?? []) {
-        const keepout = keepouts.find((k) => k.id === id);
-        if (!keepout || keepout.lockedAt !== null) continue;
-        // Invisible objects are never deleted through the canvas (§12.3).
-        if (!keepout.layers.some(layerAllowed)) continue;
-        tasks.push(workspace.deleteKeepout(id));
-      }
-      await Promise.allSettled(tasks);
-    },
-    [keepouts, layerAllowed, workspace, zones],
-  );
-
   // Grips for every ring, with the ring being dragged shown at its live
   // position — a drag on a cutout must not blank the outer ring's grips.
   const vertexHandlePoints = useMemo<PcbPointMm[]>(() => {
@@ -466,12 +439,10 @@ export function useAreaInteractions({
       handlePointerUp,
       contextMenuGroup,
       marqueeHits,
-      deleteSelected,
     }),
     [
       contextMenuGroup,
       cancelDrag,
-      deleteSelected,
       drag,
       handlePointerMove,
       handlePointerUp,

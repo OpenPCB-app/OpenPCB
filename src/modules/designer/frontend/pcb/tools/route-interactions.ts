@@ -29,18 +29,17 @@ export type RouteClickAction =
   | "auto-finish";
 
 /**
- * A route may finish on a pad only when doing so cannot create a short:
- * either side is net-less, or the nets match. A different-net pad click is
- * treated as a waypoint — live DRC flags the crossing instead of silently
- * connecting two nets.
+ * A route may finish on copper only when doing so cannot create a short: the
+ * nets match, or one side has no net (the session then takes the net it lands
+ * on, `adoptSessionNet`). A different-net click is treated as a waypoint — live
+ * DRC flags the crossing instead of silently connecting two nets.
  */
-function padFinishAllowed(
+function finishAllowed(
   sessionNetId: string | null,
-  padNetId: string | null,
+  anchor: RouteClickAnchor,
 ): boolean {
-  return (
-    sessionNetId === null || padNetId === null || sessionNetId === padNetId
-  );
+  if (anchor.netId === null) return anchor.onPad;
+  return sessionNetId === null || sessionNetId === anchor.netId;
 }
 
 /**
@@ -51,9 +50,8 @@ function padFinishAllowed(
  *   auto-finish feature enabled) → propose an A* completion to that pad
  *   instead of finishing straight there
  * - click on a compatible-net pad → finish (classic pad-to-pad route)
- * - click on same-net copper (trace endpoint/interior, via) → finish in a
- *   T-junction; requires a strict non-null net match — a net-less session
- *   never auto-finishes on arbitrary copper
+ * - click on compatible-net copper (trace endpoint/interior, via) → finish in
+ *   a T-junction
  * - double-click (clickCount ≥ 2) → finish anywhere, leaving a dangling end;
  *   the first click of the pair has already landed as a waypoint at the same
  *   point, which the reducer/preview dedupe collapse
@@ -68,18 +66,10 @@ export function resolveRouteClickAction(input: {
   autoFinishModifier?: boolean;
 }): RouteClickAction {
   if (!input.routing) return "start";
-  if (
-    input.anchor.onPad &&
-    padFinishAllowed(input.sessionNetId, input.anchor.netId)
-  ) {
-    return input.autoFinishModifier ? "auto-finish" : "finish";
-  }
-  if (
-    !input.anchor.onPad &&
-    input.anchor.netId !== null &&
-    input.anchor.netId === input.sessionNetId
-  ) {
-    return "finish";
+  if (finishAllowed(input.sessionNetId, input.anchor)) {
+    return input.anchor.onPad && input.autoFinishModifier
+      ? "auto-finish"
+      : "finish";
   }
   if (input.clickCount >= 2) return "finish";
   return "waypoint";

@@ -43,7 +43,7 @@ const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 /** Shared look for the parameter row's dropdown triggers + value chips. */
 const CHIP_CLASS =
-  "inline-flex h-[20px] shrink-0 items-center gap-1.5 rounded-control border border-border-control bg-surface-input px-1.5 text-2xs text-text-secondary transition-colors hover:text-text-strong";
+  "inline-flex h-[20px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control border border-border-control bg-surface-input px-1.5 text-2xs text-text-secondary transition-colors hover:text-text-strong";
 
 const MENU_CLASS =
   "absolute top-full z-30 mt-1 overflow-hidden rounded-float border border-border bg-surface-raised text-xs shadow-lg";
@@ -95,8 +95,8 @@ interface PcbTopToolbarProps {
   /** Whether the right dock's DRC tab is showing. */
   drcPanelOpen: boolean;
   onToggleDrcPanel: () => void;
-  /** Active batch-DRC error count; drives the red alarm dot on the button. */
-  drcErrorCount?: number;
+  /** Findings of the last DRC run; the same number the dock and status bar show. */
+  drcSummary?: { errors: number; warnings: number };
   /** A batch DRC run is queued or executing — swaps the icon for a spinner. */
   drcRunning?: boolean;
   netIdentityScope?: string;
@@ -140,7 +140,7 @@ const POSTURE_LABEL: Record<RoutePosture, string> = {
   diagonal: "Diag",
 };
 
-/** Outside-click-to-close for the hand-rolled dropdowns. */
+/** Closes the hand-rolled dropdowns on Escape and on a press outside them. */
 function useOutsideClose(
   open: boolean,
   ref: React.RefObject<HTMLDivElement | null>,
@@ -148,13 +148,21 @@ function useOutsideClose(
 ): void {
   useEffect(() => {
     if (!open) return;
-    const handler = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         close();
       }
     };
-    window.addEventListener("mousedown", handler);
-    return () => window.removeEventListener("mousedown", handler);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    // Not "mousedown": the canvas cancels that one to keep the focus.
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [close, open, ref]);
 }
 
@@ -666,7 +674,7 @@ export function PcbTopToolbar({
   onToggleAlignmentGuides,
   drcPanelOpen,
   onToggleDrcPanel,
-  drcErrorCount,
+  drcSummary,
   drcRunning = false,
   netIdentityScope,
   netIdentityDesignId,
@@ -695,6 +703,7 @@ export function PcbTopToolbar({
   keepoutMode,
   onToggleKeepoutMode,
 }: PcbTopToolbarProps): ReactElement {
+  const drcIssueCount = drcSummary ? drcSummary.errors + drcSummary.warnings : 0;
   return (
     <Toolbar aria-label="PCB tools" data-canvas-controls>
       <ToolbarButton
@@ -782,9 +791,11 @@ export function PcbTopToolbar({
         onClick={onToggleDrcPanel}
       >
         DRC
-        {drcErrorCount !== undefined && drcErrorCount > 0 ? (
-          <span className="font-mono text-2xs text-status-danger">
-            {drcErrorCount}
+        {drcIssueCount > 0 ? (
+          <span
+            className={`font-mono text-2xs ${drcSummary?.errors ? "text-status-danger" : "text-status-warning"}`}
+          >
+            {drcIssueCount}
           </span>
         ) : null}
         <NetIdentityActivityBadge scope={netIdentityScope} designId={netIdentityDesignId} />
@@ -802,21 +813,43 @@ export function PcbTopToolbar({
   );
 }
 
-/** One 28px parameter-row shell. Used by the route/tune/bundle rows. */
+/**
+ * The one 28px row under the toolbar: the current tool and its options. It is
+ * there in every tool, so picking one never moves the board under the pointer.
+ */
 export function PcbParamRow({
+  tool,
   children,
-  className,
 }: {
-  children: ReactNode;
-  className?: string;
+  tool: string;
+  children?: ReactNode;
 }): ReactElement {
   return (
     <div
       data-canvas-controls
-      className={`flex h-[28px] shrink-0 items-center gap-2.5 border-b border-border bg-surface-panel-head px-2.5 font-mono text-xs text-text-secondary ${className ?? ""}`}
+      data-testid="pcb-tool-row"
+      className="flex h-[28px] shrink-0 items-center gap-2.5 border-b border-border bg-surface-panel-head px-2.5 font-mono text-xs text-text-secondary"
     >
+      <span className="shrink-0 font-sans font-medium text-text-strong">
+        {tool}
+      </span>
       {children}
     </div>
+  );
+}
+
+/** Row of a tool without options: its name and what to do next. */
+export function PlainToolRow({
+  tool,
+  prompt,
+}: {
+  tool: string;
+  prompt: string;
+}): ReactElement {
+  return (
+    <PcbParamRow tool={tool}>
+      <span className="truncate font-sans text-text-tertiary">{prompt}</span>
+    </PcbParamRow>
   );
 }
 
@@ -842,8 +875,6 @@ export interface PcbRouteParamRowProps {
   /** Copper layer the route targets (chip on the left). */
   layer: PcbLayerId;
   layerColor: string;
-  /** Net class driving the defaults; shown as `Class <name>`. */
-  netClassName?: string | null;
   /** Right-aligned live status (net, length, clearance) from the route HUD. */
   status?: ReactNode;
 }
@@ -873,14 +904,10 @@ export function PcbRouteParamRow({
   onPickViaPreset,
   layer,
   layerColor,
-  netClassName,
   status,
 }: PcbRouteParamRowProps): ReactElement {
   return (
-    <PcbParamRow>
-      <span className="shrink-0 font-sans font-medium text-text-strong">
-        Route
-      </span>
+    <PcbParamRow tool="Route">
       <span className={CHIP_CLASS} title={`Routing on ${layer}`}>
         <span
           aria-hidden
@@ -943,11 +970,6 @@ export function PcbRouteParamRow({
       >
         {POSTURE_LABEL[posture]}
       </button>
-      <span className={`${CHIP_CLASS} pointer-events-none`}>
-        <span className="text-text-caps">Class</span>
-        <span className="text-text-strong">{netClassName ?? "Default"}</span>
-      </span>
-      <span className="flex-1" />
       {status}
     </PcbParamRow>
   );

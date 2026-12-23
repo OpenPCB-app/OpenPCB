@@ -21,6 +21,7 @@ import {
   NetMergeDeclinedError,
   SCHEMATIC_SESSION,
   type DesignerAction,
+  type DispatchOptions,
   type NetMergeRefusal,
 } from "../lib/command-coordinator";
 import { joinedNetMessages } from "../lib/joined-nets";
@@ -101,7 +102,10 @@ export interface DesignerWorkspaceActions {
   setSelectedLabelId(labelId: string | null): void;
   setSelectedWireId(wireId: string | null): void;
   setWireSourcePinId(pinId: string | null): void;
-  dispatchCommand(command: DesignerCommand): Promise<DesignerDispatchResult>;
+  dispatchCommand(
+    command: DesignerCommand,
+    options?: DispatchOptions,
+  ): Promise<DesignerDispatchResult>;
   /** One atomic command, one revision and one undo entry. */
   dispatchCommandsBatch(commands: DesignerCommand[]): Promise<void>;
   undo(): Promise<void>;
@@ -603,7 +607,7 @@ export function useDesignerWorkspace(params: {
   }, []);
 
   const dispatchCommand = useCallback(
-    async (command: DesignerCommand) => {
+    async (command: DesignerCommand, options?: DispatchOptions) => {
       // This callback belongs to the rendered document; delayed consumers cannot retarget it.
       const designId =
         selectedDesignId ??
@@ -615,7 +619,7 @@ export function useDesignerWorkspace(params: {
       try {
         let result: DesignerDispatchResult;
         try {
-          result = await coordinator.dispatch(designId, command);
+          result = await coordinator.dispatch(designId, command, options);
         } catch (error) {
           // Declined merge: not a failure; report the refusal, nothing changed.
           if (error instanceof NetMergeDeclinedError) return error.refusal;

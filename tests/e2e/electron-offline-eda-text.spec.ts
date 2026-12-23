@@ -12,12 +12,7 @@ import {
   type NativeProfile,
   type NativeSession,
 } from "./electron-native-helpers";
-import {
-  expectCanvasGeometry,
-  installedCanvasPackage,
-  isTroikaFontResolver,
-  repinPending,
-} from "./support/offline-canvas";
+import { expectCanvasGeometry } from "./support/offline-canvas";
 
 /*
  * OPENPCB-53 (H05) native cold-offline: a fresh profile whose session denies
@@ -25,8 +20,6 @@ import {
  * canvases. The denied URL list is recorded per surface. Main-process traffic
  * is not instrumented (see the identity attachment's observationScope).
  */
-
-const canvasPackage = installedCanvasPackage();
 
 test.describe("Native cold-offline EDA text", () => {
   test.describe.configure({ retries: 0 });
@@ -40,11 +33,9 @@ test.describe("Native cold-offline EDA text", () => {
   let designId: string;
   let componentId: string;
   let deniedBySurface: Record<string, string[]>;
-  let toleratedDenied: ((url: string) => boolean) | undefined;
 
   test.beforeEach(async ({}, info) => {
     deniedBySurface = {};
-    toleratedDenied = undefined;
     profile = await createNativeProfile();
     session = await launchNativeProfile(profile, info, "offline-eda-text");
     designId = (
@@ -67,7 +58,7 @@ test.describe("Native cold-offline EDA text", () => {
   test.afterEach(async ({}, info) => {
     try {
       await info.attach("denied-by-surface.json", {
-        body: JSON.stringify({ canvasPackage, deniedBySurface }, null, 2),
+        body: JSON.stringify({ deniedBySurface }, null, 2),
         contentType: "application/json",
       });
       if (session) {
@@ -75,7 +66,7 @@ test.describe("Native cold-offline EDA text", () => {
         await session.app.evaluate(({ dialog }) => {
           dialog.showMessageBoxSync = () => 1;
         });
-        await closeNativeSession(session, { toleratedDenied });
+        await closeNativeSession(session);
       }
     } finally {
       if (profile) await preserveNativeDatabase(profile, info);
@@ -220,36 +211,17 @@ test.describe("Native cold-offline EDA text", () => {
     deniedBySurface.reopen = (await nativeDeniedRequests(session)).slice(seen);
   }
 
-  test("every canvas surface opens offline; only the pinned font resolver is denied", async () => {
-    // Tightens to the strict guard (zero denied) in the next test once re-pinned.
-    toleratedDenied = isTroikaFontResolver;
-    await visitCanvasSurfaces(async () => {});
-    const denied = Object.values(deniedBySurface).flat();
-    test.info().annotations.push({
-      type: "native-offline-denied",
-      description: `r3f-eda-canvas ${canvasPackage.version}: ${denied.length} denied`,
-    });
-    expect(
-      denied.filter((url) => !isTroikaFontResolver(url)),
-      "Only the pinned canvas font resolver may attempt off-host requests",
-    ).toEqual([]);
-  });
-
-  test.describe("after the r3f-eda-canvas re-pin", () => {
-    test.fixme(!canvasPackage.offlineText, repinPending(canvasPackage));
-
-    test("cold-offline canvases render geometry with zero denied URLs", async () => {
-      await visitCanvasSurfaces((canvas, surface) =>
-        expectCanvasGeometry(session.page, canvas, surface),
-      );
-      expect(deniedBySurface).toEqual({
-        startup: [],
-        schematic: [],
-        pcb: [],
-        "3d": [],
-        "library-preview": [],
-        reopen: [],
-      });
+  test("cold-offline canvases render geometry with zero denied URLs", async () => {
+    await visitCanvasSurfaces((canvas, surface) =>
+      expectCanvasGeometry(session.page, canvas, surface),
+    );
+    expect(deniedBySurface).toEqual({
+      startup: [],
+      schematic: [],
+      pcb: [],
+      "3d": [],
+      "library-preview": [],
+      reopen: [],
     });
   });
 });

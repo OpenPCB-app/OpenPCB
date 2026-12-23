@@ -14,6 +14,10 @@ export interface BundlePad {
   padId: string;
   netId: string | null;
   netName: string | null;
+  /** Class of the pad's net: its lane is drawn at this width. */
+  netClassId: string;
+  widthMm: number;
+  clearanceMm: number;
   centerNm: PointNm;
 }
 
@@ -22,8 +26,6 @@ export interface BundleSession {
   pads: BundlePad[];
   layer: PcbCopperLayerId;
   segmentMode: PcbTraceSegmentMode;
-  widthMm: number;
-  netClassId: string;
   /** Center-to-center lane pitch (nm). */
   pitchNm: number;
   /** Centerline waypoints; non-empty = routing (collection locked). */
@@ -44,13 +46,10 @@ export type BundleToolEvent =
       pad: BundlePad;
       layer: PcbCopperLayerId;
       segmentMode: PcbTraceSegmentMode;
-      widthMm: number;
-      netClassId: string;
-      pitchNm: number;
     }
   /** Free-space click with ≥2 pads: extend the centerline. */
   | { kind: "commit-waypoint"; pointNm: PointNm }
-  | { kind: "nudge-pitch"; direction: 1 | -1; minPitchNm: number }
+  | { kind: "nudge-pitch"; direction: 1 | -1 }
   /** Absolute pitch (diff-pair gap adoption on partner auto-add). */
   | { kind: "set-pitch"; pitchNm: number }
   /** Pop the last waypoint; with none, pop the last pad; empty → idle. */
@@ -62,6 +61,17 @@ export const initialBundleToolState: BundleToolState = { kind: "idle" };
 /** Additive pitch nudge for ,/. keys (nm). */
 const PITCH_STEP_NM = 50_000;
 const PITCH_MAX_NM = 5_000_000;
+
+/**
+ * Smallest pitch at which any two lanes keep their clearance. +1 µm so lanes
+ * at this pitch clear the strict gate even with the ≤1 nm rounding of diagonal
+ * offsets.
+ */
+function minPitchNm(pads: readonly BundlePad[]): number {
+  const width = Math.max(...pads.map((p) => p.widthMm));
+  const clearance = Math.max(...pads.map((p) => p.clearanceMm));
+  return Math.round((width + clearance + 0.001) * 1_000_000);
+}
 
 export function bundleToolReducer(
   state: BundleToolState,
@@ -76,9 +86,7 @@ export function bundleToolReducer(
             pads: [event.pad],
             layer: event.layer,
             segmentMode: event.segmentMode,
-            widthMm: event.widthMm,
-            netClassId: event.netClassId,
-            pitchNm: event.pitchNm,
+            pitchNm: minPitchNm([event.pad]),
             waypointsNm: [],
           },
         };
@@ -91,9 +99,14 @@ export function bundleToolReducer(
         if (pads.length === 0) return { kind: "idle" };
         return { kind: "bundling", session: { ...s, pads } };
       }
+      const pads = [...s.pads, event.pad];
       return {
         kind: "bundling",
-        session: { ...s, pads: [...s.pads, event.pad] },
+        session: {
+          ...s,
+          pads,
+          pitchNm: Math.max(s.pitchNm, minPitchNm(pads)),
+        },
       };
     }
     case "cancel":
@@ -117,7 +130,7 @@ export function bundleToolReducer(
     }
     case "nudge-pitch": {
       const next = Math.max(
-        event.minPitchNm,
+        minPitchNm(s.pads),
         Math.min(PITCH_MAX_NM, s.pitchNm + event.direction * PITCH_STEP_NM),
       );
       if (next === s.pitchNm) return state;

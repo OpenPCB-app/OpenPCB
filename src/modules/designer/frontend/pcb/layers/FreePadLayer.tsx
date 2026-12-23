@@ -49,6 +49,9 @@ export function FreePadLayer({
     [layerCount],
   );
   const pads = useMemo<PadData[]>(() => {
+    // `PadInstances` builds a new mesh for a new opacity, but fills it only for
+    // new pads.
+    void opacity;
     const out: PadData[] = [];
     for (const pad of freePads) {
       if (!freePadCopperLayers(pad, validCopperLayers).layers.includes(layer)) {
@@ -60,7 +63,7 @@ export function FreePadLayer({
         y: pad.centerMm.y,
         width: pad.widthMm,
         height: pad.heightMm,
-        rotation: (pad.rotationDeg * Math.PI) / 180,
+        rotation: pad.rotationDeg,
         shape: pad.shape,
         ...(pad.roundrectRatio !== undefined
           ? { roundrectRatio: pad.roundrectRatio }
@@ -70,7 +73,7 @@ export function FreePadLayer({
       });
     }
     return out;
-  }, [freePads, layer, selectedFreePadIds, validCopperLayers]);
+  }, [freePads, layer, opacity, selectedFreePadIds, validCopperLayers]);
 
   if (pads.length === 0) return null;
 

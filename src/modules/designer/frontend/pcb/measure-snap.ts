@@ -6,7 +6,7 @@ import type {
   PcbTrace,
   PcbVia,
 } from "../../../../sdks";
-import { placementMirrorX } from "../../../../sdks/designer/pcb-helpers";
+import { padWorldPositionMm } from "../../../../shared/pcb-geometry/pad-geometry";
 import type { MeasureAnchor, MeasureAnchorKind } from "./tools/measure-tool-state";
 
 const NM_TO_MM = 1 / 1_000_000;
@@ -23,26 +23,6 @@ export interface MeasureSnapInput {
 
 export interface MeasureSnapTarget extends MeasureAnchor {
   distanceMm: number;
-}
-
-function transformLocal(
-  localMm: PcbPointMm,
-  rotationDeg: number,
-  mirrored: boolean,
-): PcbPointMm {
-  const r = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
-  const mx = mirrored ? -localMm.x : localMm.x;
-  const my = localMm.y;
-  switch (r) {
-    case 90:
-      return { x: -my, y: mx };
-    case 180:
-      return { x: -mx, y: -my };
-    case 270:
-      return { x: my, y: -mx };
-    default:
-      return { x: mx, y: my };
-  }
 }
 
 function distanceMm(a: PcbPointMm, b: PcbPointMm): number {
@@ -97,15 +77,7 @@ export function findMeasureSnapTarget(
     });
     const pads = placement.footprint.preview?.pads ?? [];
     for (const pad of pads) {
-      const offset = transformLocal(
-        pad.centerMm,
-        placement.rotationDeg,
-        placementMirrorX(placement),
-      );
-      const pointMm = {
-        x: placement.positionMm.x + offset.x,
-        y: placement.positionMm.y + offset.y,
-      };
+      const pointMm = padWorldPositionMm(placement, pad);
       consider({
         kind: "pad-center",
         pointMm,

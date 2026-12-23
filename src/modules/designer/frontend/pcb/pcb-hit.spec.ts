@@ -126,14 +126,14 @@ describe("pcb-hit", () => {
       ];
       const vias = [makeVia({ id: "v1", centerMm: { x: 10, y: 10 } })];
       const cursorMm = { x: 10, y: 10 };
-      const activeLayer: PcbCopperLayerId = "F.Cu";
+      const layers: PcbCopperLayerId[] = ["F.Cu"];
 
       const result = hitAll({
         placements,
         traces,
         vias,
         cursorMm,
-        activeLayer,
+        layers,
       });
 
       expect(result.length).toBeGreaterThan(0);
@@ -145,18 +145,34 @@ describe("pcb-hit", () => {
       const traces = [makeTrace({ layer: "B.Cu" })];
       const vias: PcbVia[] = [];
       const cursorMm = { x: 15, y: 10 };
-      const activeLayer: PcbCopperLayerId = "F.Cu";
+      const layers: PcbCopperLayerId[] = ["F.Cu"];
 
       const result = hitAll({
         placements,
         traces,
         vias,
         cursorMm,
-        activeLayer,
+        layers,
       });
 
       const traceHits = result.filter((c) => c.kind === "trace");
       expect(traceHits).toHaveLength(0);
+    });
+
+    test("offers traces of every visible layer, the active layer's first", () => {
+      const result = hitAll({
+        placements: [],
+        traces: [
+          makeTrace({ id: "top", layer: "F.Cu" }),
+          makeTrace({ id: "bottom", layer: "B.Cu" }),
+        ],
+        vias: [],
+        cursorMm: { x: 15, y: 10 },
+        layers: ["B.Cu", "F.Cu"],
+      });
+      expect(
+        result.map((c) => (c.kind === "trace" ? c.hit.trace.id : c.kind)),
+      ).toEqual(["bottom", "top"]);
     });
 
     test("excludes vias when not visible (hitAll includes all vias)", () => {
@@ -164,14 +180,14 @@ describe("pcb-hit", () => {
       const traces: PcbTrace[] = [];
       const vias = [makeVia({ centerMm: { x: 10, y: 10 } })];
       const cursorMm = { x: 10, y: 10 };
-      const activeLayer: PcbCopperLayerId = "F.Cu";
+      const layers: PcbCopperLayerId[] = ["F.Cu"];
 
       const result = hitAll({
         placements,
         traces,
         vias,
         cursorMm,
-        activeLayer,
+        layers,
       });
 
       const viaHits = result.filter((c) => c.kind === "via");
@@ -224,14 +240,14 @@ describe("pcb-hit", () => {
       ];
       const vias = [makeVia({ id: "v1", centerMm: { x: 10, y: 10 } })];
       const cursorMm = { x: 10, y: 10 };
-      const activeLayer: PcbCopperLayerId = "F.Cu";
+      const layers: PcbCopperLayerId[] = ["F.Cu"];
 
       const result = hitAll({
         placements,
         traces,
         vias,
         cursorMm,
-        activeLayer,
+        layers,
       });
 
       expect(result[0]!.kind).toBe("pad");
@@ -434,7 +450,7 @@ describe("pcb-hit", () => {
       ];
       const cursorMm = { x: 10.5, y: 10.5 };
 
-      const result = hitPad(placements, cursorMm);
+      const result = hitPad(placements, cursorMm, "F.Cu");
 
       expect(result).not.toBeNull();
       expect(result!.placementId).toBe("p1");
@@ -478,7 +494,7 @@ describe("pcb-hit", () => {
       ];
       const cursorMm = { x: 50, y: 50 };
 
-      const result = hitPad(placements, cursorMm);
+      const result = hitPad(placements, cursorMm, "F.Cu");
 
       expect(result).toBeNull();
     });
@@ -517,7 +533,83 @@ describe("pcb-hit", () => {
         }),
       ];
 
-      expect(hitPad(placements, { x: 10, y: 10 })?.layer).toBe("F.Cu");
+      expect(hitPad(placements, { x: 10, y: 10 }, "F.Cu")?.layer).toBe("F.Cu");
+    });
+  });
+
+  describe("hitPad between close and overlapping pads", () => {
+    type Pad = NonNullable<
+      PcbPlacedPart["footprint"]["preview"]
+    >["pads"][number];
+    const part = (
+      pads: readonly Pick<Pad, "number" | "centerMm" | "widthMm" | "heightMm">[],
+      overrides: Partial<PcbPlacedPart> = {},
+    ) => {
+      const base = makePlacement(overrides);
+      return {
+        ...base,
+        footprint: {
+          ...base.footprint,
+          preview: {
+            ...base.footprint.preview!,
+            pads: pads.map(
+              (pad): Pad => ({
+                id: pad.number,
+                shape: "rect",
+                rotationDeg: 0,
+                layer: "F.Cu",
+                ...pad,
+              }),
+            ),
+          },
+        },
+      };
+    };
+    // 0.5 mm pitch: the margin of each pad covers its neighbours.
+    const fine = [0, 1, 2, 3].map((i) => ({
+      number: `${i + 1}`,
+      centerMm: { x: 0, y: i * 0.5 },
+      widthMm: 1.4,
+      heightMm: 0.3,
+    }));
+
+    test("a click on a pad of a fine-pitch part is that pad", () => {
+      const placements = [part(fine)];
+      for (const [i, pad] of fine.entries()) {
+        expect(hitPad(placements, pad.centerMm, "F.Cu")?.padNumber).toBe(
+          `${i + 1}`,
+        );
+      }
+      expect(
+        hitPad(placements, { x: 0, y: 0.5 + 0.24 }, "F.Cu")?.padNumber,
+      ).toBe("2");
+    });
+
+    test("a part at 45 degrees is hit where its copper is", () => {
+      const placements = [
+        part([
+          { number: "1", centerMm: { x: 4, y: 0 }, widthMm: 1, heightMm: 1 },
+        ], { rotationDeg: 45 }),
+      ];
+      const at = { x: 4 * Math.SQRT1_2, y: 4 * Math.SQRT1_2 };
+      const hit = hitPad(placements, at, "F.Cu");
+      expect(hit?.padNumber).toBe("1");
+      expect(hit!.worldMm.x).toBeCloseTo(at.x, 9);
+      expect(hit!.worldMm.y).toBeCloseTo(at.y, 9);
+      expect(hitPad(placements, { x: 0, y: 4 }, "F.Cu")).toBeNull();
+    });
+
+    test("of two pads on top of each other the active layer's wins", () => {
+      const pad = [
+        { number: "1", centerMm: { x: 0, y: 0 }, widthMm: 1, heightMm: 1 },
+      ];
+      const placements = [
+        part(pad, { id: "front" }),
+        part(pad, { id: "back", layer: "B.Cu", mirrored: true }),
+      ];
+      const at = { x: 0.1, y: 0 };
+      expect(hitPad(placements, at, "F.Cu")?.placementId).toBe("front");
+      expect(hitPad(placements, at, "B.Cu")?.placementId).toBe("back");
     });
   });
 
@@ -745,7 +837,7 @@ describe("pcb-hit", () => {
         traces: [],
         vias: [],
         cursorMm: { x: 5, y: 0.1 },
-        activeLayer: "F.Cu",
+        layers: ["F.Cu"],
         zones: [zone],
         keepouts: [keepout],
       });
@@ -762,7 +854,7 @@ describe("pcb-hit", () => {
         traces: [],
         vias: [],
         cursorMm: { x: 5, y: 0.1 },
-        activeLayer: "F.Cu",
+        layers: ["F.Cu"],
       });
       expect(candidates).toEqual([]);
     });

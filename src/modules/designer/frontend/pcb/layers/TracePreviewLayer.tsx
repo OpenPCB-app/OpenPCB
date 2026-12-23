@@ -13,13 +13,7 @@ import {
 const NM_TO_MM = 1 / 1_000_000;
 
 interface TracePreviewLayerProps {
-  /** Single polyline. Mutually exclusive with `polylinesNm`. */
-  pointsNm?: Array<{ x: number; y: number }>;
-  /**
-   * Many polylines batched into ONE LineSegments2 (bundle lanes) — one
-   * allocation per update instead of one per lane.
-   */
-  polylinesNm?: ReadonlyArray<ReadonlyArray<{ x: number; y: number }>>;
+  pointsNm: ReadonlyArray<{ x: number; y: number }>;
   layer: PcbCopperLayerId;
   /** Width of the in-flight trace (mm). Renders at true world-width. */
   widthMm: number;
@@ -38,7 +32,6 @@ interface TracePreviewLayerProps {
  */
 export function TracePreviewLayer({
   pointsNm,
-  polylinesNm,
   layer,
   widthMm,
   mirror = false,
@@ -48,18 +41,15 @@ export function TracePreviewLayer({
   const baseColor = colorOverride ?? copperLayerColor(layer);
   const xScale = mirror ? -1 : 1;
   const positions = useMemo(() => {
-    const polylines = polylinesNm ?? (pointsNm ? [pointsNm] : []);
     const out: number[] = [];
-    for (const line of polylines) {
-      for (let i = 1; i < line.length; i += 1) {
-        const a = line[i - 1]!;
-        const b = line[i]!;
-        out.push(a.x * NM_TO_MM * xScale, a.y * NM_TO_MM, 0);
-        out.push(b.x * NM_TO_MM * xScale, b.y * NM_TO_MM, 0);
-      }
+    for (let i = 1; i < pointsNm.length; i += 1) {
+      const a = pointsNm[i - 1]!;
+      const b = pointsNm[i]!;
+      out.push(a.x * NM_TO_MM * xScale, a.y * NM_TO_MM, 0);
+      out.push(b.x * NM_TO_MM * xScale, b.y * NM_TO_MM, 0);
     }
     return out.length > 0 ? new Float32Array(out) : null;
-  }, [pointsNm, polylinesNm, xScale]);
+  }, [pointsNm, xScale]);
 
   return (
     <PreviewSegmentGroup

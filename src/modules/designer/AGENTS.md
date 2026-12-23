@@ -465,6 +465,8 @@ cross-repo parity checks instead of standing up a runtime.
   tool change and a refused command. A selected tool with nothing started does not hold.
 - Text the user is typing survives a refresh: inline fields use `useFieldDraft`. The design-rules
   dialog saves on the revision it was opened on, so rules changed elsewhere are reported first.
+- A refused edit is retained too, and pauses the lane, unless its caller passes `refusalShown`
+  because it tells the user why. The PCB canvas does: a refused width must not stop the next edit.
 - A deleted design's lane is closed (`queue.close`): late edits for it are declined, not retained.
 - The command coordinator records the revisions this tab produced, which is how their echoes are
   ignored. A dispatch that bypasses it (the design-rules dialog) costs one redundant refresh.

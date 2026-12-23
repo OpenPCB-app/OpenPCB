@@ -1,12 +1,11 @@
 import * as React from "react";
-import { Plus, Minus, Maximize } from "lucide-react";
+import { Plus, Minus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FOCUS_RING } from "./focus";
 
 export interface CanvasZoomClusterProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
-  onFit: () => void;
   className?: string;
 }
 
@@ -15,11 +14,10 @@ const buttonClassName = cn(
   FOCUS_RING,
 );
 
-/** Floating zoom-in / zoom-out / zoom-to-fit cluster, docked to a canvas corner. */
+/** Floating zoom buttons, docked to a canvas corner. Fit is in the toolbar. */
 export function CanvasZoomCluster({
   onZoomIn,
   onZoomOut,
-  onFit,
   className,
 }: CanvasZoomClusterProps) {
   return (
@@ -47,15 +45,6 @@ export function CanvasZoomCluster({
         className={buttonClassName}
       >
         <Minus className="h-3 w-3" strokeWidth={1.5} />
-      </button>
-      <button
-        type="button"
-        aria-label="Zoom to fit"
-        title="Zoom to fit"
-        onClick={onFit}
-        className={buttonClassName}
-      >
-        <Maximize className="h-3 w-3" strokeWidth={1.5} />
       </button>
     </div>
   );

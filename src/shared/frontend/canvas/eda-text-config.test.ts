@@ -2,30 +2,39 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { peek } from "suspend-react";
+import { Text } from "troika-three-text";
 import { describe, expect, it, vi } from "vitest";
 import {
-  bundledEdaTextConfiguration,
-  configureBundledEdaText,
-  disposeBundledEdaText,
+  bundledEdaFontUrl,
+  drawableEdaText,
   installBundledEdaText,
 } from "./eda-text-config";
+
+const troika = vi.hoisted(() => ({
+  configureTextBuilder: vi.fn(),
+  synced: [] as string[],
+}));
+vi.mock("troika-three-text", () => ({
+  configureTextBuilder: troika.configureTextBuilder,
+  Text: class {
+    text = "";
+    sync() {
+      troika.synced.push(this.text);
+    }
+  },
+}));
 
 const fontDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../core/frontend/public/fonts/eda");
 const publicManifest = JSON.parse(readFileSync(path.join(fontDir, "manifest.json"), "utf8")) as {
   filename: string;
   sha256: string;
-  coverage: number[][];
-  replacement: string;
 };
 
-describe("bundled EDA text configuration", () => {
-  it("targets the same-origin bundled font pinned by the shipped manifest", () => {
-    const configuration = bundledEdaTextConfiguration("/");
-    expect(configuration.fontUrl).toBe("/fonts/eda/NotoSans-Regular.ttf");
-    expect(configuration.fontSha256).toBe(publicManifest.sha256);
-    expect(configuration.coverage).toEqual(publicManifest.coverage);
-    expect(configuration.replacement).toBe(publicManifest.replacement);
-    expect(bundledEdaTextConfiguration("/app").fontUrl).toBe("/app/fonts/eda/NotoSans-Regular.ttf");
+describe("bundled EDA text", () => {
+  it("points at the bundled font on the page's own origin", () => {
+    expect(bundledEdaFontUrl("/")).toBe(`/fonts/eda/${publicManifest.filename}`);
+    expect(bundledEdaFontUrl("/app")).toBe("/app/fonts/eda/NotoSans-Regular.ttf");
   });
 
   it("keeps the bundled manifest copy byte-identical to the shipped one", () => {
@@ -38,31 +47,30 @@ describe("bundled EDA text configuration", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(publicManifest.sha256);
   });
 
-  it("configures and disposes a canvas package that exposes the offline text runtime", () => {
-    const canvas = { configureEdaText: vi.fn(), disposeEdaText: vi.fn() };
-    expect(configureBundledEdaText(canvas)).toBe(true);
-    expect(canvas.configureEdaText).toHaveBeenCalledWith(bundledEdaTextConfiguration());
-    disposeBundledEdaText(canvas);
-    expect(canvas.disposeEdaText).toHaveBeenCalledTimes(1);
+  it("draws characters the font lacks as '?', so none is fetched from a CDN", () => {
+    expect(drawableEdaText("4.7µF Ω ЖИЛА_3V3")).toBe("4.7µF Ω ЖИЛА_3V3");
+    expect(drawableEdaText("电源_中 𝛺")).toBe("??_? ?");
+    expect(drawableEdaText("\n电\n源")).toBe(" ?\n?");
   });
 
-  it("is a no-op for a canvas package without the offline text runtime", () => {
-    expect(configureBundledEdaText({ EDAText: () => null })).toBe(false);
-    expect(() => disposeBundledEdaText({})).not.toThrow();
+  it("configures the text engine once however many canvas modules install it", () => {
+    installBundledEdaText();
+    installBundledEdaText();
+    expect(troika.configureTextBuilder).toHaveBeenCalledTimes(1);
+    expect(troika.configureTextBuilder).toHaveBeenCalledWith({
+      defaultFontURL: bundledEdaFontUrl(),
+    });
+
+    const label = new Text();
+    label.text = "VCC_中";
+    label.sync();
+    expect(troika.synced).toEqual(["VCC_?"]);
   });
 
-  it("configures once however many canvas module entries install it", () => {
-    const canvas = { configureEdaText: vi.fn(), disposeEdaText: vi.fn() };
-    installBundledEdaText(canvas);
-    installBundledEdaText(canvas);
-    expect(canvas.configureEdaText).toHaveBeenCalledTimes(1);
-    expect(canvas.disposeEdaText).not.toHaveBeenCalled();
-  });
-
-  it("is accepted by the installed canvas package when it has the offline text runtime", async () => {
-    const canvas = await import("@openpcb/r3f-eda-canvas");
-    // The installed package validates the coverage, replacement and SHA-256 pin.
-    expect(configureBundledEdaText(canvas)).toBe("configureEdaText" in canvas);
-    disposeBundledEdaText(canvas);
+  it("does not make the scene wait for the font, which may never arrive", async () => {
+    installBundledEdaText();
+    await Promise.resolve();
+    // The key drei's Text suspends on when no font is named.
+    expect(peek(["troika-text", undefined, undefined])).toBe(true);
   });
 });

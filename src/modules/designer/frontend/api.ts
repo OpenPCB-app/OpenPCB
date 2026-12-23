@@ -706,10 +706,8 @@ export function createDesignerApi(params: {
         }
         throw new Error(`HTTP ${res.status}`);
       }
-      // The X-OpenPCB-* response headers are *not* exposed by default
-      // cross-origin (no `Access-Control-Expose-Headers`), so always derive
-      // the bundle name client-side mirroring the backend sanitizer.
-      const bundleName = exportBundleName(designId);
+      const bundleName =
+        res.headers.get("X-OpenPCB-Bundle-Name") ?? exportBundleName(designId);
       const warnings = Number.parseInt(
         res.headers.get("X-OpenPCB-Warnings") ?? "0",
         10,

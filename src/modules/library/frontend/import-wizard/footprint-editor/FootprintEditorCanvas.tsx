@@ -135,7 +135,7 @@ function EditorCanvasContent({
     >
       <InvalidateOnChange />
       <ZoomTracker />
-      <GridShader gridSize={gridSizeMm} visible={gridVisible} alpha={0.18} />
+      <GridShader gridSize={gridSizeMm} visible={gridVisible} />
       {hasContent && (
         <>
           <FootprintFilledGraphicsLayer

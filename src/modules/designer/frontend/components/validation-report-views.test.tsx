@@ -230,4 +230,24 @@ describe("truthful DRC results", () => {
     expect(host.querySelector('[title="Waive (accept)"]')).toBeNull();
     expect(host.textContent).not.toContain("No unwaived reported DRC violations");
   });
+
+  test("findings inside one part are one row until it is opened, and the results come first", async () => {
+    const inPart = (id: string, placementId: string): DrcReport["violations"][number] => ({
+      id, code: "FAB_SILK_CLEARANCE", ruleClass: "manufacturability", severity: "warning", message: `Silk ${id}`,
+      anchors: [{ kind: "placement", placementId }], locationMm: { x: 1, y: 1 },
+    });
+    useDrcStore.getState().setReport({
+      ...drcReport(), summary: { errors: 0, warnings: 4, infos: 0 },
+      violations: [inPart("a", "R1"), inPart("b", "R1"), inPart("c", "R1"), inPart("d", "R2")],
+    });
+    await render(drcView());
+    const partRow = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("3 places"))!;
+    expect(partRow.getAttribute("aria-expanded")).toBe("false");
+    expect(host.textContent).not.toContain("Silk a");
+    expect(host.textContent).toContain("Silk d");
+    await act(async () => partRow.click());
+    for (const id of ["a", "b", "c"]) expect(host.textContent).toContain(`Silk ${id}`);
+    expect(useDrcStore.getState().selectedId).toBe("a");
+    expect(host.textContent!.indexOf("Silk d")).toBeLessThan(host.textContent!.indexOf("does not certify"));
+  });
 });

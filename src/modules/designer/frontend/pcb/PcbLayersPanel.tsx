@@ -47,9 +47,8 @@ import {
 } from "@shared/frontend/ui/dropdown-menu";
 
 interface PcbLayersPanelProps {
-  activeLayer: PcbLayerId | null;
-  /** Layer that must stay visible for route/edit commands, even when no layer is focused. */
-  lockedVisibleLayer?: PcbLayerId | null;
+  /** Tools work on this layer, so it cannot be hidden. */
+  activeLayer: PcbLayerId;
   /** Copper layer of the in-progress route, if any — badged "Routing" on its row. */
   routingLayer?: PcbLayerId | null;
   onSetActiveLayer: (layer: PcbLayerId) => void;
@@ -166,7 +165,6 @@ const EMPTY_NETS: ReadonlyArray<{ id: string; name: string }> = [];
  */
 export function PcbLayersPanel({
   activeLayer,
-  lockedVisibleLayer = null,
   routingLayer = null,
   onSetActiveLayer,
   visibleLayers,
@@ -244,14 +242,10 @@ export function PcbLayersPanel({
     (next: ReadonlySet<PcbLayerId>) => {
       const arr: PcbLayerId[] = [];
       next.forEach((id) => arr.push(id));
-      // Always keep the edit/routing layer visible. Layer focus itself can be
-      // cleared, but command-target copper must remain renderable.
-      if (lockedVisibleLayer && !next.has(lockedVisibleLayer)) {
-        arr.push(lockedVisibleLayer);
-      }
+      if (!next.has(activeLayer)) arr.push(activeLayer);
       onSetVisibleLayers(arr);
     },
-    [lockedVisibleLayer, onSetVisibleLayers],
+    [activeLayer, onSetVisibleLayers],
   );
 
   const toggleLayer = useCallback(
@@ -444,21 +438,16 @@ export function PcbLayersPanel({
                   onClick={handleRowClick}
                   data-testid={`pcb-layer-row-${node.id}`}
                   className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left disabled:cursor-default"
-                  title={
-                    onToggleSoloLayer
-                      ? `${
-                          node.activatable
-                            ? isActive
-                              ? `Clear focus: ${node.label}`
-                              : `Focus: ${node.label}`
-                            : node.label
-                        } · Alt+click to solo`
-                      : node.activatable
-                        ? isActive
-                          ? `Clear focus: ${node.label}`
-                          : `Focus: ${node.label}`
-                        : node.label
-                  }
+                  aria-pressed={node.activatable ? isActive : undefined}
+                  title={`${
+                    node.activatable
+                      ? isActive
+                        ? `${node.label} is the active layer`
+                        : `Work on ${node.label}`
+                      : node.label
+                  }${
+                    onToggleSoloLayer ? " · Alt+click to show only this" : ""
+                  }`}
                 >
                   <span
                     aria-hidden
@@ -542,8 +531,14 @@ export function PcbLayersPanel({
                 <button
                   type="button"
                   onClick={() => toggleLayer(node.id)}
-                  disabled={node.id === lockedVisibleLayer}
-                  title={isVisible ? "Hide layer" : "Show layer"}
+                  disabled={isActive}
+                  title={
+                    isActive
+                      ? "The active layer is always shown"
+                      : isVisible
+                        ? "Hide layer"
+                        : "Show layer"
+                  }
                   className={`${ROW_ICON_BUTTON} text-text-tertiary hover:text-text-strong disabled:cursor-not-allowed disabled:opacity-30`}
                 >
                   {isVisible ? <Eye /> : <EyeOff />}

@@ -45,6 +45,22 @@ function persistedId(id: string): boolean {
   return durable?.[0] === id && Number.isSafeInteger(Number(durable[1])) || /^nc:.+$/.exec(id)?.[0] === id;
 }
 
+const countOf = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+
+/** What points at a net that is gone, in the user's words. Null when nothing does. */
+export function lostNetSummary(status: DesignerNetIdentityStatus): string | null {
+  const total = (ids: (copper: DesignerNetReferenceGroup["copper"]) => readonly string[]): number =>
+    status.groups.reduce((sum, group) => sum + ids(group.copper).length, 0);
+  const copper = [
+    [total((c) => c.traceIds), "trace"], [total((c) => c.viaIds), "via"],
+    [total((c) => c.freePadIds), "pad"], [total((c) => c.zoneIds), "zone"],
+  ].flatMap(([n, name]) => (n ? [countOf(n as number, name as string)] : []));
+  if (copper.length > 0) return `${copper.join(", ")} lost ${status.orphanedCopperCount === 1 ? "its" : "their"} net`;
+  if (status.orphanedCopperCount > 0) return `${countOf(status.orphanedCopperCount, "copper item")} lost ${status.orphanedCopperCount === 1 ? "its" : "their"} net`;
+  const rules = status.inertRuleReferenceCount;
+  return rules > 0 ? `${countOf(rules, "rule")} ${rules === 1 ? "names" : "name"} a net that is gone` : null;
+}
+
 export function repairReadiness(
   status: DesignerNetIdentityStatus | null, projection: DesignerPcbProjection | null,
   designId: string, revision: number | null,

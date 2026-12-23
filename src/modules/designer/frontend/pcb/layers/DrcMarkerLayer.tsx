@@ -26,8 +26,9 @@ import { usePcbViewStore } from "../pcb-view-store";
 //     marker mesh groupOrder 1000, which beats the cutout. (Per-mesh
 //     renderOrder still orders the glow/stroke/ring/core within the marker.)
 const MARKER_ORDER = 1000;
-// Target on-screen marker (core) size (px); kept constant across zoom.
-const MARKER_PX = 15;
+// Target on-screen marker (core) size (px); kept constant across zoom. With the
+// ring and stroke it is about 16 px, so an 0603 part stays visible at board zoom.
+const MARKER_PX = 9;
 const SELECTED_MULT = 1.7;
 const HOVER_MULT = 1.45;
 
@@ -37,17 +38,15 @@ const HOVER_MULT = 1.45;
 const GLOW_SCALE = 3.6;
 const STROKE_SCALE = 1.78;
 const RING_SCALE = 1.45;
-// Soft beacon opacity (additive) — brighter when hovered.
-const GLOW_OPACITY = 0.26;
-const GLOW_OPACITY_HOVER = 0.4;
+// Soft beacon (additive) around the marker the user points at or has selected.
+const GLOW_OPACITY = 0.4;
 
 /**
- * DRC violation markers — a layered diamond "badge" at each violation's
- * locationMm: a soft severity-colored glow beacon (so violations are spottable
- * at whole-board zoom), a dark outer stroke, a bright white ring (the contrast
- * key that separates the marker from BOTH red/blue copper and the near-black
- * background), and a severity-colored core. Constant ~14px on screen
- * (zoom-independent); enlarges on hover/selection. Reads the report + selection
+ * DRC violation markers — a layered diamond "badge" per place: a dark outer
+ * stroke, a bright white ring (the contrast key that separates the marker from
+ * BOTH red/blue copper and the near-black background) and a severity-colored
+ * core. Constant size on screen (zoom-independent); enlarges and glows on
+ * hover/selection. Reads the report + selection
  * + hover from `useDrcStore` and waivers from `usePcbViewStore`. Lives inside
  * the board mirror group; R3F demand-rendered.
  */
@@ -117,23 +116,23 @@ export function DrcMarkerLayer(): ReactElement | null {
               groupRefs.current[i] = el;
             }}
           >
-            {/* Beacon glow (additive) — large + soft so it telegraphs the
-                violation even when the badge shrinks at whole-board zoom. */}
-            <mesh
-              geometry={diamond}
-              renderOrder={MARKER_ORDER - 0.03}
-              scale={GLOW_SCALE}
-            >
-              <meshBasicMaterial
-                color={sev.glow}
-                toneMapped={false}
-                depthTest={false}
-                depthWrite={false}
-                transparent
-                opacity={m.hovered ? GLOW_OPACITY_HOVER : GLOW_OPACITY}
-                blending={THREE.AdditiveBlending}
-              />
-            </mesh>
+            {m.selected || m.hovered ? (
+              <mesh
+                geometry={diamond}
+                renderOrder={MARKER_ORDER - 0.03}
+                scale={GLOW_SCALE}
+              >
+                <meshBasicMaterial
+                  color={sev.glow}
+                  toneMapped={false}
+                  depthTest={false}
+                  depthWrite={false}
+                  transparent
+                  opacity={GLOW_OPACITY}
+                  blending={THREE.AdditiveBlending}
+                />
+              </mesh>
+            ) : null}
             {/* Dark outer stroke — separation from light areas (silkscreen). */}
             <mesh
               geometry={diamond}

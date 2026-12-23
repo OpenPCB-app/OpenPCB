@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   PcbCommitLegality,
+  DesignerBatchableCommand,
   DesignerCommand,
   DesignerDispatchResult,
   DesignerPcbAddKeepoutCommand,
@@ -21,6 +22,7 @@ import {
   type LegalityContext,
 } from "../../../../shared/drc/drc-context";
 import type { EffectiveKeepout } from "../../../../shared/pcb-areas/copper-zones";
+import { DESIGNER_BATCH_MAX_COMMANDS } from "../../../../sdks/designer";
 import { createDesignerApi } from "../api";
 import type { LiveProjectionLoader } from "../hooks/useDesignerWorkspace";
 import { dispatchFailureMessage } from "./dispatch-failure";
@@ -402,22 +404,6 @@ export function usePcbWorkspace(params: {
     [dispatchCommand, refresh, refreshHistory],
   );
 
-  const deletePlacement = useCallback(
-    async (placementId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_placement", placementId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Delete placement failed",
-        );
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
   const setActiveLayer = useCallback(
     async (layer: PcbLayerId) => {
       setError(null);
@@ -646,34 +632,6 @@ export function usePcbWorkspace(params: {
     [dispatchCommand, refresh, refreshHistory],
   );
 
-  const deleteTrace = useCallback(
-    async (traceId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_trace", traceId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete trace failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
-  const deleteVia = useCallback(
-    async (viaId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_via", viaId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete via failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
   const updateTraceGeometry = useCallback(
     async (
       traceId: string,
@@ -704,6 +662,54 @@ export function usePcbWorkspace(params: {
       }
     },
     [dispatchCommand, refresh, refreshHistory],
+  );
+
+  /** One command, one undo step; a refusal is shown and changes nothing. */
+  const runEdit = useCallback(
+    async (label: string, command: DesignerCommand): Promise<boolean> => {
+      setError(null);
+      try {
+        const result = await dispatchCommand(command);
+        if (!result.ok) setError(dispatchFailureMessage(label, result));
+        await refresh();
+        await refreshHistory();
+        return result.ok;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : `${label} not changed`);
+        return false;
+      }
+    },
+    [dispatchCommand, refresh, refreshHistory],
+  );
+
+  /** Deletes all of `commands` or, when one is refused, none of them. */
+  const deleteItems = useCallback(
+    async (commands: readonly DesignerBatchableCommand[]): Promise<boolean> => {
+      for (let i = 0; i < commands.length; i += DESIGNER_BATCH_MAX_COMMANDS) {
+        const batch = commands.slice(i, i + DESIGNER_BATCH_MAX_COMMANDS);
+        const ok = await runEdit(
+          "Delete",
+          batch.length === 1
+            ? batch[0]!
+            : { type: "batch_commands", commands: batch },
+        );
+        if (!ok) return false;
+      }
+      return true;
+    },
+    [runEdit],
+  );
+
+  const updateTrace = useCallback(
+    (traceId: string, patch: { widthMm: number }) =>
+      runEdit("Trace", { type: "pcb_update_trace", traceId, ...patch }),
+    [runEdit],
+  );
+
+  const updateVia = useCallback(
+    (viaId: string, patch: { diameterMm?: number; drillMm?: number }) =>
+      runEdit("Via", { type: "pcb_update_via", viaId, ...patch }),
+    [runEdit],
   );
 
   const addFreeHole = useCallback(
@@ -799,20 +805,6 @@ export function usePcbWorkspace(params: {
     [dispatchCommand, refresh, refreshHistory],
   );
 
-  const deleteFreeHole = useCallback(
-    async (freeHoleId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_free_hole", freeHoleId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete hole failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
   const updateFreeHole = useCallback(
     async (
       freeHoleId: string,
@@ -829,20 +821,6 @@ export function usePcbWorkspace(params: {
         await refreshHistory();
       } catch (err) {
         setError(err instanceof Error ? err.message : "Update hole failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
-  const deleteFreePad = useCallback(
-    async (freePadId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_free_pad", freePadId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete pad failed");
       }
     },
     [dispatchCommand, refresh, refreshHistory],
@@ -872,23 +850,6 @@ export function usePcbWorkspace(params: {
         await refreshHistory();
       } catch (err) {
         setError(err instanceof Error ? err.message : "Update pad failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
-  const deleteOverlayText = useCallback(
-    async (overlayTextId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({
-          type: "pcb_delete_overlay_text",
-          overlayTextId,
-        });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete text failed");
       }
     },
     [dispatchCommand, refresh, refreshHistory],
@@ -974,20 +935,6 @@ export function usePcbWorkspace(params: {
     [dispatchCommand, refresh, refreshHistory],
   );
 
-  const deleteZone = useCallback(
-    async (zoneId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_zone", zoneId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete zone failed");
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
   const addKeepout = useCallback(
     async (input: Omit<DesignerPcbAddKeepoutCommand, "type">) => {
       setError(null);
@@ -1025,20 +972,6 @@ export function usePcbWorkspace(params: {
       } catch (err) {
         setError(err instanceof Error ? err.message : "Update keepout failed");
         return false;
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
-  const deleteKeepout = useCallback(
-    async (keepoutId: string) => {
-      setError(null);
-      try {
-        await dispatchCommand({ type: "pcb_delete_keepout", keepoutId });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Delete keepout failed");
       }
     },
     [dispatchCommand, refresh, refreshHistory],
@@ -1141,10 +1074,8 @@ export function usePcbWorkspace(params: {
     cycleDisplayMode,
     addZone,
     updateZone,
-    deleteZone,
     addKeepout,
     updateKeepout,
-    deleteKeepout,
     cleanupPourTraces,
     nets: pcbNets,
     refresh,
@@ -1160,22 +1091,19 @@ export function usePcbWorkspace(params: {
     rotatePlacement,
     flipPlacement,
     flipPlacements,
-    deletePlacement,
     addTrace,
     addTraceVia,
     addVia,
     commitRoute,
-    deleteTrace,
-    deleteVia,
+    deleteItems,
+    updateTrace,
+    updateVia,
     updateTraceGeometry,
     addFreeHole,
-    deleteFreeHole,
     updateFreeHole,
     addFreePad,
-    deleteFreePad,
     updateFreePad,
     addOverlayText,
-    deleteOverlayText,
     updateOverlayText,
   };
 }

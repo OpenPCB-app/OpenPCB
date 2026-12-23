@@ -1,4 +1,4 @@
-import { AlertTriangle, Pencil } from "lucide-react";
+import { Pencil } from "lucide-react";
 import { isUnresolvedFootprintWarning } from "../../../../shared/pcb-geometry/unresolved-footprints";
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import type { PcbBoardOutline, PcbPointMm } from "../../../../sdks";
@@ -49,8 +49,6 @@ interface PcbBoardPanelProps {
   valid: boolean;
   /** The persisted outline — drives the shape picker's initial state + center. */
   currentOutline: PcbBoardOutline | null;
-  /** Number of parts/traces currently outside the board outline. */
-  outsideCount: number;
   /** Apply a fully-built outline; also re-frames the camera. */
   onApplyOutline: (outline: PcbBoardOutline) => void;
   /** Shrink-wrap the board around all parts; also re-frames the camera. */
@@ -135,7 +133,6 @@ export function PcbBoardPanel({
   heightMm,
   valid,
   currentOutline,
-  outsideCount,
   onApplyOutline,
   onFitToParts,
   editMode,
@@ -509,13 +506,6 @@ export function PcbBoardPanel({
           </PropertyGrid>
         </>
       )}
-
-      {outsideCount > 0 ? (
-        <p className="mx-2 mb-2 flex items-center gap-1.5 rounded-control border border-status-warning/40 bg-status-warning-soft px-2 py-1 text-2xs text-status-warning">
-          <AlertTriangle className="h-3 w-3 shrink-0" />
-          {outsideCount} {outsideCount === 1 ? "item" : "items"} outside outline
-        </p>
-      ) : null}
 
       {workspace.error ? (
         <p className="mx-2 mb-2 rounded-control border border-status-danger/40 bg-status-danger-soft px-2 py-1 text-2xs text-status-danger">

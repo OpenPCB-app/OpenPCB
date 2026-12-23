@@ -1,46 +1,21 @@
 import { Layers } from "lucide-react";
-import { useMemo, type ReactElement } from "react";
-import type { PcbLayerCount, PcbLayerId, PcbViewSide } from "../../../../sdks";
-import {
-  PCB_LAYER_COLORS,
-  PCB_LAYER_LABELS,
-  PCB_LAYER_TREE,
-} from "../../../../shared/frontend/canvas/layers";
+import type { ReactElement } from "react";
+import type {
+  PcbCopperLayerId,
+  PcbLayerCount,
+  PcbViewSide,
+} from "../../../../sdks";
+import { copperLayersForCount } from "../../../../sdks";
+import { PCB_LAYER_LABELS } from "../../../../shared/frontend/canvas/layers";
+import { copperLayerColor } from "./pcb-layer-colors";
 import { PcbSideModeButton } from "./PcbSideModeButton";
 
-/** The canvas layer tables cover the Tier-1 layers; ids outside them resolve
- *  to `undefined` and fall back to the raw KiCad id. */
-const LAYER_COLORS = PCB_LAYER_COLORS as Record<string, string | undefined>;
+/** Inner layers past In2 have no label of their own and show their id. */
 const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
-/** Strip order (design D2 §8). In1/In2 only appear on 4-layer boards. */
-const STRIP_LAYERS: ReadonlyArray<{
-  id: PcbLayerId;
-  requiresLayerCount?: 4;
-}> = [
-  { id: "F.Cu" },
-  { id: "In1.Cu", requiresLayerCount: 4 },
-  { id: "In2.Cu", requiresLayerCount: 4 },
-  { id: "B.Cu" },
-  { id: "F.SilkS" },
-  { id: "B.SilkS" },
-  { id: "F.CrtYd" },
-  { id: "Edge.Cuts" },
-  { id: "Drill" },
-];
-
-/** Mirrors `LayerTreeNode.activatable` — only copper can become active. */
-const ACTIVATABLE: ReadonlySet<string> = new Set<string>(
-  PCB_LAYER_TREE.flatMap((node) =>
-    node.kind === "layer" && node.activatable ? [node.id] : [],
-  ),
-);
-
 interface PcbLayerTabStripProps {
-  /** Focused/active layer — the same value the Layers panel highlights. */
-  activeLayer: PcbLayerId | null;
-  /** Same handler as the Layers panel rows (copper only actually applies). */
-  onSetActiveLayer: (layer: PcbLayerId) => void;
+  activeLayer: PcbCopperLayerId;
+  onSetActiveLayer: (layer: PcbCopperLayerId) => void;
   layerCount?: PcbLayerCount;
   /** Side-mode chip; hidden when the caller does not wire it. */
   viewSide?: PcbViewSide;
@@ -48,8 +23,8 @@ interface PcbLayerTabStripProps {
 }
 
 /**
- * 22px layer tab strip under the PCB canvas. Copper tabs set the active layer;
- * non-copper tabs are inert labels (they mirror `node.activatable`).
+ * 22px strip under the PCB canvas: the copper layers a tool can work on, and
+ * which one is active. Every other layer is in the Layers panel.
  */
 export function PcbLayerTabStrip({
   activeLayer,
@@ -58,14 +33,6 @@ export function PcbLayerTabStrip({
   viewSide,
   onToggleViewSide,
 }: PcbLayerTabStripProps): ReactElement {
-  const tabs = useMemo(
-    () =>
-      STRIP_LAYERS.filter((entry) =>
-        entry.requiresLayerCount ? layerCount >= entry.requiresLayerCount : true,
-      ),
-    [layerCount],
-  );
-
   return (
     <div
       role="tablist"
@@ -80,35 +47,30 @@ export function PcbLayerTabStrip({
           className="h-[11px] w-[11px] text-text-tertiary"
         />
       </span>
-      {tabs.map((entry) => {
-        const active = entry.id === activeLayer;
-        const activatable = ACTIVATABLE.has(entry.id);
+      {copperLayersForCount(layerCount).map((layer) => {
+        const active = layer === activeLayer;
+        const label = LAYER_LABELS[layer] ?? layer;
         return (
           <button
-            key={entry.id}
+            key={layer}
             type="button"
             role="tab"
             aria-selected={active}
-            disabled={!activatable}
-            title={`${LAYER_LABELS[entry.id] ?? entry.id} (${entry.id})`}
-            data-testid={`pcb-layer-tab-${entry.id}`}
-            onClick={() => {
-              if (activatable) onSetActiveLayer(entry.id);
-            }}
+            title={`Work on ${label} (${layer})`}
+            data-testid={`pcb-layer-tab-${layer}`}
+            onClick={() => onSetActiveLayer(layer)}
             className={`inline-flex shrink-0 items-center gap-1.5 border-r border-border px-2 whitespace-nowrap transition-colors outline-none ${
               active
                 ? "bg-surface-control font-medium text-text-strong"
-                : activatable
-                  ? "text-text-secondary hover:bg-surface-hover hover:text-text-strong"
-                  : "cursor-default text-text-tertiary"
+                : "text-text-secondary hover:bg-surface-hover hover:text-text-strong"
             }`}
           >
             <span
               aria-hidden="true"
               className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
-              style={{ backgroundColor: LAYER_COLORS[entry.id] }}
+              style={{ backgroundColor: copperLayerColor(layer) }}
             />
-            {LAYER_LABELS[entry.id] ?? entry.id}
+            {label}
           </button>
         );
       })}

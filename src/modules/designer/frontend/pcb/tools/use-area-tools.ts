@@ -7,7 +7,7 @@
  * runs — so a rejected ring keeps the sketch open with a reason instead of
  * round-tripping to the backend for the same verdict.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type {
   DesignerPcbAddKeepoutCommand,
   DesignerPcbAddZoneCommand,
@@ -50,7 +50,8 @@ export interface AreaToolsApi {
   setKeepoutOptions(patch: Partial<KeepoutToolOptions>): void;
   /** Last ring-validity message; cleared on the next successful commit. */
   error: string | null;
-  clearError(): void;
+  /** Tool change: drop the message and the keepout layers picked by hand. */
+  reset(): void;
   /**
    * Close a sketch into a persisted area. Returns the created id, or null when
    * the ring is invalid (the caller keeps the sketch open) or the dispatch
@@ -71,77 +72,74 @@ export interface AreaToolsApi {
   ): Promise<string | null>;
 }
 
-function sameKeepoutLayers(
-  a: readonly PcbCopperLayerId[],
-  b: readonly PcbCopperLayerId[],
-): boolean {
-  return a.length === b.length && a.every((l, i) => l === b[i]);
-}
-
 export function useAreaTools({
   workspace,
   activeCopperLayer,
+  onPickLayer,
   layerCount,
   netNames,
 }: {
   workspace: AreaToolsWorkspace;
   activeCopperLayer: PcbCopperLayerId;
+  /** A zone is drawn on the active layer, so picking its layer changes that. */
+  onPickLayer: (layer: PcbCopperLayerId) => void;
   layerCount: PcbLayerCount;
   netNames: Readonly<Record<string, string>>;
 }): AreaToolsApi {
-  const [zoneOptions, setZoneOptionsState] = useState<ZoneToolOptions>(() =>
-    defaultZoneToolOptions({ activeLayer: activeCopperLayer, netNames }),
-  );
-  const [keepoutOptions, setKeepoutOptionsState] = useState<KeepoutToolOptions>(
-    () => defaultKeepoutToolOptions({ activeLayer: activeCopperLayer }),
+  // Only what the user picked is state; the rest follows the board, so a tool
+  // never starts on a stale layer or net.
+  const [zonePicks, setZonePicks] = useState<
+    Partial<Omit<ZoneToolOptions, "layer">>
+  >({});
+  const [keepoutPicks, setKeepoutPicks] = useState<Partial<KeepoutToolOptions>>(
+    {},
   );
   const [error, setError] = useState<string | null>(null);
 
-  // The first mount usually has no projection yet, so the ground-net default
-  // cannot be resolved. Re-seed once when the net table actually arrives; every
-  // later change only reconciles, so a user pick is never overwritten.
-  const seededRef = useRef(Object.keys(netNames).length > 0);
-  useEffect(() => {
-    if (!seededRef.current && Object.keys(netNames).length > 0) {
-      seededRef.current = true;
-      setZoneOptionsState(
-        defaultZoneToolOptions({ activeLayer: activeCopperLayer, netNames }),
-      );
-      return;
-    }
-    setZoneOptionsState((prev) => {
-      const next = reconcileZoneToolOptions(prev, {
-        layerCount,
-        netNames,
-        activeLayer: activeCopperLayer,
-      });
-      return next.layer === prev.layer &&
-        next.net.netId === prev.net.netId &&
-        next.net.netName === prev.net.netName
-        ? prev
-        : next;
-    });
-  }, [activeCopperLayer, layerCount, netNames]);
+  const zoneOptions = useMemo(
+    () =>
+      reconcileZoneToolOptions(
+        {
+          ...defaultZoneToolOptions({
+            activeLayer: activeCopperLayer,
+            netNames,
+          }),
+          ...zonePicks,
+        },
+        { layerCount, netNames, activeLayer: activeCopperLayer },
+      ),
+    [activeCopperLayer, layerCount, netNames, zonePicks],
+  );
+  const keepoutOptions = useMemo(
+    () =>
+      reconcileKeepoutToolOptions(
+        {
+          ...defaultKeepoutToolOptions({ activeLayer: activeCopperLayer }),
+          ...keepoutPicks,
+        },
+        { layerCount, activeLayer: activeCopperLayer },
+      ),
+    [activeCopperLayer, keepoutPicks, layerCount],
+  );
 
-  useEffect(() => {
-    setKeepoutOptionsState((prev) => {
-      const next = reconcileKeepoutToolOptions(prev, {
-        layerCount,
-        activeLayer: activeCopperLayer,
-      });
-      return sameKeepoutLayers(next.layers, prev.layers) ? prev : next;
-    });
-  }, [activeCopperLayer, layerCount]);
-
-  const setZoneOptions = useCallback((patch: Partial<ZoneToolOptions>) => {
-    setZoneOptionsState((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const setZoneOptions = useCallback(
+    ({ layer, ...picks }: Partial<ZoneToolOptions>) => {
+      if (layer) onPickLayer(layer);
+      setZonePicks((prev) => ({ ...prev, ...picks }));
+    },
+    [onPickLayer],
+  );
 
   const setKeepoutOptions = useCallback((patch: Partial<KeepoutToolOptions>) => {
-    setKeepoutOptionsState((prev) => ({ ...prev, ...patch }));
+    setKeepoutPicks((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const clearError = useCallback(() => setError(null), []);
+  const reset = useCallback(() => {
+    setError(null);
+    setKeepoutPicks(({ restrictions }) =>
+      restrictions ? { restrictions } : {},
+    );
+  }, []);
 
   const commit = useCallback(
     async (
@@ -198,7 +196,7 @@ export function useAreaTools({
     keepoutOptions,
     setKeepoutOptions,
     error,
-    clearError,
+    reset,
     commit,
     commitHole,
   };

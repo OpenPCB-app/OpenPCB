@@ -14,7 +14,6 @@ import type {
   RouteSession,
   RouteWidthSource,
 } from "./route-tool-state";
-import { routeKeyHints, type RouteKeyBinding } from "./route-keymap";
 import { polylineLength } from "../../../../../shared/pcb-geometry/pcb-trace-geometry";
 
 const NM_PER_MM = 1_000_000;
@@ -31,10 +30,6 @@ export interface RouteHudModel {
   widthSource: RouteWidthSource;
   /** Session net-class name — attributes the width/via defaults. */
   netClassName: string | null;
-  viaDiameterMm: number | null;
-  viaDrillMm: number | null;
-  /** True when a route-time via size override is active. */
-  viaOverridden: boolean;
   segmentMode: PcbTraceSegmentMode;
   posture: RoutePosture;
   /** Committed segments + pending ghost, mm. */
@@ -68,7 +63,6 @@ export interface RouteHudModel {
   drcWarningCount: number;
   /** Ghost head is currently bending around an obstacle (walkaround). */
   detourActive: boolean;
-  hints: readonly RouteKeyBinding[];
 }
 
 export function buildRouteHudModel(input: {
@@ -80,8 +74,6 @@ export function buildRouteHudModel(input: {
   drcConflictCount: number;
   /** Non-blocking violations of the same verdict; defaults to 0. */
   drcWarningCount?: number;
-  /** pcb.routeAutoFinish flag — shows/hides the Tab hint. */
-  autoFinishEnabled?: boolean;
   /** Walkaround detour currently shaping the ghost head. */
   detourActive?: boolean;
   /** Length-match rule matching the session net (target + committed copper). */
@@ -116,12 +108,6 @@ export function buildRouteHudModel(input: {
     widthMm: s.widthMm,
     widthSource: s.widthSource,
     netClassName: input.netClass?.name ?? null,
-    viaDiameterMm:
-      s.viaDiameterMmOverride ?? input.netClass?.viaDiameterMm ?? null,
-    viaDrillMm: s.viaDrillMmOverride ?? input.netClass?.viaDrillMm ?? null,
-    viaOverridden:
-      s.viaDiameterMmOverride !== undefined ||
-      s.viaDrillMmOverride !== undefined,
     segmentMode: s.segmentMode,
     posture: s.posture,
     lengthMm: sessionLengthMm,
@@ -139,10 +125,5 @@ export function buildRouteHudModel(input: {
     drcConflictCount: input.drcConflictCount,
     drcWarningCount: input.drcWarningCount ?? 0,
     detourActive: input.detourActive === true,
-    hints: routeKeyHints({
-      routing: true,
-      primaryOnly: true,
-      autoFinish: input.autoFinishEnabled,
-    }),
   };
 }

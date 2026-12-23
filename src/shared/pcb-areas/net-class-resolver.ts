@@ -71,6 +71,26 @@ export function resolveNetClassId(
 }
 
 /**
+ * The class a net is drawn with and judged by: width, clearance and via size
+ * for new copper. `null` only when the board has no class at all.
+ */
+export function netClassForNet(
+  board: Pick<PcbBoardSettings, "netClasses" | "perNetClassAssignments">,
+  netNames: Readonly<Record<string, string>>,
+  netId: string | null,
+): PcbNetClass | null {
+  const name =
+    netId !== null && Object.hasOwn(netNames, netId) ? netNames[netId]! : "";
+  const id = resolveNetClassId(
+    name,
+    board.netClasses,
+    board.perNetClassAssignments,
+    netId,
+  );
+  return board.netClasses.find((c) => c.id === id) ?? null;
+}
+
+/**
  * The net class a copper command COMMITS with (rule-semantics contract §3
  * step 3): a per-net assignment upgrades the DEFAULT class the route tool
  * offered, never an explicit non-default choice. One helper for the server

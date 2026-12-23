@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactElement } from "react";
 import { RotateCcw } from "lucide-react";
-import { PcbParamRow } from "./PcbTopToolbar";
+import { PcbCanvasNotice } from "./PcbCanvasNotice";
 import type { RouteHudModel } from "./tools/route-hud-model";
 
 interface RouteHudStatusProps {
@@ -15,8 +15,7 @@ interface RouteHudStatusProps {
   onResetWidthToNetClass: () => void;
 }
 
-interface RouteHudRowsProps {
-  model: RouteHudModel | null;
+interface RouteNoticesProps {
   /** Non-null after a finish attempt was blocked by the DRC commit gate. */
   blockedConflictCount: number | null;
   /** Session-scoped override: commit despite DRC conflicts. */
@@ -24,8 +23,8 @@ interface RouteHudRowsProps {
   onToggleAllowDrcViolations: () => void;
   /** Active auto-finish proposal (dimmed path awaiting explicit accept). */
   autoFinishProposal?: { lengthMm: number; targetName: string | null } | null;
-  onAcceptAutoFinish?: () => void;
-  onDismissAutoFinish?: () => void;
+  onAcceptAutoFinish: () => void;
+  onDismissAutoFinish: () => void;
   /** Transient auto-finish failure notice ("No clean path — route manually"). */
   autoFinishNotice?: string | null;
   /** Transient route refusal ("Via blocked by keepout ..."); nothing changed. */
@@ -35,9 +34,6 @@ interface RouteHudRowsProps {
 function formatMm(value: number): string {
   return value >= 100 ? value.toFixed(0) : value.toFixed(2);
 }
-
-const INLINE_BUTTON =
-  "rounded-control border border-border-control px-1.5 text-2xs text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-strong";
 
 /**
  * Live route status shown at the right end of the parameter row. Always
@@ -79,105 +75,101 @@ export function RouteHudStatus({
     <span
       role="region"
       aria-label="Route status"
-      className="flex shrink-0 items-center gap-2.5"
+      className="ml-auto flex min-w-0 items-center gap-2.5 whitespace-nowrap"
     >
-      <span className="text-text-caps">Net</span>
-      <span className="font-medium text-text-strong">
-        {model.netName ?? "no net"}
-      </span>
-      {widthInputOpen ? (
-        <input
-          ref={inputRef}
-          type="number"
-          step={0.05}
-          min={0.01}
-          defaultValue={model.widthMm}
-          aria-label="Trace width (mm)"
-          className="h-[20px] w-16 rounded-control border border-border-control bg-surface-input px-1 text-2xs text-text-strong outline-none"
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              e.stopPropagation();
-              const next = Number(e.currentTarget.value);
-              if (Number.isFinite(next) && next > 0) {
-                onWidthInputSubmit(next);
+      {/* Everything but the verdict may shrink; the verdict is never cut. */}
+      <span className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+        <span className="text-text-caps">Net</span>
+        <span className="font-medium text-text-strong">
+          {model.netName ?? "no net"}
+        </span>
+        {widthInputOpen ? (
+          <input
+            ref={inputRef}
+            type="number"
+            step={0.05}
+            min={0.01}
+            defaultValue={model.widthMm}
+            aria-label="Trace width (mm)"
+            className="h-[20px] w-16 rounded-control border border-border-control bg-surface-input px-1 text-2xs text-text-strong outline-none"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                const next = Number(e.currentTarget.value);
+                if (Number.isFinite(next) && next > 0) {
+                  onWidthInputSubmit(next);
+                }
+                onWidthInputClose(true);
               }
-              onWidthInputClose(true);
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                onWidthInputClose(true);
+              }
+            }}
+            onBlur={() => onWidthInputClose()}
+          />
+        ) : (
+          <button
+            type="button"
+            className="flex items-center gap-1 rounded-control px-1 transition-colors hover:bg-surface-hover hover:text-text-strong"
+            title="Set custom width (Alt+W)"
+            onClick={onOpenWidthInput}
+          >
+            {formatMm(model.widthMm)} mm
+            <span className="text-text-disabled">· {widthBadge}</span>
+          </button>
+        )}
+        {model.widthSource !== "netclass" ? (
+          <button
+            type="button"
+            aria-label="Reset width to net class"
+            title="Reset width to net class"
+            className="rounded-control p-0.5 text-text-tertiary transition-colors hover:bg-surface-hover hover:text-text-strong"
+            onClick={onResetWidthToNetClass}
+          >
+            <RotateCcw size={11} />
+          </button>
+        ) : null}
+        {model.lengthTarget ? (
+          <span
+            title={`Length match '${model.lengthTarget.groupName}' — net total vs target ±${model.lengthTarget.toleranceMm.toFixed(2)} mm${
+              model.lengthTarget.pathDefined
+                ? ""
+                : " (approximate: the net has no single routed path yet)"
+            }`}
+            className={
+              Math.abs(
+                model.lengthTarget.totalMm - model.lengthTarget.targetMm,
+              ) <= model.lengthTarget.toleranceMm
+                ? "font-medium text-status-success"
+                : "font-medium text-status-warning"
             }
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              onWidthInputClose(true);
-            }
-          }}
-          onBlur={() => onWidthInputClose()}
-        />
-      ) : (
-        <button
-          type="button"
-          className="flex items-center gap-1 rounded-control px-1 transition-colors hover:bg-surface-hover hover:text-text-strong"
-          title="Set custom width (Alt+W)"
-          onClick={onOpenWidthInput}
-        >
-          {formatMm(model.widthMm)} mm
-          <span className="text-text-disabled">· {widthBadge}</span>
-        </button>
-      )}
-      {model.widthSource !== "netclass" ? (
-        <button
-          type="button"
-          aria-label="Reset width to net class"
-          title="Reset width to net class"
-          className="rounded-control p-0.5 text-text-tertiary transition-colors hover:bg-surface-hover hover:text-text-strong"
-          onClick={onResetWidthToNetClass}
-        >
-          <RotateCcw size={11} />
-        </button>
-      ) : null}
-      {model.viaDiameterMm !== null && model.viaDrillMm !== null ? (
-        <span className="text-text-tertiary">
-          via {formatMm(model.viaDiameterMm)}/{formatMm(model.viaDrillMm)}
-          {model.viaOverridden ? "*" : ""}
-        </span>
-      ) : null}
-      {model.lengthTarget ? (
-        <span
-          title={`Length match '${model.lengthTarget.groupName}' — net total vs target ±${model.lengthTarget.toleranceMm.toFixed(2)} mm${
-            model.lengthTarget.pathDefined
-              ? ""
-              : " (approximate: the net has no single routed path yet)"
-          }`}
-          className={
-            Math.abs(
-              model.lengthTarget.totalMm - model.lengthTarget.targetMm,
-            ) <= model.lengthTarget.toleranceMm
-              ? "font-medium text-status-success"
-              : "font-medium text-status-warning"
-          }
-        >
-          {model.lengthTarget.pathDefined ? "" : "≈"}
-          {model.lengthTarget.totalMm.toFixed(1)} /{" "}
-          {model.lengthTarget.targetMm.toFixed(1)} mm
-        </span>
-      ) : (
-        <span className="text-text-tertiary">
-          {model.lengthMm.toFixed(1)} mm
-        </span>
-      )}
-      {model.detourActive ? (
-        <span
-          title="Ghost is bending around an obstacle (walkaround)"
-          className="rounded-control border border-border-control px-1.5 text-2xs font-medium text-status-info"
-        >
-          detour
-        </span>
-      ) : null}
+          >
+            {model.lengthTarget.pathDefined ? "" : "≈"}
+            {model.lengthTarget.totalMm.toFixed(1)} /{" "}
+            {model.lengthTarget.targetMm.toFixed(1)} mm
+          </span>
+        ) : (
+          <span className="text-text-tertiary">
+            {model.lengthMm.toFixed(1)} mm
+          </span>
+        )}
+        {model.detourActive ? (
+          <span
+            title="Ghost is bending around an obstacle (walkaround)"
+            className="rounded-control border border-border-control px-1.5 text-2xs font-medium text-status-info"
+          >
+            detour
+          </span>
+        ) : null}
+      </span>
       <span
-        className={
-          clean
-            ? "font-medium text-status-success"
-            : "font-medium text-drc-error-text"
-        }
+        data-testid="route-verdict"
+        className={`shrink-0 font-medium ${
+          clean ? "text-status-success" : "text-drc-error-text"
+        }`}
       >
         {clean
           ? "clear"
@@ -185,8 +177,8 @@ export function RouteHudStatus({
       </span>
       {model.drcWarningCount > 0 ? (
         <span
-          title="Reported by DRC but never blocking (contract 07 §6)"
-          className="text-text-tertiary"
+          title="Warnings never block a route"
+          className="shrink-0 text-text-tertiary"
         >
           {model.drcWarningCount} warning
           {model.drcWarningCount === 1 ? "" : "s"}
@@ -196,13 +188,8 @@ export function RouteHudStatus({
   );
 }
 
-/**
- * Secondary 28px parameter rows: the auto-finish proposal, the DRC commit-gate
- * warning / override banner, and the key-hint row. Rendered under the route
- * parameter row inside the same portal.
- */
-export function RouteHudRows({
-  model,
+/** What the route tool has to say or ask, shown on top of the canvas. */
+export function RouteNotices({
   blockedConflictCount,
   allowDrcViolations,
   onToggleAllowDrcViolations,
@@ -211,89 +198,49 @@ export function RouteHudRows({
   onDismissAutoFinish,
   autoFinishNotice = null,
   routeNotice = null,
-}: RouteHudRowsProps): ReactElement | null {
-  const hints = model?.hints ?? [];
-  const hasRows =
-    autoFinishProposal !== null ||
-    autoFinishNotice !== null ||
-    routeNotice !== null ||
-    (blockedConflictCount !== null && !allowDrcViolations) ||
-    allowDrcViolations ||
-    hints.length > 0;
-  if (!hasRows) return null;
-
+}: RouteNoticesProps): ReactElement {
   return (
     <>
       {autoFinishProposal ? (
-        <PcbParamRow className="text-status-info">
-          <span role="status">
-            Proposed path
-            {autoFinishProposal.targetName
-              ? ` to ${autoFinishProposal.targetName}`
-              : ""}{" "}
-            ({autoFinishProposal.lengthMm.toFixed(1)} mm) —
-          </span>
-          <button
-            type="button"
-            className={INLINE_BUTTON}
-            onClick={onAcceptAutoFinish}
-          >
-            Enter accept
-          </button>
-          <button
-            type="button"
-            className={INLINE_BUTTON}
-            onClick={onDismissAutoFinish}
-          >
-            Esc dismiss
-          </button>
-        </PcbParamRow>
+        <PcbCanvasNotice
+          actions={[
+            { label: "Enter accept", onClick: onAcceptAutoFinish },
+            { label: "Esc dismiss", onClick: onDismissAutoFinish },
+          ]}
+        >
+          Proposed path
+          {autoFinishProposal.targetName
+            ? ` to ${autoFinishProposal.targetName}`
+            : ""}{" "}
+          ({autoFinishProposal.lengthMm.toFixed(1)} mm)
+        </PcbCanvasNotice>
       ) : null}
       {autoFinishNotice ? (
-        <PcbParamRow className="text-status-warning">
-          <span role="status">{autoFinishNotice}</span>
-        </PcbParamRow>
+        <PcbCanvasNotice tone="warning">{autoFinishNotice}</PcbCanvasNotice>
       ) : null}
       {blockedConflictCount !== null && !allowDrcViolations ? (
-        <PcbParamRow className="text-status-danger">
-          <span role="alert">
-            Commit blocked: {blockedConflictCount} DRC conflict
-            {blockedConflictCount === 1 ? "" : "s"} — fix the route or
-          </span>
-          <button
-            type="button"
-            className={INLINE_BUTTON}
-            onClick={onToggleAllowDrcViolations}
-          >
-            allow violations
-          </button>
-        </PcbParamRow>
+        <PcbCanvasNotice
+          tone="danger"
+          actions={[
+            { label: "allow violations", onClick: onToggleAllowDrcViolations },
+          ]}
+        >
+          Commit blocked: {blockedConflictCount} DRC conflict
+          {blockedConflictCount === 1 ? "" : "s"} — fix the route or
+        </PcbCanvasNotice>
       ) : null}
       {routeNotice ? (
-        <PcbParamRow className="text-status-danger">
-          <span role="alert">{routeNotice}</span>
-        </PcbParamRow>
+        <PcbCanvasNotice tone="danger">{routeNotice}</PcbCanvasNotice>
       ) : null}
       {allowDrcViolations ? (
-        <PcbParamRow className="text-status-warning">
-          <span>DRC override ON — commits may violate design rules</span>
-          <button
-            type="button"
-            className={INLINE_BUTTON}
-            onClick={onToggleAllowDrcViolations}
-          >
-            re-enable gate
-          </button>
-        </PcbParamRow>
-      ) : null}
-      {hints.length > 0 ? (
-        <PcbParamRow className="text-text-disabled">
-          {hints.map((h) => (
-            <span key={h.keys} className="shrink-0">
-              <kbd className="font-sans">{h.keys}</kbd> {h.label}
-            </span>
-          ))}
-        </PcbParamRow>
+        <PcbCanvasNotice
+          tone="warning"
+          actions={[
+            { label: "re-enable gate", onClick: onToggleAllowDrcViolations },
+          ]}
+        >
+          DRC override ON — commits may violate design rules
+        </PcbCanvasNotice>
       ) : null}
     </>
   );

@@ -87,7 +87,7 @@ describe("resolveRouteClickAction", () => {
     ).toBe("finish");
   });
 
-  test("copper finish requires a strict non-null net match", () => {
+  test("copper finish needs a matching net, or a session without one", () => {
     // Different net → waypoint (live DRC will flag the crossing).
     expect(
       resolveRouteClickAction({
@@ -97,7 +97,7 @@ describe("resolveRouteClickAction", () => {
         clickCount: 1,
       }),
     ).toBe("waypoint");
-    // Net-less session never auto-finishes on arbitrary copper.
+    // A session without a net takes the net of the copper it lands on.
     expect(
       resolveRouteClickAction({
         routing: true,
@@ -105,7 +105,7 @@ describe("resolveRouteClickAction", () => {
         sessionNetId: null,
         clickCount: 1,
       }),
-    ).toBe("waypoint");
+    ).toBe("finish");
   });
 
   test("double-click finishes anywhere (dangling end)", () => {

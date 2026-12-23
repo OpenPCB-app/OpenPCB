@@ -1,12 +1,10 @@
 declare module "troika-three-text" {
-  export interface PreloadFontOptions {
-    readonly font?: string;
-    readonly characters?: string;
-    readonly sdfGlyphSize?: number;
-  }
+  export function configureTextBuilder(config: {
+    readonly defaultFontURL?: string;
+  }): void;
 
-  export function preloadFont(
-    options: PreloadFontOptions,
-    callback?: () => void,
-  ): void;
+  export class Text {
+    text: string;
+    sync(callback?: () => void): void;
+  }
 }

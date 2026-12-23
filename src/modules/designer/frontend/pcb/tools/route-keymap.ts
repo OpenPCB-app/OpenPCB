@@ -1,7 +1,8 @@
 /**
- * Route-tool keybinding table — single source of truth for the HUD key hints.
+ * Route-tool keybinding table — single source of truth for the key hints in the
+ * status bar.
  * The PcbCanvas keydown handler implements these bindings; when adding a key,
- * add it here so the on-canvas hints stay truthful. (Unifying the handler
+ * add it here so the hints stay truthful. (Unifying the handler
  * itself onto this table is planned with the P2 commit-engine work.)
  */
 export interface RouteKeyBinding {
@@ -9,7 +10,7 @@ export interface RouteKeyBinding {
   keys: string;
   /** Short lowercase action label shown next to the key. */
   label: string;
-  /** Shown in the always-visible compact hint row. */
+  /** Shown while routing; the rest would not fit in one line. */
   primary?: boolean;
   /** Only meaningful while a session is active (hidden when idle). */
   requiresSession?: boolean;
@@ -19,17 +20,18 @@ export interface RouteKeyBinding {
 
 export const ROUTE_KEY_BINDINGS: readonly RouteKeyBinding[] = [
   { keys: "Enter", label: "finish", primary: true, requiresSession: true },
-  { keys: "V", label: "via + layer", primary: true, requiresSession: true },
+  { keys: "V", label: "via to other layer", primary: true, requiresSession: true },
   { keys: "W", label: "width", primary: true, requiresSession: true },
-  { keys: "⌫", label: "back", primary: true, requiresSession: true },
+  { keys: "⌫", label: "undo segment", primary: true, requiresSession: true },
   { keys: "Esc", label: "cancel", primary: true, requiresSession: true },
   {
     keys: "Tab",
     label: "auto-finish",
+    primary: true,
     requiresSession: true,
     requiresAutoFinish: true,
   },
-  { keys: "/", label: "posture", requiresSession: true },
+  { keys: "F", label: "flip elbow", primary: true, requiresSession: true },
   { keys: "⇧Space", label: "45°/90°", requiresSession: true },
   { keys: "T/B", label: "layer", requiresSession: true },
   { keys: "1/2", label: "layer" },
@@ -50,4 +52,11 @@ export function routeKeyHints(input: {
       (!input.primaryOnly || b.primary === true) &&
       (input.autoFinish === true || !b.requiresAutoFinish),
   );
+}
+
+/** The keys worth knowing while routing, as one status-bar line. */
+export function routeHintText(input: { autoFinish: boolean }): string {
+  return routeKeyHints({ routing: true, primaryOnly: true, ...input })
+    .map((hint) => `${hint.keys} ${hint.label}`)
+    .join(" · ");
 }

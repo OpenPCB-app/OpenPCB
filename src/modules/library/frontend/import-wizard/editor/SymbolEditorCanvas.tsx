@@ -109,7 +109,7 @@ function EditorCanvasContent({
     >
       <InvalidateOnChange />
       <ZoomTracker />
-      <GridShader gridSize={gridSizeMm} visible={gridVisible} alpha={0.18} />
+      <GridShader gridSize={gridSizeMm} visible={gridVisible} />
       {(graphics.length > 0 || pins.length > 0 || labels.length > 0) && (
         <SymbolRenderLayer model={model} />
       )}

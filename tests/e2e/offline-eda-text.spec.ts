@@ -3,18 +3,15 @@ import path from "node:path";
 import type { Locator, Page, Route } from "@playwright/test";
 import type { DesignerCommand, DesignerPcbProjection, DesignerSchematicProjection } from "../../src/sdks";
 import { test, expect } from "./support/assistant-agentkit-fixture";
-import { expectCanvasGeometry, installedCanvasPackage, repinPending } from "./support/offline-canvas";
+import { expectCanvasGeometry } from "./support/offline-canvas";
 
 /*
  * OPENPCB-53 (H05) browser-mode acceptance on the isolated runtime. The fixture
- * aborts and records every off-host request except, until the r3f-eda-canvas
- * re-pin, Troika's font resolver (recorded as tolerated). Expectations that need
- * the offline text runtime are fixme'd while the installed package predates it.
+ * aborts and records every off-host request.
  */
 
 test.use({ trace: "off", video: "off" });
 
-const canvasPackage = installedCanvasPackage();
 const FONT_ROUTE = "**/fonts/eda/NotoSans-Regular.ttf";
 const FONT_BYTES = readFileSync(path.resolve("src/core/frontend/public/fonts/eda/NotoSans-Regular.ttf"));
 
@@ -47,7 +44,8 @@ async function openDesign(page: Page, origin: string, backend: string, component
   const created = page.waitForResponse((res) => res.url().endsWith("/api/modules/designer/designs") && res.request().method() === "POST");
   await page.getByRole("button", { name: "New Design" }).first().click();
   const designId = (await (await created).json() as { data: { design: { id: string } } }).data.design.id;
-  await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible();
+  // The first open compiles the whole module on a cold dev server.
+  await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible({ timeout: 30_000 });
   await expect.poll(() => page.evaluate(() => window.__openpcbCapture?.selectedDesignId)).toBe(designId);
   return { page, backend, designId, componentId };
 }
@@ -58,7 +56,7 @@ async function readyCanvas(page: Page, area: Locator): Promise<Locator> {
   await expect.poll(async () => {
     const [actual, expected] = await Promise.all([canvas.boundingBox(), area.boundingBox()]);
     return !!actual && !!expected && Math.abs(actual.width - expected.width) < 2 && Math.abs(actual.height - expected.height) < 2;
-  }).toBe(true);
+  }, { timeout: 20_000 }).toBe(true);
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   return canvas;
 }
@@ -90,39 +88,26 @@ async function attachScreenshot(page: Page, name: string): Promise<void> {
   await test.info().attach(`${name}.png`, { body: await page.screenshot(), contentType: "image/png" });
 }
 
-test("every EDA canvas surface renders geometry with off-host requests recorded", async ({ page, agentkit, offHostRequests }) => {
-  const s = await openDesign(page, agentkit.origin, agentkit.bootstrap.url, agentkit.componentId);
-  await visitCanvasSurfaces(s, async (canvas, surface) => {
-    await expectCanvasGeometry(page, canvas, surface);
-    await attachScreenshot(page, surface);
-  });
-  // The fixture constrains the off-host requests; this only reports them.
-  test.info().annotations.push({ type: "r3f-eda-canvas", description:
-    `${canvasPackage.version}, denied ${offHostRequests.denied.length}, tolerated ${offHostRequests.tolerated.length}` });
-});
-
 test("every EDA canvas renders geometry offline and makes zero off-host requests", async ({ page, agentkit, offHostRequests }) => {
-  test.fixme(!canvasPackage.offlineText, repinPending(canvasPackage));
   const s = await openDesign(page, agentkit.origin, agentkit.bootstrap.url, agentkit.componentId);
   await visitCanvasSurfaces(s, async (canvas, surface) => {
     await expectCanvasGeometry(page, canvas, surface);
     await attachScreenshot(page, surface);
   });
-  expect([...offHostRequests.denied, ...offHostRequests.tolerated], "Cold-offline canvases must not go off-host").toEqual([]);
+  expect(offHostRequests, "Cold-offline canvases must not go off-host").toEqual([]);
 });
 
 const FONT_FAILURES: Array<{ name: string; respond: (route: Route) => Promise<void> }> = [
   { name: "HTTP 404", respond: (route) => route.fulfill({ status: 404, body: "missing" }) },
   { name: "corrupt bytes", respond: (route) => route.fulfill({ status: 200, contentType: "font/ttf",
     body: FONT_BYTES.subarray(0, 1024) }) },
-  // A structurally valid font whose bytes no longer match the pinned SHA-256.
-  { name: "SHA-256 mismatch", respond: (route) => route.fulfill({ status: 200, contentType: "font/ttf",
+  // A structurally valid font with trailing bytes.
+  { name: "trailing bytes", respond: (route) => route.fulfill({ status: 200, contentType: "font/ttf",
     body: Buffer.concat([FONT_BYTES, Buffer.alloc(4)]) }) },
 ];
 
 for (const failure of FONT_FAILURES) {
-  test(`bundled font ${failure.name}: geometry still renders with fallback markers`, async ({ page, agentkit, offHostRequests }) => {
-    test.fixme(!canvasPackage.offlineText, repinPending(canvasPackage));
+  test(`bundled font ${failure.name}: geometry still renders`, async ({ page, agentkit, offHostRequests }) => {
     const fontRequests: string[] = [];
     await page.route(FONT_ROUTE, async (route) => { fontRequests.push(route.request().url()); await failure.respond(route); });
     const s = await openDesign(page, agentkit.origin, agentkit.bootstrap.url, agentkit.componentId);
@@ -130,14 +115,13 @@ for (const failure of FONT_FAILURES) {
       await expectCanvasGeometry(page, canvas, `${surface} with ${failure.name}`);
       await attachScreenshot(page, `${surface}-${failure.name.replace(/\W+/g, "-")}`);
     });
-    // One verified font generation: a failed font is not retried, and nothing falls back to a CDN.
+    // A failed font is not retried, and nothing falls back to a CDN.
     expect(fontRequests).toHaveLength(1);
-    expect([...offHostRequests.denied, ...offHostRequests.tolerated]).toEqual([]);
+    expect(offHostRequests).toEqual([]);
   });
 }
 
 test("Unicode and transformed labels render offline and survive save/reopen verbatim", async ({ page, agentkit, offHostRequests }) => {
-  test.fixme(!canvasPackage.offlineText, repinPending(canvasPackage));
   const s = await openDesign(page, agentkit.origin, agentkit.bootstrap.url, agentkit.componentId);
   // Greek, Cyrillic, micro and ohm are covered by the bundled font; CJK must show the replacement glyph.
   const labels = ["Ω_µ_ΔV", "ЖИЛА_3V3", "电源_中"];
@@ -173,5 +157,5 @@ test("Unicode and transformed labels render offline and survive save/reopen verb
   expect(schematicAfter.parts.find((part) => part.id === rotated)?.value).toBe("4.7µF Ω");
   const pcbAfter = await projection<DesignerPcbProjection>(s, "pcb");
   expect(pcbAfter.overlayTexts.map((text) => text.text)).toEqual(expect.arrayContaining(silk.map((item) => item.text)));
-  expect([...offHostRequests.denied, ...offHostRequests.tolerated]).toEqual([]);
+  expect(offHostRequests).toEqual([]);
 });

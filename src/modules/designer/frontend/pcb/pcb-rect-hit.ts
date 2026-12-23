@@ -5,6 +5,7 @@ import type {
   PcbVia,
 } from "../../../../sdks";
 import { placementMirrorX } from "../../../../sdks/designer/pcb-helpers";
+import { transformPadCenterMm } from "../../../../shared/pcb-geometry/pad-geometry";
 import type { BoundsMm } from "../../../../shared/rendering/types";
 import {
   aabbContains,
@@ -14,27 +15,6 @@ import {
 } from "../../../../shared/frontend/canvas/selection/rubber-band";
 
 const NM_PER_MM = 1_000_000;
-
-/** Local→world transform mirroring `pcb-hit.ts` `transformLocal`. */
-function transformLocal(
-  localMm: PcbPointMm,
-  rotationDeg: number,
-  mirrored: boolean,
-): PcbPointMm {
-  const r = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
-  const mx = mirrored ? -localMm.x : localMm.x;
-  const my = localMm.y;
-  switch (r) {
-    case 90:
-      return { x: -my, y: mx };
-    case 180:
-      return { x: -mx, y: -my };
-    case 270:
-      return { x: my, y: -mx };
-    default:
-      return { x: mx, y: my };
-  }
-}
 
 /**
  * Forward-transform the four corners of `placement.footprint.preview.bounds`
@@ -55,7 +35,7 @@ export function placementBoundsMm(placement: PcbPlacedPart): BoundsMm | null {
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   for (const corner of corners) {
-    const offset = transformLocal(
+    const offset = transformPadCenterMm(
       corner,
       placement.rotationDeg,
       placementMirrorX(placement),

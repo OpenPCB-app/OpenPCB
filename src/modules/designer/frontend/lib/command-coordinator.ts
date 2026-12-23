@@ -78,6 +78,14 @@ function withMergeConfirmation(command: DesignerCommand): DesignerCommand {
     : confirmMergeStep(command);
 }
 
+export interface DispatchOptions {
+  /**
+   * The caller tells the user why the server refused. A refusal wrote nothing, so
+   * there is nothing to keep for review and later edits need not wait for one.
+   */
+  refusalShown?: boolean;
+}
+
 export class DesignerCommandCoordinator {
   readonly queue = new RevisionCommandQueue<DesignerAction>();
   readonly scope: string;
@@ -111,13 +119,14 @@ export class DesignerCommandCoordinator {
   dispatch(
     designId: string,
     command: DesignerCommand,
+    options: DispatchOptions = {},
   ): Promise<DesignerDispatchResult> {
     const input: DesignerAction = {
       kind: "command",
       command,
       sessionId: commandSession(command),
     };
-    return this.queue.submit(designId, input, this.sender(designId));
+    return this.queue.submit(designId, input, this.sender(designId, options));
   }
 
   reapply(
@@ -127,7 +136,7 @@ export class DesignerCommandCoordinator {
     return this.queue.reapply(designId, retainedId, this.sender(designId));
   }
 
-  private sender(designId: string) {
+  private sender(designId: string, options: DispatchOptions = {}) {
     return async (
       action: DesignerAction,
       revision: number | null,
@@ -155,7 +164,7 @@ export class DesignerCommandCoordinator {
           crypto.randomUUID(),
         );
       }
-      if (!result.ok) this.reject(result);
+      if (!result.ok) this.reject(result, options);
       this.recordOwnRevision(designId, baseRevision, result.revision);
       this.recordActivity(designId, result.revision, "command", result.netIdentity);
       return result;
@@ -190,7 +199,10 @@ export class DesignerCommandCoordinator {
     }
   }
 
-  private reject(result: DesignerDispatchResult & { ok: false }): never {
+  private reject(
+    result: DesignerDispatchResult & { ok: false },
+    options: DispatchOptions,
+  ): never {
     const conflict =
       result.code === "REVISION_CONFLICT" && result.conflict.actual >= 0;
     if (conflict) this.lastConflictAt = Date.now();
@@ -199,7 +211,9 @@ export class DesignerCommandCoordinator {
       : dispatchFailureMessage("Edit", result);
     const error = conflict
       ? new RevisionConflictError(message)
-      : new CommandRejectedError(message);
+      : options.refusalShown
+        ? new CommandDeclinedError(message)
+        : new CommandRejectedError(message);
     throw Object.assign(error, { dispatchResult: result });
   }
 

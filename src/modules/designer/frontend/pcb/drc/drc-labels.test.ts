@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { DesignerPcbProjection, DrcReport, DrcRuleCode, PcbZone } from "../../../../../sdks";
+import type { DesignerPcbProjection, DrcAnchor, DrcReport, DrcRuleCode, DrcViolation, PcbZone } from "../../../../../sdks";
 import { NON_OVERRIDABLE } from "../../../../../shared/drc/severity";
 import { buildDrcMarkers, resolveAnchorLabel } from "./drc-labels";
 
@@ -69,4 +69,29 @@ test("stored waiver IDs cannot hide safety-critical canvas markers", () => {
   expect(markers.map((marker) => marker.id)).toEqual([...NON_OVERRIDABLE]);
   expect(buildDrcMarkers(report, null, null, []).map((marker) => marker.id))
     .toEqual(codes);
+});
+
+function finding(id: string, severity: "error" | "warning", x: number, ...anchors: DrcAnchor[]): DrcViolation {
+  return { id, code: "FAB_SILK_CLEARANCE", ruleClass: "manufacturability", severity, message: id, anchors, locationMm: { x, y: 0 } };
+}
+const pad = (placementId: string, padId: string): DrcAnchor => ({ kind: "pad", placementId, padId } as DrcAnchor);
+const part = (placementId: string): DrcAnchor => ({ kind: "placement", placementId });
+
+test("findings inside one part share a marker; findings between parts keep their own", () => {
+  const violations = [
+    finding("r1-a", "warning", 1, part("R1"), pad("R1", "1")),
+    finding("r1-b", "error", 2, part("R1"), pad("R1", "2")),
+    finding("r1-c", "warning", 3, part("R1"), pad("R1", "3")),
+    finding("gap", "error", 4, pad("R1", "1"), pad("R2", "1")),
+    finding("edge", "error", 5, pad("R1", "1"), { kind: "boardEdge" }),
+  ];
+  const report = { violations } as unknown as DrcReport;
+  const markers = buildDrcMarkers(report, null, null, []);
+  // The worst finding of the part gives the marker its place and colour.
+  expect(markers.map((m) => [m.id, m.severity, m.count])).toEqual([
+    ["r1-b", "error", 3], ["gap", "error", 1], ["edge", "error", 1],
+  ]);
+  // The marker moves to the finding picked in the list, so the pick is visible.
+  expect(buildDrcMarkers(report, "r1-c", null, [])[0]).toMatchObject({ id: "r1-c", x: 3, selected: true });
+  expect(buildDrcMarkers(report, null, null, ["r1-b"])[0]).toMatchObject({ id: "r1-a", severity: "warning", count: 2 });
 });

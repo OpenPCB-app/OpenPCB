@@ -4,6 +4,7 @@ import type {
   PcbPointMm,
 } from "../../../../sdks";
 import type { BoundsMm } from "../../../../shared/rendering/types";
+import { outlineBoundsMm } from "./pcb-content-bounds";
 import { placementBoundsMm } from "./pcb-rect-hit";
 import {
   buildBoardRegion,
@@ -32,18 +33,6 @@ export const MAX_BOARD_MM = 2000;
 /** Round to 1 decimal (0.1mm) — board dimensions snap to clean tenths. */
 export function roundDimMm(value: number): number {
   return Math.round(value * 10) / 10;
-}
-
-/** Bounding box of any outline (from the cached widthMm/heightMm/centerMm). */
-function outlineBounds(outline: PcbBoardOutline): BoundsMm {
-  const hw = outline.widthMm / 2;
-  const hh = outline.heightMm / 2;
-  return {
-    minX: outline.centerMm.x - hw,
-    maxX: outline.centerMm.x + hw,
-    minY: outline.centerMm.y - hh,
-    maxY: outline.centerMm.y + hh,
-  };
 }
 
 function scalePoint(p: PcbPointMm, oldB: BoundsMm, b: BoundsMm): PcbPointMm {
@@ -85,7 +74,7 @@ function outlineFromBounds(
         ),
       };
     case "polygon": {
-      const oldB = outlineBounds(prev);
+      const oldB = outlineBoundsMm(prev);
       return {
         kind: "polygon",
         widthMm,
@@ -95,7 +84,7 @@ function outlineFromBounds(
       };
     }
     case "contour": {
-      const oldB = outlineBounds(prev);
+      const oldB = outlineBoundsMm(prev);
       return {
         kind: "contour",
         widthMm,
@@ -128,7 +117,7 @@ export function hitBoardHandle(
   cursorMm: PcbPointMm,
   toleranceMm: number,
 ): BoardHandle | null {
-  const b = outlineBounds(outline);
+  const b = outlineBoundsMm(outline);
   const midX = outline.centerMm.x;
   const midY = outline.centerMm.y;
   const near = (px: number, py: number): boolean =>
@@ -153,7 +142,7 @@ export function handlePointMm(
   outline: PcbBoardOutline,
   handle: BoardHandle,
 ): PcbPointMm {
-  const b = outlineBounds(outline);
+  const b = outlineBoundsMm(outline);
   const midX = outline.centerMm.x;
   const midY = outline.centerMm.y;
   switch (handle) {
@@ -205,7 +194,7 @@ export function applyHandleDrag(
   cursorMm: PcbPointMm,
   opts: { snap: (v: number) => number },
 ): PcbBoardOutline {
-  const b = { ...outlineBounds(outline) };
+  const b = { ...outlineBoundsMm(outline) };
   const x = opts.snap(cursorMm.x);
   const y = opts.snap(cursorMm.y);
   const touchE = handle === "e" || handle === "ne" || handle === "se";

@@ -88,4 +88,27 @@ describe("canvas controls", () => {
     expect(onDeactivate).toHaveBeenCalled();
     expect(document.activeElement).toBe(button("Elsewhere"));
   });
+
+  /** Chromium reports the lost focus while it removes the focused element. */
+  async function loseFocus(item: HTMLElement, removed: boolean): Promise<void> {
+    item.focus();
+    await act(async () => {
+      item.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+      if (removed) item.remove();
+      else item.blur();
+    });
+  }
+
+  it("keep the picked tool when its menu item unmounts, and give the canvas the focus", async () => {
+    const { canvas, onDeactivate } = await open();
+    await loseFocus(button("Route"), true);
+    expect(onDeactivate).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(canvas);
+  });
+
+  it("still abandon the gesture when the focus really leaves the editor", async () => {
+    const { onDeactivate } = await open();
+    await loseFocus(button("Route"), false);
+    expect(onDeactivate).toHaveBeenCalled();
+  });
 });

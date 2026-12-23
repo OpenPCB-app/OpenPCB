@@ -38,6 +38,11 @@ import type {
   PlacePayloadSummary,
   PlacementResultEnvelope,
 } from "../../../../sdks";
+import {
+  copperLayersForCount,
+  isCopperLayerId,
+  viaSpanLayers,
+} from "../../../../sdks";
 import { nmToSceneMm } from "../../../../shared/frontend/canvas/coords";
 import type { OpenpcbCapturePcbApi } from "../capture-bridge";
 import { EdaCanvas } from "../../../../shared/frontend/canvas/interaction/EdaCanvas";
@@ -57,6 +62,7 @@ import {
   hitPad,
   hitPlacement,
   hitTrace,
+  hitTraceOnLayers,
   hitVia,
   type PcbHitCandidate,
   type TraceHit,
@@ -88,6 +94,7 @@ import {
 import {
   clonePcbSelection,
   emptyPcbSelection,
+  isPcbSelectionEmpty,
   toggleTrace,
   toggleVia,
   togglePlacement,
@@ -113,7 +120,8 @@ import {
   type PcbCameraControls,
 } from "./PcbScene";
 import type { ViewportState } from "../types";
-import { PcbRouteParamRow, PcbTopToolbar } from "./PcbTopToolbar";
+import { PcbRouteParamRow, PcbTopToolbar, PlainToolRow } from "./PcbTopToolbar";
+import { routeHintText } from "./tools/route-keymap";
 import { PcbExportDialog } from "./PcbExportDialog";
 import { PcbAutorouteDialog } from "./PcbAutorouteDialog";
 import { PcbAutoplaceDialog } from "./PcbAutoplaceDialog";
@@ -137,7 +145,6 @@ import { PcbBoardPanel } from "./PcbBoardPanel";
 import { PcbComponentsPanel } from "./PcbComponentsPanel";
 import { PcbLayersPanel } from "./PcbLayersPanel";
 import { usePcbDesignRulesDialog } from "./use-pcb-design-rules-dialog";
-import { pickRouteStartLayer } from "./route-start-layer";
 import { PcbSelectionFilter } from "./PcbSelectionFilter";
 import { findSnapTarget, type SnapTarget } from "./snap";
 import {
@@ -245,7 +252,9 @@ import {
   PCB_LAYER_PRESETS,
   PCB_TRACE_COLORS,
 } from "../../../../shared/frontend/canvas/layers";
-import { RouteHudRows, RouteHudStatus } from "./RouteHud";
+import { planDelete } from "./pcb-delete-selection";
+import { RouteHudStatus, RouteNotices } from "./RouteHud";
+import { PcbCanvasNotice, PcbCanvasNotices } from "./PcbCanvasNotice";
 import { UnresolvedFootprintBanner } from "./UnresolvedFootprintBanner";
 import { buildRouteHudModel, routeLengthMm } from "./tools/route-hud-model";
 import { buildPcbSpatialIndex, pointQueryBox } from "./spatial-index";
@@ -286,7 +295,8 @@ import { routePreviewStyle } from "./route-preview-style";
 import { promptOverlayText } from "./pcb-prompts";
 import { walkaroundHead } from "../../../../shared/pcb-routing/walkaround";
 import { buildRouteObstacles } from "../../../../shared/pcb-routing/route-obstacles";
-import { defaultNetClassId } from "../../../../shared/pcb-areas/net-class-resolver";
+import { netClassForNet } from "../../../../shared/pcb-areas/net-class-resolver";
+import { adoptSessionNet, routeStartEvent } from "./tools/route-session-net";
 import { useFeatureFlag } from "@/feature-flags";
 import { FlipHorizontal2 } from "lucide-react";
 import { openContextMenu } from "../../../../shared/frontend/context-menu";
@@ -361,6 +371,12 @@ type ToolMode =
   | "keepout"
   | "zoneHole";
 
+type AreaToolMode = "zone" | "keepout" | "zoneHole";
+
+function isAreaTool(mode: ToolMode): mode is AreaToolMode {
+  return mode === "zone" || mode === "keepout" || mode === "zoneHole";
+}
+
 /**
  * What a tool mode sketches, or null when it does not sketch at all. Every
  * sketch-machinery predicate keys off this, so the zone (Z) and keepout (K)
@@ -380,6 +396,7 @@ const DRAWN_COMMANDS: ReadonlySet<DesignerCommand["type"]> = new Set([
   "pcb_add_zone",
   "pcb_add_keepout",
   "pcb_update_zone",
+  "pcb_update_trace_geometry",
 ]);
 
 /**
@@ -575,8 +592,6 @@ const EMPTY_PENDING_COPPER: { traces: PcbTrace[]; vias: PcbVia[] } = {
  */
 const HINT_SELECT = "Click to select · Shift+click to add · drag to box-select";
 const HINT_ROUTE_IDLE = "Click a pad, trace, or via to start routing · Esc cancel";
-const HINT_ROUTE_ACTIVE =
-  "F flip elbow · V switch layer · W cycle width · Shift unconstrain · / posture · Backspace undo segment · Esc cancel";
 const HINT_MEASURE_IDLE =
   "Click start point · hold Shift for ΔX/ΔY · Esc clear";
 const HINT_MEASURE_ACTIVE =
@@ -584,6 +599,26 @@ const HINT_MEASURE_ACTIVE =
 const HINT_SKETCH_IDLE = "Click to place the first corner · Esc exit";
 const HINT_SKETCH_ACTIVE =
   "type Length · Tab ∠ angle · Shift 45° lock · Enter close/place · ⌫ undo · Esc cancel";
+const HINT_AREA =
+  "Click corners · click the first one or Enter to close · ⌫ undo · Esc cancel";
+const HINT_PLACE = "Click to place · Esc exit";
+const HINT_TUNE =
+  "Drag paint span · click freeze · +/- amplitude · ,/. pitch · Enter apply · Esc cancel";
+const HINT_BUNDLE =
+  "Click pads to add or remove, then the way · ,/. pitch · ⌫ back · Enter finish · Esc cancel";
+
+/** Tool row of the tools that have no options: their name and the next step. */
+const PLAIN_TOOL_ROW: Record<
+  "select" | "measure" | "hole" | "pad" | "text" | "boardShape",
+  { tool: string; prompt: string }
+> = {
+  select: { tool: "Select", prompt: "Click an item to see and edit it" },
+  measure: { tool: "Measure", prompt: "Click two points" },
+  hole: { tool: "Hole", prompt: "Click where the hole goes" },
+  pad: { tool: "Pad", prompt: "Click where the pad goes" },
+  text: { tool: "Text", prompt: "Click where the text goes" },
+  boardShape: { tool: "Board shape", prompt: "Draw the new board outline" },
+};
 
 /** Distinct DRC codes of a refusal, in report order — the notice's payload. */
 function violationCodeList(violations: readonly DrcViolation[]): string {
@@ -630,6 +665,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           dispatchRoute({ kind: "cancel" });
           dispatchSketch({ kind: "cancel" });
           dispatchBundle({ kind: "cancel" });
+          dispatchTune({ kind: "cancel" });
         }
         throw error;
       }
@@ -701,7 +737,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   // here and the dock/status-bar in Space stay in sync without prop-drilling).
   const drcPanelOpen = useDrcStore((s) => s.panelOpen);
   const toggleDrcPanel = useDrcStore((s) => s.togglePanel);
-  const drcErrorCount = useDrcStore((s) => s.report?.summary.errors ?? 0);
+  const drcSummary = useDrcStore((s) => s.report?.summary);
   const drcRunning = useDrcStore((s) => isDrcRunActive(s.run));
   // Full report + hover id drive the canvas marker hit-test + hover tooltip.
   const drcReport = useDrcStore((s) => s.report);
@@ -789,6 +825,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   const [blockedConflictCount, setBlockedConflictCount] = useState<
     number | null
   >(null);
+  const toggleAllowDrcViolations = (): void => {
+    // The focused notice button disappears; keep its gesture in the canvas
+    // scope instead of abandoning it on blur.
+    wrapperRef.current?.focus({ preventScroll: true });
+    setAllowDrcViolations((prev) => !prev);
+    setBlockedConflictCount(null);
+  };
   const [measureState, dispatchMeasure] = useReducer(
     measureToolReducer,
     initialMeasureToolState,
@@ -850,9 +893,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   // instead of blinking out when the cursor makes an offset degenerate.
   const bundleLastGoodRef = useRef<Map<string, PointNm[]>>(new Map());
   const [measureShowDeltas, setMeasureShowDeltas] = useState(false);
-  const [focusedLayer, setFocusedLayer] = useState<PcbCopperLayerId | null>(
-    null,
-  );
   const [cursorMm, setCursorMmState] = useState<PcbPointMm | null>(null);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [autoLayoutOpen, setAutoLayoutOpen] = useState(false);
@@ -875,10 +915,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   // Transient route refusal shown under the HUD conflict line (currently: a
   // smart via refused by a `vias` keepout). Nothing changed when it appears.
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
-  // Transient refusal for the Zone-cutout sub-mode (Shift+Z) when the gesture
-  // has no subject. Same lifetime as `routeNotice`; nothing changed when it
-  // appears.
-  const [zoneHoleNotice, setZoneHoleNotice] = useState<string | null>(null);
+  // Transient answer to a gesture that could not do what it was asked for: a
+  // cutout (Shift+Z) without a zone, or Delete on something that must stay.
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
   // Walkaround-lite (pcb.routeWalkaround): the ghost head bends around the
   // obstacle cluster it would collide with. Refs (not state) — the detour is
   // recomputed per pointer move inside the routePreview memo; clicks read the
@@ -1261,18 +1300,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   freeHolesRef.current = workspace.projection?.freeHoles ?? [];
   const freePadsRef = useRef(workspace.projection?.freePads ?? []);
   freePadsRef.current = workspace.projection?.freePads ?? [];
-  // DRC markers for hover/click hit-testing — positions only (selected/hovered
-  // flags irrelevant here), waived excluded by the shared builder. A ref keeps
+  // DRC markers for hover/click hit-testing — the same ones the layer draws,
+  // waived excluded by the shared builder. A ref keeps
   // the pointer handlers' closure current without re-creating the handler memo.
   const drcWaivedIds = usePcbViewStore(
     (s) => s.viewState.drcWaivedViolationIds,
   );
+  const drcSelectedId = useDrcStore((s) => s.selectedId);
   const drcHitMarkers = useMemo(
     () =>
       drcMarkersVisible
-        ? buildDrcMarkers(drcReport, null, null, drcWaivedIds)
+        ? buildDrcMarkers(drcReport, drcSelectedId, null, drcWaivedIds)
         : [],
-    [drcMarkersVisible, drcReport, drcWaivedIds],
+    [drcMarkersVisible, drcReport, drcSelectedId, drcWaivedIds],
   );
   const drcMarkersRef = useRef(drcHitMarkers);
   drcMarkersRef.current = drcHitMarkers;
@@ -1410,61 +1450,81 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     return map;
   }, [workspace.projection?.traces]);
 
-  const viaToNet = useMemo(() => {
-    const map = new Map<string, string | null>();
-    for (const v of workspace.projection?.vias ?? []) {
-      map.set(v.id, v.netId);
-    }
-    return map;
-  }, [workspace.projection?.vias]);
-
-  // Resolve the active layer of the workspace, defaulting to F.Cu when the
-  // active layer is a non-copper layer (silkscreen, edge cuts) — routing only
-  // happens on copper.
-  const activeCopperLayer: PcbCopperLayerId = useMemo(() => {
-    const a = workspace.projection?.board.activeLayer;
-    return a === "B.Cu" || a === "In1.Cu" || a === "In2.Cu" ? a : "F.Cu";
-  }, [workspace.projection?.board.activeLayer]);
-  const displayedCopperLayer: PcbCopperLayerId =
-    routeState.kind === "routing"
-      ? routeState.session.layer
-      : activeCopperLayer;
+  // The one active copper layer. Everything reads it: router, zone and keepout
+  // tools, dimming, Layers panel, layer strip and status bar. While routing it
+  // is the layer being routed; the board's stored layer follows (a non-copper
+  // stored layer counts as F.Cu — only copper can be worked on).
+  const boardActiveLayer = workspace.projection?.board.activeLayer;
+  const routingLayer =
+    routeState.kind === "routing" ? routeState.session.layer : null;
+  const activeCopperLayer: PcbCopperLayerId =
+    routingLayer ??
+    (boardActiveLayer && isCopperLayerId(boardActiveLayer)
+      ? boardActiveLayer
+      : "F.Cu");
+  const storeActiveLayer = workspace.setActiveLayer;
+  // The stored layer lags behind quick changes, so compare with the last one.
+  const lastRoutingLayer = useRef<PcbCopperLayerId | null>(null);
+  useEffect(() => {
+    const previous = lastRoutingLayer.current ?? boardActiveLayer;
+    lastRoutingLayer.current = routingLayer;
+    if (routingLayer && routingLayer !== previous)
+      void storeActiveLayer(routingLayer);
+  }, [boardActiveLayer, routingLayer, storeActiveLayer]);
   const mirrorActive = workspace.viewSide === "bottom";
 
   // Zone (Z) / keepout (K) draw-tool options + the ring-check commit path.
   const areaTools = useAreaTools({
     workspace,
     activeCopperLayer,
+    onPickLayer: storeActiveLayer,
     layerCount: workspace.projection?.board.layerCount ?? 2,
     netNames: workspace.projection?.netNames ?? EMPTY_NET_NAMES,
   });
   // Selection / marquee / vertex editing for polygon zones + keepouts. Hidden
   // layers are never hit, marquee-selected or highlighted (contract §12.3).
-  // Same pair `ZoneOutlineLayer` / `KeepoutLayer` use, so solo mode cannot
-  // select what it does not draw. Route focus never coexists with area picks.
-  const areaVisualState = useMemo(
+  const routing = routeState.kind === "routing";
+  const routeNetId =
+    routeState.kind === "routing" ? routeState.session.netId : null;
+  const visualState = useMemo(
     () =>
       createPcbVisualState({
         displayMode: workspace.displayMode,
-        activeLayer: focusedLayer,
+        activeLayer: activeCopperLayer,
+        routing,
+        routeNetId,
       }),
-    [focusedLayer, workspace.displayMode],
+    [activeCopperLayer, routeNetId, routing, workspace.displayMode],
   );
-  const areaLayerAllowed = useCallback(
+  /** Drawn on the canvas right now — so it can be clicked, too. */
+  const copperLayerShown = useCallback(
     (layer: PcbCopperLayerId) =>
       isCopperLayerVisible(visibleLayers, layer) &&
-      shouldRenderCopperLayer(areaVisualState, layer),
-    [areaVisualState, visibleLayers],
+      shouldRenderCopperLayer(visualState, layer),
+    [visibleLayers, visualState],
   );
   const areaInteractions = useAreaInteractions({
     zones: workspace.projection?.zones ?? EMPTY_ZONES,
     keepouts: workspace.projection?.keepouts ?? EMPTY_KEEPOUTS,
     selection,
     activeCopperLayer,
-    layerAllowed: areaLayerAllowed,
+    layerAllowed: copperLayerShown,
     snapPoint,
     workspace,
   });
+
+  const deleteItems = useCallback(
+    async (items: Partial<PcbSelection>): Promise<void> => {
+      if (!workspace.projection) return;
+      const plan = planDelete(items, workspace.projection, copperLayerShown);
+      setToolNotice(plan.notice);
+      if (plan.commands.length === 0) return;
+      if (await workspace.deleteItems(plan.commands)) {
+        setSelection(emptyPcbSelection());
+      }
+    },
+    [copperLayerShown, workspace],
+  );
 
   // The one unlocked polygon zone a cutout can be cut from (copper-pour
   // contract §11). Shift+Z refuses when this is null.
@@ -1482,10 +1542,12 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
 
   // A ring-validity message belongs to the sketch that produced it — drop it
   // whenever the tool changes so the next session starts clean.
-  const clearAreaToolError = areaTools.clearError;
+  // Same for keepout layers picked by hand: the next keepout starts on the
+  // active layer again.
+  const resetAreaTools = areaTools.reset;
   useEffect(() => {
-    clearAreaToolError();
-  }, [clearAreaToolError, toolMode]);
+    resetAreaTools();
+  }, [resetAreaTools, toolMode]);
 
   // Floating canvas comment overlay: projection + new-comment draft + recenter.
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -1642,15 +1704,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           if (placementHit(p, rect)) placementIds.add(p.id);
         }
       }
-      const aLayer = workspace.projection?.board.activeLayer;
-      const layer: PcbCopperLayerId =
-        aLayer === "B.Cu" || aLayer === "In1.Cu" || aLayer === "In2.Cu"
-          ? aLayer
-          : "F.Cu";
       if (!sf || sf.traces) {
         for (const t of tracesRef.current) {
-          if (t.layer !== layer) continue;
-          if (!isTraceVisible(visibleLayers, t)) continue;
+          if (!copperLayerShown(t.layer)) continue;
           if (traceHit(t, rect)) traceIds.add(t.id);
         }
       }
@@ -1670,15 +1726,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     },
   });
 
-  // Default net class supplies width/clearance/via dims when starting a trace
-  // on empty space (no pad → null netId). Array order is semantic — the first
-  // class is the default (rule-semantics contract §3 step 3).
+  // Class of copper without a net: shown while no route is running.
   const defaultNetClass = useMemo(() => {
-    const classes = workspace.projection?.board.netClasses;
-    if (!classes) return null;
-    const id = defaultNetClassId(classes);
-    return classes.find((c) => c.id === id) ?? null;
-  }, [workspace.projection?.board.netClasses]);
+    const board = workspace.projection?.board;
+    return board ? netClassForNet(board, {}, null) : null;
+  }, [workspace.projection?.board]);
+
+  /** Class of the running route (via sizes in the parameter row). */
+  const routeNetClass =
+    (routeState.kind === "routing"
+      ? workspace.projection?.board.netClasses.find(
+          (nc) => nc.id === routeState.session.netClassId,
+        )
+      : null) ?? defaultNetClass;
 
   /**
    * The ONE legality context of this projection (live-parity contract 07 §2,
@@ -1720,8 +1780,23 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
        */
       layer?: PcbCopperLayerId | null;
     } => {
-      const pad = hitPad(visiblePlacements, cursor);
-      if (pad) {
+      const viaAnchor = (via: PcbVia) => ({
+        pointMm: via.centerMm,
+        netId: via.netId,
+        onPad: false,
+        layer: viaSpanLayers(
+          via.fromLayer,
+          via.toLayer,
+          workspace.projection?.board.layerCount ?? 2,
+        ).includes(activeCopperLayer)
+          ? null
+          : via.fromLayer,
+      });
+      const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
+      const via = hitVia(viasRef.current, cursor);
+      const freePad = hitFreePad(freePadsRef.current, cursor);
+      // Copper under the cursor beats a pad that is only close to it.
+      if (pad && (pad.distanceMm === 0 || (!via && !freePad))) {
         const padId = `${pad.placementId}|${pad.padNumber}`;
         const netId = padToNet.get(padId) ?? null;
         return {
@@ -1732,6 +1807,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           layer: pad.layer,
         };
       }
+      if (freePad && freePad.padType !== "hole") {
+        return {
+          pointMm: freePad.centerMm,
+          netId: freePad.netId,
+          onPad: true,
+          padId: `freepad:${freePad.id}`,
+          layer: freePad.padType === "std" ? null : freePad.layer,
+        };
+      }
+      if (via) return viaAnchor(via);
       if (snapTarget) {
         if (
           snapTarget.kind === "trace-endpoint" ||
@@ -1747,37 +1832,83 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           };
         }
         if (snapTarget.kind === "via-center") {
-          const netId = viaToNet.get(snapTarget.sourceId) ?? null;
-          return {
-            pointMm: snapTarget.pointMm,
-            netId,
-            onPad: false,
-            layer: null,
-          };
+          const near = viasRef.current.find((v) => v.id === snapTarget.sourceId);
+          if (near) return viaAnchor(near);
         }
       }
       return { pointMm: snapPoint(cursor), netId: null, onPad: false };
     },
     [
+      activeCopperLayer,
       padToNet,
       visiblePlacements,
+      snapPoint,
       snapTarget,
       traceToNet,
       traceToLayer,
-      viaToNet,
+      workspace.projection?.board.layerCount,
     ],
   );
 
+  /** Copper layers on screen, the active one first: it decides ties. */
+  const shownCopperLayers = useMemo(
+    () =>
+      [
+        activeCopperLayer,
+        ...copperLayersForCount(
+          workspace.projection?.board.layerCount ?? 2,
+        ).filter((layer) => layer !== activeCopperLayer),
+      ].filter(copperLayerShown),
+    [activeCopperLayer, copperLayerShown, workspace.projection?.board.layerCount],
+  );
+  const hitTraceAnyVisibleLayer = useCallback(
+    (cursor: PcbPointMm) =>
+      hitTraceOnLayers(tracesRef.current, cursor, shownCopperLayers),
+    [shownCopperLayers],
+  );
+
   // Route-time anchor resolution = object snap (pad/endpoint/via, via
-  // resolveAnchor) with routing-guide snapping layered underneath. Object snap
-  // always wins; only an otherwise-free anchor is pulled onto the nearest
-  // routing guide. Alt or the disabled toggle skips the guide snap. Used by
-  // both the live preview and the committed waypoint/endpoint so they agree.
+  // resolveAnchor), then a trace under the cursor, with routing-guide snapping
+  // layered underneath. Copper always wins; only an otherwise-free anchor is
+  // pulled onto the nearest routing guide. Alt or the disabled toggle skips the
+  // guide snap. Used by both the live preview and the committed
+  // waypoint/endpoint so they agree.
   const resolveRouteAnchor = useCallback(
-    (cursor: PcbPointMm) => {
-      const base = resolveAnchor(cursor);
+    (cursor: PcbPointMm): ReturnType<typeof resolveAnchor> => {
+      const session = routeState.kind === "routing" ? routeState.session : null;
+      const found = resolveAnchor(cursor);
+      // The route cannot end on copper of another layer: that is free space.
+      const base =
+        session && found.layer && found.layer !== session.layer
+          ? { pointMm: snapPoint(cursor), netId: null, onPad: false }
+          : found;
+      // A trace under the cursor makes the click a T-junction: its net, its
+      // layer, and the exact point on its centre line (a grid point next to it
+      // would miss it).
+      if (!base.onPad && base.netId === null) {
+        const hit = session
+          ? hitTrace(
+              [...tracesRef.current, ...pendingRouteGeometry.traces],
+              cursor,
+              session.layer,
+            )
+          : hitTraceAnyVisibleLayer(cursor);
+        const joins =
+          hit !== null &&
+          (session === null ||
+            (hit.trace.netId !== null &&
+              (session.netId === null || session.netId === hit.trace.netId)));
+        if (joins) {
+          return {
+            pointMm: hit.closestMm,
+            netId: hit.trace.netId,
+            onPad: false,
+            layer: hit.trace.layer,
+          };
+        }
+      }
       if (
-        routeState.kind !== "routing" ||
+        !session ||
         base.onPad ||
         snapTarget !== null ||
         altHeldRef.current ||
@@ -1787,7 +1918,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       ) {
         return base;
       }
-      const session = routeState.session;
       const anchors = sessionAnchors(session);
       const last = anchors[anchors.length - 1]!;
       const prior = anchors[anchors.length - 2];
@@ -1811,9 +1941,11 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       return snapPointMm ? { ...base, pointMm: snapPointMm } : base;
     },
     [
+      hitTraceAnyVisibleLayer,
       pendingRouteGeometry,
       resolveAnchor,
       routeState,
+      snapPoint,
       snapTarget,
       workspace.projection,
     ],
@@ -1827,12 +1959,22 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
    */
   const finishRoute = useCallback(
     async (
-      session: RouteSession,
+      drawnSession: RouteSession,
       finalAnchorNm: PointNm,
       // Accepted auto-finish proposals inject their A* anchors here; the run
       // still flows through the exact same builder + gate + atomic commit.
       extraAnchorsNm: readonly PointNm[] = [],
+      /** Net of the copper the route lands on. */
+      targetNetId: string | null = null,
     ): Promise<void> => {
+      const projection = workspace.projection;
+      if (!projection) return;
+      const session = adoptSessionNet(
+        drawnSession,
+        targetNetId,
+        projection.board,
+        projection.netNames,
+      );
       const finalRun = buildPreviewPath(
         [...sessionAnchors(session), ...extraAnchorsNm, finalAnchorNm],
         session.segmentMode,
@@ -1883,7 +2025,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       // the WHOLE session — every run and via at once, so lane-to-lane and
       // run-to-run pairs are judged too — against the board the context
       // describes. Same-net copper is exempt inside the shared pair filters.
-      if (legalityContext && workspace.projection) {
+      if (legalityContext) {
         const blocking = blockingViolations(
           legalityContext,
           runLiveDrc({
@@ -1891,7 +2033,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             pending: pendingCopperFromSession(
               session,
               finalRun.length >= 2 ? finalRun : null,
-              workspace.projection.board,
+              projection.board,
             ),
           }),
         );
@@ -2055,8 +2197,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       routeState.session,
       proposal.finalAnchorNm,
       proposal.extraAnchorsNm,
+      padToNet.get(proposal.targetPadId) ?? null,
     );
-  }, [autoFinishProposal, finishRoute, routeState]);
+  }, [autoFinishProposal, finishRoute, padToNet, routeState]);
 
   // A proposal is anchored at the session's committed anchors — ANY session
   // change (waypoint, via, width, posture, layer, step-back, end) stales it.
@@ -2078,32 +2221,12 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   }, [routeNotice]);
 
   useEffect(() => {
-    if (!zoneHoleNotice) return;
-    const timer = setTimeout(() => setZoneHoleNotice(null), 2500);
+    if (!toolNotice) return;
+    const timer = setTimeout(() => setToolNotice(null), 4000);
     return () => clearTimeout(timer);
-  }, [zoneHoleNotice]);
+  }, [toolNotice]);
 
   // ---- Length-Tune tool (pcb.lengthTuning) ----------------------------
-
-  /** Trace under the cursor on any VISIBLE copper layer, active first —
-   * the Tune pick adopts the trace's own layer, so cross-layer clicks work. */
-  const hitTraceAnyVisibleLayer = useCallback(
-    (cursor: PcbPointMm) => {
-      const order = [
-        activeCopperLayer,
-        ...(["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"] as const).filter(
-          (l) => l !== activeCopperLayer,
-        ),
-      ];
-      for (const layer of order) {
-        if (!isCopperLayerVisible(visibleLayers, layer)) continue;
-        const hit = hitTrace(tracesRef.current, cursor, layer);
-        if (hit) return hit;
-      }
-      return null;
-    },
-    [activeCopperLayer, visibleLayers],
-  );
 
   const tunedTrace = useMemo(() => {
     if (tuneState.kind !== "tuning" || !workspace.projection) return null;
@@ -2322,7 +2445,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           );
           return;
         }
-        dispatchTune({ kind: "cancel" });
+        if (result) dispatchTune({ kind: "cancel" });
       });
   }, [
     allowDrcViolations,
@@ -2443,12 +2566,39 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     [workspace.projection],
   );
 
+  /** A collected pad carries its net's own class, so each lane gets the width
+   * and clearance DRC will ask of it. */
+  const bundlePadOf = useCallback(
+    (padId: string, netId: string | null, centerNm: PointNm): BundlePad | null => {
+      const projection = workspace.projection;
+      if (!projection) return null;
+      const { board, netNames } = projection;
+      const netClass = netClassForNet(board, netNames, netId);
+      if (!netClass) return null;
+      return {
+        padId,
+        netId,
+        netName:
+          netId !== null && Object.hasOwn(netNames, netId)
+            ? netNames[netId]!
+            : null,
+        netClassId: netClass.id,
+        widthMm: netClass.traceWidthMm,
+        clearanceMm: Math.max(
+          netClass.clearanceMm,
+          board.designRules.clearance.traceToTraceMm,
+        ),
+        centerNm,
+      };
+    },
+    [workspace.projection],
+  );
+
   /** Partner membership is by active ID; the name is only a display label. */
   const findNearestPadOnNet = useCallback(
     (netId: string, nearNm: PointNm): BundlePad | null => {
       const projection = workspace.projection;
       if (!projection) return null;
-      const netName = Object.hasOwn(projection.netNames, netId) ? projection.netNames[netId]! : null;
       let best: BundlePad | null = null;
       let bestDistSq = Infinity;
       for (const placement of projection.placements) {
@@ -2464,18 +2614,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             (distSq === bestDistSq && best !== null && key < best.padId)
           ) {
             bestDistSq = distSq;
-            best = {
-              padId: key,
-              netId,
-              netName,
-              centerNm: pointMmToNm(centerMm),
-            };
+            best = bundlePadOf(key, netId, pointMmToNm(centerMm));
           }
         }
       }
       return best;
     },
-    [padToNet, workspace.projection],
+    [bundlePadOf, padToNet, workspace.projection],
   );
 
   /**
@@ -2571,9 +2716,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       traces: bundlePreview.lanes.map((lane, i) => ({
         id: `pending:bundle:${i}`,
         netId: lane.pad.netId,
-        netClassId: s.netClassId,
+        netClassId: lane.pad.netClassId,
         layer: s.layer,
-        widthMm: s.widthMm,
+        widthMm: lane.pad.widthMm,
         pointsNm: lane.pointsNm,
         segmentMode: s.segmentMode,
       })),
@@ -2596,9 +2741,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         traces: bundlePreview.lanes.map((lane) => ({
           layer: s.layer,
           pointsNm: lane.pointsNm,
-          widthMm: s.widthMm,
+          widthMm: lane.pad.widthMm,
           netId: lane.pad.netId,
-          netClassId: s.netClassId,
+          netClassId: lane.pad.netClassId,
           segmentMode: s.segmentMode,
         })),
         vias: [],
@@ -2663,16 +2808,14 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
 
   const sceneBundlePreview = useMemo(() => {
     if (!bundlePreview || bundleState.kind !== "bundling") return null;
-    const s = bundleState.session;
     return {
-      layer: s.layer,
-      widthMm: s.widthMm,
-      okPolylinesNm: bundlePreview.lanes
-        .filter((lane) => !lane.degraded)
-        .map((lane) => lane.pointsNm),
-      degradedPolylinesNm: bundlePreview.lanes
-        .filter((lane) => lane.degraded)
-        .map((lane) => lane.pointsNm),
+      layer: bundleState.session.layer,
+      lanes: bundlePreview.lanes.map((lane) => ({
+        id: lane.pad.padId,
+        widthMm: lane.pad.widthMm,
+        pointsNm: lane.pointsNm,
+        degraded: lane.degraded,
+      })),
     };
   }, [bundlePreview, bundleState]);
 
@@ -2770,17 +2913,10 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     async (targetLayer: PcbCopperLayerId, cursorOverrideMm?: PcbPointMm) => {
       if (routeState.kind === "routing") {
         const session = routeState.session;
-        if (session.layer === targetLayer) {
-          if (activeCopperLayer !== targetLayer) {
-            await workspace.setActiveLayer(targetLayer);
-          }
-          return;
-        }
+        if (session.layer === targetLayer) return;
         const viaCursor = cursorOverrideMm ?? cursorMmRef.current;
-        if (!viaCursor) return;
         // A refused via (keepout) leaves the session on its current layer.
-        if (!placeSmartVia(session, viaCursor, targetLayer)) return;
-        await workspace.setActiveLayer(targetLayer);
+        if (viaCursor) placeSmartVia(session, viaCursor, targetLayer);
         return;
       }
 
@@ -2945,16 +3081,24 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         splitPointNm,
       );
 
+      // What is left of the trace is copper that is there already, so its own
+      // violations must not stop the cut.
+      const cut =
+        keepPointsNm.length >= 2
+          ? (
+              await workspace.updateTraceGeometry(
+                trace.id,
+                keepPointsNm,
+                "report",
+              )
+            )?.ok
+          : await workspace.deleteItems([
+              { type: "pcb_delete_trace", traceId: trace.id },
+            ]);
+      if (!cut) return;
+
       setSelection(emptyPcbSelection());
       setToolMode("route");
-      dispatchRoute({ kind: "cancel" });
-
-      if (keepPointsNm.length >= 2) {
-        await workspace.updateTraceGeometry(trace.id, keepPointsNm);
-      } else {
-        await workspace.deleteTrace(trace.id);
-      }
-
       dispatchRoute({
         kind: "start",
         anchorNm: splitPointNm,
@@ -2979,8 +3123,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         if (props.commentMode && props.onCreateComment) {
           const point = snapPoint(cursor);
           const pointNm = pointMmToNm(point);
-          const pad = hitPad(visiblePlacements, cursor);
-          const trace = hitTrace(tracesRef.current, cursor, activeCopperLayer);
+          const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
+          const trace = hitTraceAnyVisibleLayer(cursor);
           const via = hitVia(viasRef.current, cursor);
           const placement = hitPlacement(visiblePlacements, cursor);
           const r = wrapperRef.current?.getBoundingClientRect();
@@ -3022,7 +3166,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         // Bundle mode — pad clicks collect (with diff-pair partner assist);
         // free-space clicks with ≥2 pads route the shared centerline.
         if (toolMode === "bundle") {
-          if (!defaultNetClass) return;
+          const projection = workspace.projection;
+          if (!projection) return;
           const anchor = resolveAnchor(cursor);
           const collecting =
             bundleState.kind === "idle" ||
@@ -3041,32 +3186,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               );
               return;
             }
-            const netName = anchor.netId
-              ? (workspace.projection?.netNames[anchor.netId] ?? null)
-              : null;
-            const clearanceMm = Math.max(
-              defaultNetClass.clearanceMm,
-              workspace.projection?.board.designRules.clearance
-                .traceToTraceMm ?? 0,
-            );
             const toggleDefaults = {
               layer: activeCopperLayer,
               segmentMode: "manhattan-45" as const,
-              widthMm: defaultNetClass.traceWidthMm,
-              netClassId: defaultNetClass.id,
-              // +1 µm so lanes at default pitch clear the strict gate even
-              // with the ≤1 nm diagonal-offset quantization.
-              pitchNm: Math.round(
-                (defaultNetClass.traceWidthMm + clearanceMm + 0.001) *
-                  NM_PER_MM,
-              ),
             };
-            const pad: BundlePad = {
-              padId: anchor.padId,
-              netId: anchor.netId,
-              netName,
-              centerNm: pointMmToNm(anchor.pointMm),
-            };
+            const pad = bundlePadOf(
+              anchor.padId,
+              anchor.netId,
+              pointMmToNm(anchor.pointMm),
+            );
+            if (!pad) return;
             const alreadyIn =
               bundleState.kind === "bundling" &&
               bundleState.session.pads.some((p) => p.padId === pad.padId);
@@ -3088,12 +3217,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   pad: partner,
                   ...toggleDefaults,
                 });
-                if (defaultNetClass.diffPairGapMm !== undefined) {
+                const pairClass = netClassForNet(
+                  projection.board,
+                  projection.netNames,
+                  anchor.netId,
+                );
+                if (pairClass?.diffPairGapMm !== undefined) {
                   dispatchBundle({
                     kind: "set-pitch",
                     pitchNm: Math.round(
-                      (defaultNetClass.traceWidthMm +
-                        defaultNetClass.diffPairGapMm) *
+                      (pairClass.traceWidthMm + pairClass.diffPairGapMm) *
                         NM_PER_MM,
                     ),
                   });
@@ -3216,29 +3349,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
 
         // Route mode takes the click first.
         if (toolMode === "route") {
-          if (!defaultNetClass) return;
-          let anchor = resolveRouteAnchor(cursor);
-          // Same-net copper finish: when the click is neither on a pad nor a
-          // snapped copper object, look for a same-layer trace under the
-          // cursor so a route can terminate in a T-junction on its own net.
-          if (
-            routeState.kind === "routing" &&
-            !anchor.onPad &&
-            anchor.netId === null
-          ) {
-            const traceHit = hitTrace(
-              [...tracesRef.current, ...pendingRouteGeometry.traces],
-              cursor,
-              routeState.session.layer,
-            );
-            if (traceHit && traceHit.trace.netId !== null) {
-              anchor = {
-                pointMm: traceHit.closestMm,
-                netId: traceHit.trace.netId,
-                onPad: false,
-              };
-            }
-          }
+          const projection = workspace.projection;
+          if (!projection) return;
+          const anchor = resolveRouteAnchor(cursor);
           // Any manual route click implicitly dismisses a pending proposal
           // (except the auto-finish modifier click, which replaces it).
           if (autoFinishProposal) setAutoFinishProposal(null);
@@ -3254,43 +3367,20 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               Boolean(nativeEvt && (nativeEvt.ctrlKey || nativeEvt.metaKey)),
           });
           if (action === "start" && routeState.kind === "idle") {
-            // An explicit per-net assignment overrides the default class (and
-            // its trace width) for the new route session.
-            const board = workspace.projection?.board;
-            const assignedId = anchor.netId
-              ? board?.perNetClassAssignments?.[anchor.netId]
-              : undefined;
-            const sessionClass =
-              (assignedId &&
-                board?.netClasses.find((nc) => nc.id === assignedId)) ||
-              defaultNetClass;
-            // Pick the route layer. When a layer is focused (locked) it always
-            // wins; otherwise (Auto) follow the clicked pad/object's layer,
-            // falling back to the viewed side for through-hole / dangling
-            // anchors.
-            const startLayer = pickRouteStartLayer({
-              focusedLayer,
-              anchorLayer: anchor.layer,
-              viewSide: workspace.viewSide,
-            });
+            // Copper on one layer only decides the layer; a through-hole pad, a
+            // via and empty space leave it to the active layer.
+            const startLayer = anchor.layer ?? activeCopperLayer;
             // Start a new route session at the resolved anchor.
-            dispatchRoute({
-              kind: "start",
+            const start = routeStartEvent({
               anchorNm: pointMmToNm(anchor.pointMm),
               layer: startLayer,
-              segmentMode: "manhattan-45",
               netId: anchor.netId,
-              netClassId: sessionClass.id,
-              widthMm: sessionClass.traceWidthMm,
-              ...(anchor.padId !== undefined
-                ? { startPadId: anchor.padId }
-                : {}),
+              ...(anchor.padId !== undefined ? { padId: anchor.padId } : {}),
+              board: projection.board,
+              netNames: projection.netNames,
             });
-            // In Auto mode keep the persisted active layer in sync with what we
-            // just routed on, without engaging focus (stays in Auto).
-            if (focusedLayer === null && startLayer !== activeCopperLayer) {
-              void workspace.setActiveLayer(startLayer);
-            }
+            if (!start) return;
+            dispatchRoute(start);
             return;
           }
           // Routing — same-net pad click and double-click finish (dangling
@@ -3305,6 +3395,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               session,
               pointMmToNm(anchor.pointMm),
               detourAnchorsNm,
+              anchor.netId,
             );
             return;
           }
@@ -3398,7 +3489,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             zones: workspace.projection?.zones,
             keepouts: workspace.projection?.keepouts,
             cursorMm: cursor,
-            activeLayer: activeCopperLayer,
+            layers: shownCopperLayers,
           });
           if (candidates.length > 0) {
             const clientX =
@@ -3459,20 +3550,23 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         const current = selectionRef.current;
         const sf = selectionFilterRef.current;
         const traceHit =
-          sf.traces && isCopperLayerVisible(visibleLayers, activeCopperLayer)
+          sf.traces && copperLayerShown(activeCopperLayer)
             ? hitTrace(tracesRef.current, cursor, activeCopperLayer)
             : null;
-        if (traceHit) {
+        const selectTrace = (hit: TraceHit): void => {
           setDragSession(null);
           setSelection(
             shift
-              ? toggleTrace(current, traceHit.trace.id)
+              ? toggleTrace(current, hit.trace.id)
               : {
                   placementIds: new Set(),
-                  traceIds: new Set([traceHit.trace.id]),
+                  traceIds: new Set([hit.trace.id]),
                   viaIds: new Set(),
                 },
           );
+        };
+        if (traceHit) {
+          selectTrace(traceHit);
           return;
         }
         const viaHit =
@@ -3651,6 +3745,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           }
           return;
         }
+        // Nothing on the active layer or on top of it: a trace on another layer
+        // that is drawn here is what the user points at.
+        const otherTrace = sf.traces ? hitTraceAnyVisibleLayer(cursor) : null;
+        if (otherTrace) {
+          selectTrace(otherTrace);
+          return;
+        }
         // Polygon zones / keepouts — edge proximity only, so a marquee can
         // still start anywhere inside a pour (contract §12.3).
         const areaSelection = areaInteractions.trySelect(cursor, shift, current);
@@ -3758,7 +3859,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         }
         // Hover-highlight: resolve cursor → pad → net (only when not dragging).
         if (!dragSession) {
-          const pad = hitPad(visiblePlacements, cursor);
+          const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
           const netId = pad
             ? (padToNet.get(`${pad.placementId}|${pad.padNumber}`) ?? null)
             : null;
@@ -4130,6 +4231,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   void finishRoute(
                     routeState.session,
                     pointMmToNm(anchor.pointMm),
+                    [],
+                    anchor.netId,
                   );
                 },
               },
@@ -4158,14 +4261,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             ],
           });
         } else {
-          const traceHit = isCopperLayerVisible(
-            visibleLayers,
-            activeCopperLayer,
-          )
-            ? hitTrace(tracesRef.current, cursor, activeCopperLayer)
-            : null;
           const viaHit = viasVisible ? hitVia(viasRef.current, cursor) : null;
           const placementHit = hitPlacement(visiblePlacements, cursor);
+          // Same order as a left click: the active layer first, then what lies
+          // on top, then traces on the other visible layers.
+          const anyTraceHit = hitTraceAnyVisibleLayer(cursor);
+          const traceHit =
+            anyTraceHit?.trace.layer === activeCopperLayer ||
+            (!viaHit && !placementHit)
+              ? anyTraceHit
+              : null;
 
           if (traceHit) {
             if (!selection.traceIds.has(traceHit.trace.id)) {
@@ -4197,13 +4302,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   shortcut: "Del",
                   destructive: true,
                   onSelect: () => {
-                    void workspace.deleteTrace(traceHit.trace.id).then(() =>
-                      setSelection((prev) => ({
-                        placementIds: prev.placementIds,
-                        traceIds: new Set(),
-                        viaIds: prev.viaIds,
-                      })),
-                    );
+                    void deleteItems({ traceIds: new Set([traceHit.trace.id]) });
                   },
                 },
               ],
@@ -4226,13 +4325,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   shortcut: "Del",
                   destructive: true,
                   onSelect: () => {
-                    void workspace.deleteVia(viaHit.id).then(() =>
-                      setSelection((prev) => ({
-                        placementIds: prev.placementIds,
-                        traceIds: prev.traceIds,
-                        viaIds: new Set(),
-                      })),
-                    );
+                    void deleteItems({ viaIds: new Set([viaHit.id]) });
                   },
                 },
               ],
@@ -4281,26 +4374,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                       return;
                     }
                     void workspace.flipPlacement(placementHit.id);
-                  },
-                },
-                {
-                  kind: "separator",
-                  id: "sep-delete-placement",
-                },
-                {
-                  kind: "action",
-                  id: "delete-placement",
-                  label: "Delete placement",
-                  shortcut: "Del",
-                  destructive: true,
-                  onSelect: () => {
-                    void workspace.deletePlacement(placementHit.id).then(() =>
-                      setSelection((prev) => ({
-                        placementIds: new Set(),
-                        traceIds: prev.traceIds,
-                        viaIds: prev.viaIds,
-                      })),
-                    );
                   },
                 },
               ],
@@ -4402,12 +4475,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                 onSelect: () => {
                   const point = snapPoint(cursor);
                   const pointNm = pointMmToNm(point);
-                  const pad = hitPad(visiblePlacements, cursor);
-                  const trace = hitTrace(
-                    tracesRef.current,
-                    cursor,
-                    activeCopperLayer,
-                  );
+                  const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
+                  const trace = hitTraceAnyVisibleLayer(cursor);
                   const via = hitVia(viasRef.current, cursor);
                   const placement = hitPlacement(visiblePlacements, cursor);
                   const r = wrapperRef.current?.getBoundingClientRect();
@@ -4453,15 +4522,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   }, [
     activeCopperLayer,
     areaInteractions,
+    deleteItems,
     autoFinishEnabled,
     autoFinishProposal,
+    bundlePadOf,
     bundleState,
-    defaultNetClass,
     diffPairIndex,
     dragSession,
     eventToMm,
+    copperLayerShown,
     findNearestPadOnNet,
     finishRoute,
+    hitTraceAnyVisibleLayer,
+    shownCopperLayers,
     marquee,
     padToNet,
     pendingRouteGeometry,
@@ -4547,7 +4620,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       setMeasureShowDeltas(false);
     },
   });
-
   useEffect(() => {
     const onShiftKey = (event: KeyboardEvent): void => {
       if (
@@ -4652,7 +4724,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           return;
         }
         if (!zoneHoleParentRef.current) {
-          setZoneHoleNotice(ZONE_HOLE_NO_SUBJECT_NOTICE);
+          setToolNotice(ZONE_HOLE_NO_SUBJECT_NOTICE);
           return;
         }
         dispatchSketch({ kind: "cancel" });
@@ -4782,17 +4854,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         }
         if (matches(",") || matches(".")) {
           event.preventDefault();
-          const clearanceMm = Math.max(
-            defaultNetClass?.clearanceMm ?? 0,
-            workspace.projection?.board.designRules.clearance.traceToTraceMm ??
-              0,
-          );
           dispatchBundle({
             kind: "nudge-pitch",
             direction: matches(".") ? 1 : -1,
-            minPitchNm: Math.round(
-              (bundleState.session.widthMm + clearanceMm + 0.001) * NM_PER_MM,
-            ),
           });
           return;
         }
@@ -5030,17 +5094,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       }
       // Layer-switch hotkeys (no view flip — that's Shift+F):
       //   1 / PgUp → F.Cu, B / 2 / PgDn → B.Cu; T routes to Front while routing.
-      // Fire globally so the user can switch active copper layer outside route
-      // mode too. While idle these also engage the routing lock (focus) so the
-      // chosen layer wins over Auto; pressing the locked layer's key again
-      // clears the lock back to Auto. While routing, the key drives the
-      // smart-via layer switch (via setActiveCopperLayer) and leaves focus be.
-      const lockLayer = (target: PcbCopperLayerId) => {
-        if (routeState.kind !== "routing") {
-          setFocusedLayer((prev) => (prev === target ? null : target));
-        }
-        void setActiveCopperLayer(target);
-      };
+      // They work in every tool; while routing the switch places a via.
       if (
         !event.ctrlKey &&
         !event.metaKey &&
@@ -5049,7 +5103,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         (matches("1") || matches("PageUp") || matches("T"))
       ) {
         event.preventDefault();
-        lockLayer("F.Cu");
+        void setActiveCopperLayer("F.Cu");
         return;
       }
       if (
@@ -5060,7 +5114,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         (matches("2") || matches("PageDown") || matches("B"))
       ) {
         event.preventDefault();
-        lockLayer("B.Cu");
+        void setActiveCopperLayer("B.Cu");
         return;
       }
       // 3 / 4 → inner copper layers (only on 4-layer boards). Silently
@@ -5076,7 +5130,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         workspace.projection?.board.layerCount === 4
       ) {
         event.preventDefault();
-        lockLayer("In1.Cu");
+        void setActiveCopperLayer("In1.Cu");
         return;
       }
       if (
@@ -5088,7 +5142,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         workspace.projection?.board.layerCount === 4
       ) {
         event.preventDefault();
-        lockLayer("In2.Cu");
+        void setActiveCopperLayer("In2.Cu");
         return;
       }
       // Ratsnest toggle moved to Shift+B (B alone now selects Bottom Copper).
@@ -5165,42 +5219,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       }
       // Delete all selected primitives.
       if (matches("Delete") || matches("Backspace")) {
-        const placementIds = [...selection.placementIds];
-        const traceIds = [...selection.traceIds];
-        const viaIds = [...selection.viaIds];
-        const freeHoleIds = [...(selection.freeHoleIds ?? [])];
-        const freePadIds = [...(selection.freePadIds ?? [])];
-        const overlayTextIds = [...(selection.overlayTextIds ?? [])];
-        const zoneIds = [...(selection.zoneIds ?? [])];
-        const keepoutIds = [...(selection.keepoutIds ?? [])];
-        if (
-          placementIds.length === 0 &&
-          traceIds.length === 0 &&
-          viaIds.length === 0 &&
-          freeHoleIds.length === 0 &&
-          freePadIds.length === 0 &&
-          overlayTextIds.length === 0 &&
-          zoneIds.length === 0 &&
-          keepoutIds.length === 0
-        ) {
-          return;
-        }
+        if (isPcbSelectionEmpty(selection)) return;
         event.preventDefault();
-        const tasks: Array<Promise<unknown>> = [];
-        for (const id of placementIds)
-          tasks.push(workspace.deletePlacement(id));
-        for (const id of traceIds) tasks.push(workspace.deleteTrace(id));
-        for (const id of viaIds) tasks.push(workspace.deleteVia(id));
-        for (const id of freeHoleIds) tasks.push(workspace.deleteFreeHole(id));
-        for (const id of freePadIds) tasks.push(workspace.deleteFreePad(id));
-        for (const id of overlayTextIds)
-          tasks.push(workspace.deleteOverlayText(id));
-        // Board zones and locked rows are filtered inside the hook — the
-        // layers-panel toggle owns a board zone's lifecycle (contract §12.3).
-        tasks.push(areaInteractions.deleteSelected(selection));
-        void Promise.allSettled(tasks).then(() => {
-          setSelection(emptyPcbSelection());
-        });
+        void deleteItems(selection);
         return;
       }
     };
@@ -5210,12 +5231,12 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   }, [
     acceptAutoFinish,
     areaInteractions,
+    deleteItems,
     autoFinishEnabled,
     autoFinishProposal,
     bundleState,
     commitTuneProposal,
     cursorMm,
-    defaultNetClass,
     finishBundle,
     cycleWidth,
     handleToggleViewSide,
@@ -5532,7 +5553,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     };
   }, [routeGroup, routeLengthByNet, routeSessionNetId, workspace.projection]);
 
-  // Route HUD view-model (net, layer, width + source, via sizes, length, DRC).
+  // Route HUD view-model (net, layer, width + source, length, DRC).
   const routeHudModel = useMemo(() => {
     if (routeState.kind !== "routing") return null;
     const session = routeState.session;
@@ -5549,12 +5570,10 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       netClass,
       drcConflictCount: drcBlocking.length,
       drcWarningCount: drcViolations.length - drcBlocking.length,
-      autoFinishEnabled,
       detourActive: (routePreview?.detourAnchorsNm?.length ?? 0) > 0,
       lengthTarget: routeLengthTarget,
     });
   }, [
-    autoFinishEnabled,
     drcBlocking.length,
     drcViolations.length,
     routeLengthTarget,
@@ -5590,7 +5609,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   // Emit the live in-progress-trace conflict count only while routing; `null`
   // when idle so the status bar falls back to the full-board batch count.
   const onDrcCountChange = props.onDrcCountChange;
-  const routing = routeState.kind === "routing";
   useEffect(() => {
     onDrcCountChange?.(routing ? drcBlocking.length : null);
   }, [routing, drcBlocking.length, onDrcCountChange]);
@@ -5612,11 +5630,10 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     return () => onCursorChange?.(null);
   }, [onCursorChange]);
 
-  // Effective copper layer for the status-bar chip + layer tab strip.
   const onActiveLayerChange = props.onActiveLayerChange;
   useEffect(() => {
-    onActiveLayerChange?.(displayedCopperLayer);
-  }, [displayedCopperLayer, onActiveLayerChange]);
+    onActiveLayerChange?.(activeCopperLayer);
+  }, [activeCopperLayer, onActiveLayerChange]);
 
   // Status-bar hint + selection summary. Both derive from the tool mode and the
   // selection only — never from the cursor — so pointer moves never re-render
@@ -5633,7 +5650,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
 
   const statusHint = useMemo(() => {
     if (toolMode === "route") {
-      return routeSessionActive ? HINT_ROUTE_ACTIVE : HINT_ROUTE_IDLE;
+      return routeSessionActive
+        ? routeHintText({ autoFinish: autoFinishEnabled })
+        : HINT_ROUTE_IDLE;
     }
     if (toolMode === "measure") {
       return measureSessionActive ? HINT_MEASURE_ACTIVE : HINT_MEASURE_IDLE;
@@ -5641,11 +5660,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     if (toolMode === "boardShape") {
       return sketchSessionActive ? HINT_SKETCH_ACTIVE : HINT_SKETCH_IDLE;
     }
+    if (toolMode === "tune") return HINT_TUNE;
+    if (toolMode === "bundle") return HINT_BUNDLE;
+    if (sketchTargetFor(toolMode) !== null) return HINT_AREA;
+    if (toolMode !== "select") return HINT_PLACE;
     if (selectionCount === 1 && selectedPlacement) {
-      return `${selectedPlacement.reference} — drag to move · R rotate · F flip · Del delete`;
+      return `${selectedPlacement.reference} — drag to move · R rotate · F flip`;
     }
     return HINT_SELECT;
   }, [
+    autoFinishEnabled,
     measureSessionActive,
     routeSessionActive,
     selectedPlacement,
@@ -5739,7 +5763,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       heightMm={heightMm}
       valid={valid}
       currentOutline={workspace.projection?.board.outline ?? null}
-      outsideCount={outsideCount}
       onApplyOutline={(outline) => {
         void workspace
           .updateBoardOutline(outline)
@@ -5812,15 +5835,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
    */
   const handleSetActiveLayer = useCallback(
     (layer: PcbLayerId) => {
-      if (
-        layer === "F.Cu" ||
-        layer === "B.Cu" ||
-        layer === "In1.Cu" ||
-        layer === "In2.Cu"
-      ) {
-        setFocusedLayer((prev) => (prev === layer ? null : layer));
-        void setActiveCopperLayer(layer);
-      }
+      if (isCopperLayerId(layer)) void setActiveCopperLayer(layer);
     },
     [setActiveCopperLayer],
   );
@@ -6036,6 +6051,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   const inspectorSelection = useMemo((): PcbInspectorSelection => {
     const proj = workspace.projection;
     if (!proj) return null;
+    const traceId = [...selection.traceIds][0];
+    if (traceId) {
+      const trace = proj.traces.find((t) => t.id === traceId);
+      if (trace) return { kind: "trace", trace };
+    }
+    const viaId = [...selection.viaIds][0];
+    if (viaId) {
+      const via = proj.vias.find((v) => v.id === viaId);
+      if (via) return { kind: "via", via };
+    }
     const holeId = [...(selection.freeHoleIds ?? [])][0];
     if (holeId) {
       const hole = proj.freeHoles.find((h) => h.id === holeId);
@@ -6102,8 +6127,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       className="relative h-full w-full bg-surface-canvas-well"
       style={canvasCursor ? { cursor: canvasCursor } : undefined}
     >
-      {unresolvedFootprints.length > 0 ? (
-        <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-3">
+      <PcbCanvasNotices>
+        {unresolvedFootprints.length > 0 ? (
           <div className="pointer-events-auto w-full max-w-[640px]">
             <UnresolvedFootprintBanner
               items={unresolvedFootprints}
@@ -6111,8 +6136,70 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               onFixFootprint={props.onFixFootprint}
             />
           </div>
-        </div>
-      ) : null}
+        ) : null}
+        {workspaceErrorVisible && workspace.error ? (
+          <PcbCanvasNotice
+            tone="danger"
+            actions={[
+              {
+                label: "Dismiss",
+                onClick: () => setWorkspaceErrorVisible(false),
+              },
+            ]}
+          >
+            {workspace.error}
+          </PcbCanvasNotice>
+        ) : null}
+        {toolMode === "route" && !previewActive ? (
+          <RouteNotices
+            blockedConflictCount={blockedConflictCount}
+            allowDrcViolations={allowDrcViolations}
+            onToggleAllowDrcViolations={toggleAllowDrcViolations}
+            autoFinishProposal={
+              autoFinishProposal
+                ? {
+                    lengthMm: routeLengthMm(autoFinishProposal.pathNm),
+                    targetName: autoFinishProposal.targetName,
+                  }
+                : null
+            }
+            onAcceptAutoFinish={acceptAutoFinish}
+            onDismissAutoFinish={() => setAutoFinishProposal(null)}
+            autoFinishNotice={autoFinishNotice}
+            routeNotice={routeNotice}
+          />
+        ) : null}
+        {toolMode === "tune" && tuneNotice ? (
+          <PcbCanvasNotice
+            tone="danger"
+            actions={
+              allowDrcViolations
+                ? undefined
+                : [
+                    {
+                      label: "allow violations",
+                      onClick: toggleAllowDrcViolations,
+                    },
+                  ]
+            }
+          >
+            {tuneNotice}
+          </PcbCanvasNotice>
+        ) : null}
+        {toolMode === "bundle" && bundleBlocked ? (
+          <PcbCanvasNotice tone="danger">{bundleBlocked}</PcbCanvasNotice>
+        ) : null}
+        {isAreaTool(toolMode) && areaTools.error ? (
+          <PcbCanvasNotice tone="danger" testId="area-tool-error">
+            {areaTools.error}
+          </PcbCanvasNotice>
+        ) : null}
+        {toolNotice ? (
+          <PcbCanvasNotice tone="danger" testId="pcb-tool-notice">
+            {toolNotice}
+          </PcbCanvasNotice>
+        ) : null}
+      </PcbCanvasNotices>
       {workspace.projection ? (
         <EdaCanvas
           themeMode={themeMode}
@@ -6153,7 +6240,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             highlightedNetId={workspace.highlightedNetId}
             ratsnestVisible={workspace.ratsnestVisible}
             viewSide={workspace.viewSide}
-            displayMode={workspace.displayMode}
+            visualState={visualState}
             routeGuide={sceneRouteGuide}
             routeGuides={sceneRouteGuides}
             routePreview={sceneRoutePreview}
@@ -6168,13 +6255,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             bundlePadsMm={sceneBundlePads}
             previewBasePlacements={proposedEffective}
             previewFromMarkers={placePreviewFromMarkers}
-            routeFocusActive={routeState.kind === "routing"}
-            routeFocusLayer={
-              routeState.kind === "routing"
-                ? routeState.session.layer
-                : activeCopperLayer
-            }
-            focusedLayer={focusedLayer}
             areaDragOverride={areaInteractions.areaDragOverride}
             areaVertexHandles={
               areaInteractions.vertexHandlePoints.length > 0
@@ -6238,8 +6318,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         <CanvasZoomCluster
           onZoomIn={() => cameraControlsRef.current?.zoomIn()}
           onZoomOut={() => cameraControlsRef.current?.zoomOut()}
-          onFit={() => cameraControlsRef.current?.fit()}
         />
+      ) : null}
+      {outsideCount > 0 && toolMode === "select" ? (
+        <button
+          type="button"
+          data-testid="pcb-outside-note"
+          onClick={() => cameraControlsRef.current?.fitAll()}
+          onPointerDown={(event) => event.stopPropagation()}
+          className="absolute bottom-2 left-2 z-10 rounded-control border border-border bg-surface-raised/95 px-2 py-1 text-[11px] text-text-secondary shadow-lg transition-colors hover:text-text-strong"
+        >
+          {outsideCount} {outsideCount === 1 ? "item" : "items"} outside the
+          board · Show
+        </button>
       ) : null}
       {workspace.projection && selectionFilterPanelOpen ? (
         <PcbSelectionFilter
@@ -6317,7 +6408,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               }
               drcPanelOpen={drcPanelOpen}
               onToggleDrcPanel={toggleDrcPanel}
-              drcErrorCount={drcErrorCount}
+              drcSummary={drcSummary}
               drcRunning={drcRunning}
               netIdentityScope={props.commandScope}
               netIdentityDesignId={props.designId}
@@ -6509,25 +6600,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               ) : null}
             </>
           ) : null}
-          {/* General overlays — NOT gated on autoLayoutEnabled: the route HUD
-              and command-rejection toast must work without any cloud config
-              (an earlier nesting inside the auto-layout fragment hid them). */}
-          {workspaceErrorVisible && workspace.error ? (
-            <div
-              role="alert"
-              className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-control border border-status-danger bg-status-danger-soft px-3 py-1.5 text-[11px] text-status-danger shadow-lg"
-            >
-              {workspace.error}
-              <button
-                type="button"
-                aria-label="Dismiss error"
-                className="rounded-control px-1 hover:bg-status-danger-soft"
-                onClick={() => setWorkspaceErrorVisible(false)}
-              >
-                ×
-              </button>
-            </div>
-          ) : null}
         </>
       ) : null}
 
@@ -6593,13 +6665,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           <span
             aria-hidden
             className="inline-block h-2 w-2 rounded-full"
-            style={{ backgroundColor: copperLayerColor(displayedCopperLayer) }}
+            style={{ backgroundColor: copperLayerColor(activeCopperLayer) }}
           />
-          {displayedCopperLayer === "F.Cu"
+          {activeCopperLayer === "F.Cu"
             ? "Top"
-            : displayedCopperLayer === "In1.Cu"
+            : activeCopperLayer === "In1.Cu"
               ? "Mid 1"
-              : displayedCopperLayer === "In2.Cu"
+              : activeCopperLayer === "In2.Cu"
                 ? "Mid 2"
                 : "Bottom"}
         </div>
@@ -6610,6 +6682,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             const v = drcReport?.violations.find((x) => x.id === drcHoveredId);
             if (!v) return null;
             const sev = DRC_SEVERITY[v.severity];
+            const others =
+              (drcHitMarkers.find((m) => m.id === v.id)?.count ?? 1) - 1;
             return (
               <div
                 className="pointer-events-none fixed z-40 max-w-[280px] rounded-float border border-border bg-surface-raised/95 px-2.5 py-1.5 text-[11px] text-text-strong shadow-lg backdrop-blur"
@@ -6645,6 +6719,11 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                 <div className="mt-1 text-[10px] leading-snug text-text-tertiary">
                   {v.message}
                 </div>
+                {others > 0 ? (
+                  <div className="mt-1 text-[10px] text-text-secondary">
+                    {others} more on this part
+                  </div>
+                ) : null}
               </div>
             );
           })()
@@ -6658,52 +6737,12 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           cursorClientPx={cursorClientPx}
         />
       ) : null}
-      {toolMode === "zone" ||
-      toolMode === "keepout" ||
-      toolMode === "zoneHole" ? (
-        <AreaToolOptionsBar
-          target={toolMode}
-          cutoutMode={toolMode === "zoneHole"}
-          canCutout={selectedPolygonZone !== null}
-          onToggleCutout={() => {
-            dispatchSketch({ kind: "cancel" });
-            if (toolMode === "zoneHole") {
-              setToolMode("zone");
-              return;
-            }
-            if (!selectedPolygonZone) {
-              setZoneHoleNotice(ZONE_HOLE_NO_SUBJECT_NOTICE);
-              return;
-            }
-            setToolMode("zoneHole");
-          }}
-          zoneOptions={areaTools.zoneOptions}
-          onZoneChange={areaTools.setZoneOptions}
-          keepoutOptions={areaTools.keepoutOptions}
-          onKeepoutChange={areaTools.setKeepoutOptions}
-          layerCount={workspace.projection?.board.layerCount ?? 2}
-          nets={workspace.nets}
-          error={areaTools.error}
-        />
-      ) : null}
-      {zoneHoleNotice ? (
-        <div
-          data-testid="pcb-tool-notice"
-          className="absolute left-1/2 top-3 z-30 -translate-x-1/2 rounded-control border border-border bg-surface-raised/95 px-2.5 py-1.5 text-[11px] text-status-warning shadow-lg backdrop-blur"
-        >
-          <span role="alert">{zoneHoleNotice}</span>
-        </div>
-      ) : null}
-
       {workspace.projection && props.layersPanelTarget
         ? createPortal(
             <PcbLayersPanel
               headerTarget={props.layersHeaderTarget ?? null}
-              activeLayer={focusedLayer}
-              lockedVisibleLayer={displayedCopperLayer}
-              routingLayer={
-                routeState.kind === "routing" ? routeState.session.layer : null
-              }
+              activeLayer={activeCopperLayer}
+              routingLayer={routingLayer}
               onSetActiveLayer={handleSetActiveLayer}
               visibleLayers={workspace.projection.board.visibleLayers}
               onSetVisibleLayers={(layers) =>
@@ -6761,8 +6800,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               onSelectLayerPreset={(preset) => {
                 if (preset === "custom") return;
                 // Resolve the preset spec, then apply via workspace methods
-                // so the projection refresh + focusedLayer state update both
-                // run. The view-side portion lands through the store (the
+                // so the projection refreshes. The view-side portion lands
+                // through the store (the
                 // store dispatches `pcb_set_view_state` debounced).
                 const spec = PCB_LAYER_PRESETS.find((p) => p.id === preset);
                 if (!spec) return;
@@ -6770,16 +6809,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   // Active layer FIRST so the backend's auto-pin into
                   // visibleLayers uses the new active layer (avoids
                   // force-adding the old activeLayer to the new preset's set).
-                  if (spec.activeLayer) {
-                    if (
-                      spec.activeLayer === "F.Cu" ||
-                      spec.activeLayer === "B.Cu" ||
-                      spec.activeLayer === "In1.Cu" ||
-                      spec.activeLayer === "In2.Cu"
-                    ) {
-                      setFocusedLayer(spec.activeLayer);
-                      await setActiveCopperLayer(spec.activeLayer);
-                    }
+                  if (spec.activeLayer && isCopperLayerId(spec.activeLayer)) {
+                    await setActiveCopperLayer(spec.activeLayer);
                   }
                   await workspace.setVisibleLayers(spec.visibleLayers);
                   // viewSide + layerPreset live in the view state (durable
@@ -6801,152 +6832,112 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                 if (next.activeLayer) {
                   void workspace.setActiveLayer(next.activeLayer);
                 }
-                // Solo also bumps focus to the soloed layer when activatable
-                // so the active-layer pill + tool routing target follow.
-                if (
-                  isActivatable &&
-                  (layer === "F.Cu" ||
-                    layer === "B.Cu" ||
-                    layer === "In1.Cu" ||
-                    layer === "In2.Cu")
-                ) {
-                  setFocusedLayer(layer);
-                }
               }}
             />,
             props.layersPanelTarget,
           )
         : null}
-      {/* Contextual 28px parameter row. Renders nothing while no tool is
-          active so the slot collapses to zero height. */}
+      {/* The tool row: one row in every tool, so the canvas keeps its size. */}
       {workspace.projection && props.paramRowTarget
         ? createPortal(
-            toolMode === "route" && !previewActive ? (
-              <>
-                <PcbRouteParamRow
-                  segmentMode={
-                    routeState.kind === "routing"
-                      ? routeState.session.segmentMode
-                      : "manhattan-45"
+            previewActive ? (
+              <PlainToolRow
+                tool="Preview"
+                prompt="Accept or reject the proposed layout"
+              />
+            ) : toolMode === "route" ? (
+              <PcbRouteParamRow
+                segmentMode={
+                  routeState.kind === "routing"
+                    ? routeState.session.segmentMode
+                    : "manhattan-45"
+                }
+                onToggleSegmentMode={() => {
+                  if (routeState.kind === "routing") {
+                    dispatchRoute({
+                      kind: "set-mode",
+                      mode:
+                        routeState.session.segmentMode === "manhattan-90"
+                          ? "manhattan-45"
+                          : "manhattan-90",
+                    });
                   }
-                  onToggleSegmentMode={() => {
-                    if (routeState.kind === "routing") {
-                      dispatchRoute({
-                        kind: "set-mode",
-                        mode:
-                          routeState.session.segmentMode === "manhattan-90"
-                            ? "manhattan-45"
-                            : "manhattan-90",
-                      });
+                }}
+                posture={
+                  routeState.kind === "routing"
+                    ? routeState.session.posture
+                    : "auto"
+                }
+                onCyclePosture={() => dispatchRoute({ kind: "cycle-posture" })}
+                activeWidthMm={
+                  routeState.kind === "routing"
+                    ? routeState.session.widthMm
+                    : (defaultNetClass?.traceWidthMm ?? 0.25)
+                }
+                tracePresets={tracePresets}
+                onPickWidth={(w) => void setSessionWidth(w, "preset")}
+                layerCount={workspace.projection?.board.layerCount ?? 2}
+                routeSessionActive={routeState.kind === "routing"}
+                viaDiameterMm={
+                  routeState.kind === "routing" &&
+                  routeState.session.viaDiameterMmOverride !== undefined
+                    ? routeState.session.viaDiameterMmOverride
+                    : (routeNetClass?.viaDiameterMm ?? 0.6)
+                }
+                viaDrillMm={
+                  routeState.kind === "routing" &&
+                  routeState.session.viaDrillMmOverride !== undefined
+                    ? routeState.session.viaDrillMmOverride
+                    : (routeNetClass?.viaDrillMm ?? 0.3)
+                }
+                viaDiameterDefaultMm={routeNetClass?.viaDiameterMm ?? 0.6}
+                viaDrillDefaultMm={routeNetClass?.viaDrillMm ?? 0.3}
+                viaDiameterPresets={VIA_DIAMETER_PRESETS_MM}
+                viaDrillPresets={VIA_DRILL_PRESETS_MM}
+                onPickViaDiameter={(mm) =>
+                  dispatchRoute({
+                    kind: "set-via-diameter",
+                    diameterMmOverride: mm,
+                  })
+                }
+                onPickViaDrill={(mm) =>
+                  dispatchRoute({
+                    kind: "set-via-drill",
+                    drillMmOverride: mm,
+                  })
+                }
+                onPickViaPreset={(preset) => {
+                  dispatchRoute({
+                    kind: "set-via-diameter",
+                    diameterMmOverride: preset.diameterMm,
+                  });
+                  dispatchRoute({
+                    kind: "set-via-drill",
+                    drillMmOverride: preset.drillMm,
+                  });
+                }}
+                layer={activeCopperLayer}
+                layerColor={copperLayerColor(activeCopperLayer)}
+                status={
+                  <RouteHudStatus
+                    model={routeHudModel}
+                    widthInputOpen={widthInputOpen}
+                    onOpenWidthInput={() => setWidthInputOpen(true)}
+                    onWidthInputSubmit={(w) =>
+                      void setSessionWidth(w, "manual")
                     }
-                  }}
-                  posture={
-                    routeState.kind === "routing"
-                      ? routeState.session.posture
-                      : "auto"
-                  }
-                  onCyclePosture={() => dispatchRoute({ kind: "cycle-posture" })}
-                  activeWidthMm={
-                    routeState.kind === "routing"
-                      ? routeState.session.widthMm
-                      : (defaultNetClass?.traceWidthMm ?? 0.25)
-                  }
-                  tracePresets={tracePresets}
-                  onPickWidth={(w) => void setSessionWidth(w, "preset")}
-                  layerCount={workspace.projection?.board.layerCount ?? 2}
-                  routeSessionActive={routeState.kind === "routing"}
-                  viaDiameterMm={
-                    routeState.kind === "routing" &&
-                    routeState.session.viaDiameterMmOverride !== undefined
-                      ? routeState.session.viaDiameterMmOverride
-                      : (defaultNetClass?.viaDiameterMm ?? 0.6)
-                  }
-                  viaDrillMm={
-                    routeState.kind === "routing" &&
-                    routeState.session.viaDrillMmOverride !== undefined
-                      ? routeState.session.viaDrillMmOverride
-                      : (defaultNetClass?.viaDrillMm ?? 0.3)
-                  }
-                  viaDiameterDefaultMm={defaultNetClass?.viaDiameterMm ?? 0.6}
-                  viaDrillDefaultMm={defaultNetClass?.viaDrillMm ?? 0.3}
-                  viaDiameterPresets={VIA_DIAMETER_PRESETS_MM}
-                  viaDrillPresets={VIA_DRILL_PRESETS_MM}
-                  onPickViaDiameter={(mm) =>
-                    dispatchRoute({
-                      kind: "set-via-diameter",
-                      diameterMmOverride: mm,
-                    })
-                  }
-                  onPickViaDrill={(mm) =>
-                    dispatchRoute({
-                      kind: "set-via-drill",
-                      drillMmOverride: mm,
-                    })
-                  }
-                  onPickViaPreset={(preset) => {
-                    dispatchRoute({
-                      kind: "set-via-diameter",
-                      diameterMmOverride: preset.diameterMm,
-                    });
-                    dispatchRoute({
-                      kind: "set-via-drill",
-                      drillMmOverride: preset.drillMm,
-                    });
-                  }}
-                  layer={displayedCopperLayer}
-                  layerColor={copperLayerColor(displayedCopperLayer)}
-                  netClassName={routeHudModel?.netClassName ?? null}
-                  status={
-                    <RouteHudStatus
-                      model={routeHudModel}
-                      widthInputOpen={widthInputOpen}
-                      onOpenWidthInput={() => setWidthInputOpen(true)}
-                      onWidthInputSubmit={(w) =>
-                        void setSessionWidth(w, "manual")
-                      }
-                      onWidthInputClose={(restoreFocus) => {
-                        setWidthInputOpen(false);
-                        if (restoreFocus)
-                          wrapperRef.current?.focus({ preventScroll: true });
-                      }}
-                      onResetWidthToNetClass={resetSessionWidthToNetClass}
-                    />
-                  }
-                />
-                <RouteHudRows
-                  model={routeHudModel}
-                  blockedConflictCount={blockedConflictCount}
-                  allowDrcViolations={allowDrcViolations}
-                  onToggleAllowDrcViolations={() => {
-                    // The focused banner button disappears; keep its gesture
-                    // in the canvas scope instead of abandoning it on blur.
-                    wrapperRef.current?.focus({ preventScroll: true });
-                    setAllowDrcViolations((prev) => !prev);
-                    setBlockedConflictCount(null);
-                  }}
-                  autoFinishProposal={
-                    autoFinishProposal
-                      ? {
-                          lengthMm: routeLengthMm(autoFinishProposal.pathNm),
-                          targetName: autoFinishProposal.targetName,
-                        }
-                      : null
-                  }
-                  onAcceptAutoFinish={acceptAutoFinish}
-                  onDismissAutoFinish={() => setAutoFinishProposal(null)}
-                  autoFinishNotice={autoFinishNotice}
-                  routeNotice={routeNotice}
-                />
-              </>
-            ) : toolMode === "tune" && !previewActive ? (
+                    onWidthInputClose={(restoreFocus) => {
+                      setWidthInputOpen(false);
+                      if (restoreFocus)
+                        wrapperRef.current?.focus({ preventScroll: true });
+                    }}
+                    onResetWidthToNetClass={resetSessionWidthToNetClass}
+                  />
+                }
+              />
+            ) : toolMode === "tune" ? (
               <TuneHud
                 model={tuneHudModel}
-                notice={tuneNotice}
-                allowDrcViolations={allowDrcViolations}
-                onToggleAllowDrcViolations={() => {
-                  wrapperRef.current?.focus({ preventScroll: true });
-                  setAllowDrcViolations((prev) => !prev);
-                }}
                 targetInputOpen={tuneTargetInputOpen}
                 onOpenTargetInput={() => setTuneTargetInputOpen(true)}
                 onTargetInputSubmit={(t) =>
@@ -6960,16 +6951,42 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                   })
                 }
               />
-            ) : toolMode === "bundle" && !previewActive ? (
-              <BundleHud model={bundleHudModel} notice={bundleBlocked} />
-            ) : null,
+            ) : toolMode === "bundle" ? (
+              <BundleHud model={bundleHudModel} />
+            ) : isAreaTool(toolMode) ? (
+              <AreaToolOptionsBar
+                target={toolMode}
+                cutoutMode={toolMode === "zoneHole"}
+                canCutout={selectedPolygonZone !== null}
+                onToggleCutout={() => {
+                  dispatchSketch({ kind: "cancel" });
+                  if (toolMode === "zoneHole") {
+                    setToolMode("zone");
+                    return;
+                  }
+                  if (!selectedPolygonZone) {
+                    setToolNotice(ZONE_HOLE_NO_SUBJECT_NOTICE);
+                    return;
+                  }
+                  setToolMode("zoneHole");
+                }}
+                zoneOptions={areaTools.zoneOptions}
+                onZoneChange={areaTools.setZoneOptions}
+                keepoutOptions={areaTools.keepoutOptions}
+                onKeepoutChange={areaTools.setKeepoutOptions}
+                layerCount={workspace.projection.board.layerCount}
+                nets={workspace.nets}
+              />
+            ) : (
+              <PlainToolRow {...PLAIN_TOOL_ROW[toolMode]} />
+            ),
             props.paramRowTarget,
           )
         : null}
       {workspace.projection && props.layerStripTarget
         ? createPortal(
             <PcbLayerTabStrip
-              activeLayer={displayedCopperLayer}
+              activeLayer={activeCopperLayer}
               onSetActiveLayer={handleSetActiveLayer}
               layerCount={workspace.projection.board.layerCount}
               viewSide={workspace.viewSide}
@@ -6986,45 +7003,29 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               boardPanel={boardPanelElement}
               inspectorSelection={inspectorSelection}
               partValues={props.partValues ?? EMPTY_PART_VALUES}
+              onUpdateTrace={workspace.updateTrace}
+              onDeleteTrace={(id) => deleteItems({ traceIds: new Set([id]) })}
+              onUpdateVia={workspace.updateVia}
+              onDeleteVia={(id) => deleteItems({ viaIds: new Set([id]) })}
               onUpdateFreeHole={(id, patch) =>
                 workspace.updateFreeHole(id, patch)
               }
-              onDeleteFreeHole={(id) =>
-                workspace
-                  .deleteFreeHole(id)
-                  .then(() => setSelection(emptyPcbSelection()))
-              }
+              onDeleteFreeHole={(id) => deleteItems({ freeHoleIds: new Set([id]) })}
               onUpdateFreePad={(id, patch) => workspace.updateFreePad(id, patch)}
-              onDeleteFreePad={(id) =>
-                workspace
-                  .deleteFreePad(id)
-                  .then(() => setSelection(emptyPcbSelection()))
-              }
+              onDeleteFreePad={(id) => deleteItems({ freePadIds: new Set([id]) })}
               onUpdateOverlayText={(id, patch) =>
                 workspace.updateOverlayText(id, patch)
               }
-              onDeleteOverlayText={(id) =>
-                workspace
-                  .deleteOverlayText(id)
-                  .then(() => setSelection(emptyPcbSelection()))
-              }
+              onDeleteOverlayText={(id) => deleteItems({ overlayTextIds: new Set([id]) })}
               nets={workspace.nets}
               onUpdateZone={(id, patch) =>
                 workspace.updateZone(id, patch).then(() => undefined)
               }
-              onDeleteZone={(id) =>
-                workspace
-                  .deleteZone(id)
-                  .then(() => setSelection(emptyPcbSelection()))
-              }
+              onDeleteZone={(id) => deleteItems({ zoneIds: new Set([id]) })}
               onUpdateKeepout={(id, patch) =>
                 workspace.updateKeepout(id, patch).then(() => undefined)
               }
-              onDeleteKeepout={(id) =>
-                workspace
-                  .deleteKeepout(id)
-                  .then(() => setSelection(emptyPcbSelection()))
-              }
+              onDeleteKeepout={(id) => deleteItems({ keepoutIds: new Set([id]) })}
             />,
             props.propertiesTarget,
           )

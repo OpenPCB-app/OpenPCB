@@ -21,4 +21,20 @@ describe("dispatchFailureMessage", () => {
       }),
     ).toBe("Via rejected (REVISION_CONFLICT)");
   });
+
+  test("a copper refusal names what is wrong instead of a rule code", () => {
+    expect(
+      dispatchFailureMessage("Trace", {
+        ok: false,
+        code: "PCB_COPPER_ILLEGAL",
+        detail: "2 DRC violation(s): TRACE_WIDTH_MIN (0.05/0.2), …",
+        violations: [
+          { message: "Trace 0.050 mm is narrower than the 0.200 mm minimum" },
+        ] as never,
+        refusedCount: 2,
+      }),
+    ).toBe(
+      "Trace not changed: Trace 0.050 mm is narrower than the 0.200 mm minimum (and 1 more)",
+    );
+  });
 });

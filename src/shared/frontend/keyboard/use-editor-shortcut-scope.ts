@@ -57,9 +57,15 @@ function subscribeScope(
       return;
     }
     // Portal removal restores focus during layout cleanup after a null focusout.
+    const left = event.target as Node;
     queueMicrotask(() => {
-      if (active && !ownsFocus(root, document.activeElement, ownerId))
-        abandon();
+      if (!active || ownsFocus(root, document.activeElement, ownerId))
+        return;
+      // A picked menu item unmounts with the focus still on it. Nobody left the
+      // editor, so the canvas takes the focus and the tool just picked stays on.
+      if (!left.isConnected && document.activeElement === document.body)
+        root.focus({ preventScroll: true });
+      else abandon();
     });
   };
   const returnFocus = (event: MouseEvent) => {

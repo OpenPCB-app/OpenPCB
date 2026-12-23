@@ -14,6 +14,7 @@ import {
   RENDER_ORDER,
   effectiveRenderOrder,
 } from "../../../../../shared/frontend/canvas/layers";
+import { OTHER_NET_OPACITY } from "../pcb-visual-state";
 
 const NM_TO_MM = 1 / 1_000_000;
 
@@ -27,8 +28,6 @@ interface TraceLayerProps {
   layer: PcbCopperLayerId;
   /** Opacity applied to bright traces on this layer. */
   inactiveOpacity?: number;
-  /** Opacity applied to non-highlighted traces when net scoping is active. */
-  dimOpacity?: number;
   /**
    * Pre-mirror X coordinates in the geometry. Use when the parent group does
    * NOT apply a negative-X scale (LineSegments2 does not render correctly
@@ -69,7 +68,6 @@ export function TraceLayer({
   selectedTraceIds,
   layer,
   inactiveOpacity = 1,
-  dimOpacity = 0.18,
   mirror = false,
   viewSide = "top",
   netClassColors,
@@ -234,7 +232,7 @@ export function TraceLayer({
           positions={b.positions}
           widthMm={b.widthMm}
           color={baseColor}
-          opacity={dimOpacity}
+          opacity={OTHER_NET_OPACITY * brightOpacity}
           renderOrder={renderOrder}
         />
       ))}

@@ -195,9 +195,8 @@ function PcbExportDialogFull({
 
         <section className="space-y-3 px-4 py-4 text-sm text-text">
           <p className="text-xs text-text-tertiary">
-            Bundle contents: Gerber X2 per copper / mask / paste / silk layer +
-            Edge.Cuts + Excellon drill file. Optional BOM and pick-and-place
-            CSVs. Output is a ZIP ready for JLCPCB / PCBWay upload.
+            One ZIP with Gerber X2 files for every layer, the board outline and
+            an Excellon drill file. Check it in a Gerber viewer before you order.
           </p>
 
           {drcGate.state === "running" ? (
@@ -212,13 +211,17 @@ function PcbExportDialogFull({
             </p>
           ) : null}
           {drcGate.state === "ok" && drcGate.errors === 0 ? (
-            <p className="rounded-control border border-status-success bg-status-success-soft px-3 py-2 text-xs text-status-success">
-              DRC passed
-              {drcGate.warnings > 0
-                ? ` with ${drcGate.warnings} warning(s)`
-                : " — no errors"}
-              .
-            </p>
+            drcGate.warnings > 0 ? (
+              <p className="rounded-control border border-status-warning bg-status-warning-soft px-3 py-2 text-xs text-status-warning">
+                DRC found no errors but {drcGate.warnings}{" "}
+                {drcGate.warnings === 1 ? "warning" : "warnings"}. Look at{" "}
+                {drcGate.warnings === 1 ? "it" : "them"} in the DRC panel first.
+              </p>
+            ) : (
+              <p className="rounded-control border border-status-success bg-status-success-soft px-3 py-2 text-xs text-status-success">
+                DRC found no errors or warnings.
+              </p>
+            )
           ) : null}
           {drcGate.state === "ok" && drcGate.errors > 0 ? (
             <div className="rounded-control border border-status-danger bg-status-danger-soft px-3 py-2 text-xs text-status-danger">

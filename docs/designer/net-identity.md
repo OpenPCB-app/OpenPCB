@@ -242,8 +242,11 @@ retirement history are not changed by repair replay.
 
 ## Repair interface and observation
 
-The DRC view shows identity status, exact unresolved sources, enabled and disabled copper counts,
-inert rule references, candidates and successors. A suggestion is actionable only when its target
+The DRC view carries one line for net references. In order, it is a quiet line below the
+findings; when copper or a rule names a net that is gone, it moves above them and says what is
+affected; a failed read or an unseen net change opens it. Opened, it shows identity status, exact
+unresolved sources, enabled and disabled copper counts, inert rule references, candidates and
+successors. A suggestion is actionable only when its target
 is an active persistent ID in the current PCB projection. Manual selection also uses IDs. A
 non-null source ID remains authoritative; a null source retains its exact nonblank name hint.
 
@@ -260,7 +263,7 @@ Existing workspace history refresh remains best-effort: a history-only read fail
 Undo/Redo without making the identity panel's refresh fail. The canvas may issue an additional
 PCB read when its existing refresh token advances.
 
-Activity and unread counts are scoped to the coordinator's backend and design. Opening the panel
+Activity and unread counts are scoped to the coordinator's backend and design. Opening the section
 marks that scope's activity read; the toolbar's net-change badge is separate from DRC severity.
 Changing the design/backend or unmounting the panel invalidates pending observations and prevents
 a delayed restore-conflict confirmation from issuing a second write to the old target. An already
