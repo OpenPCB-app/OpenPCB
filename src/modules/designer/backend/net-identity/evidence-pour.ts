@@ -79,8 +79,7 @@ function pourItems(input: LegacyContactEvidenceInput, graph: DirectEvidenceGraph
   };
   const records = boardCopperRecords(copper);
   records.pads = records.pads.map((pad) => pad.exactShape && !pad.declaredLayerInvalid ? pad : { ...pad, netId: null });
-  const fills = buildBoardPourFills(copper, { outline: board.outline, designRules: board.designRules,
-    cutouts: board.cutouts ?? [], freeHoles: input.freeHoles, pours }, records);
+  const fills = buildBoardPourFills(copper, { board, freeHoles: input.freeHoles, pours }, records);
   const retained = new Set(graph.items.map((item) => item.key));
   return { items: fills.flatMap((pour, pourIndex) => pour.result.status === "failed" ? [] :
     pour.result.islands.map((island, index) => pourCopperItem({ ...pour, pourIndex, index, rings: island.rings,

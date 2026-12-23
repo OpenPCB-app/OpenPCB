@@ -1,5 +1,5 @@
 {
-  "sha256": "ea2fdbfad1e0f63a8cb787759113247a0705f743fbc478eb97ee65399c7d92c6",
+  "sha256": "ad1b4dca83e56df4103be7fc1770b05a91b4d6387f07db43a3d0d4dc500284c0",
   "data": {
     "formatVersion": 2,
     "scope": "Canonical AgentKit desktop contracts; pure native domain and separate MCP store; no inference or packaged qualification",
@@ -1275,9 +1275,6 @@
               },
               "includePickAndPlace": {
                 "type": "boolean"
-              },
-              "includeInnerLayers": {
-                "type": "boolean"
               }
             }
           }
@@ -1855,9 +1852,6 @@
                 "type": "boolean"
               },
               "includePickAndPlace": {
-                "type": "boolean"
-              },
-              "includeInnerLayers": {
                 "type": "boolean"
               }
             }
@@ -3658,7 +3652,7 @@
         "type": "table",
         "name": "designer_drc_results",
         "tbl_name": "designer_drc_results",
-        "sql": "CREATE TABLE designer_drc_results (\n  design_id text primary key references designer_design_heads(id) on delete cascade,\n  ran_at_revision integer not null,\n  ran_at text not null,\n  error_count integer not null,\n  warning_count integer not null,\n  info_count integer not null,\n  violations_json text not null,\n  options_json text not null default '{}',\n  created_at text not null,\n  updated_at text not null\n)"
+        "sql": "CREATE TABLE designer_drc_results (\n  design_id text primary key references designer_design_heads(id) on delete cascade,\n  ran_at_revision integer not null,\n  ran_at text not null,\n  error_count integer not null,\n  warning_count integer not null,\n  info_count integer not null,\n  violations_json text not null,\n  options_json text not null default '{}',\n  created_at text not null,\n  updated_at text not null\n, provenance_json text)"
       },
       {
         "type": "table",
@@ -3965,6 +3959,10 @@
       {
         "module_id": "designer",
         "migration_name": "0022_net_identity.sql"
+      },
+      {
+        "module_id": "designer",
+        "migration_name": "0023_drc_result_provenance.sql"
       },
       {
         "module_id": "library",

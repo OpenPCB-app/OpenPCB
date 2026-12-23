@@ -328,7 +328,6 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
           ...DESIGN_INPUT_SCHEMA.properties,
           includeBom: { type: "boolean" },
           includePickAndPlace: { type: "boolean" },
-          includeInnerLayers: { type: "boolean" },
         },
       },
     },
@@ -336,7 +335,6 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
       const args = (input ?? {}) as DesignInput & {
         includeBom?: boolean;
         includePickAndPlace?: boolean;
-        includeInnerLayers?: boolean;
       };
       const designer = designerOf(ctx);
       if (!designer) return { ...NO_DESIGNER, limits: execCtx.limits };
@@ -348,7 +346,6 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
           ? await designer.getManufacturingExportSummary(args.designId, {
               includeBom: args.includeBom,
               includePickAndPlace: args.includePickAndPlace,
-              includeInnerLayers: args.includeInnerLayers,
             })
           : null;
       } catch (error) {

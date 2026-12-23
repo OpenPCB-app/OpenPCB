@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import type { DrcReport } from "../../../sdks/designer";
-import { getDrcResult, getDrcResultRow, saveDrcResult } from "../../../modules/designer/backend/drc-results";
+import type { DesignerPcbProjection, DrcReport } from "../../../sdks/designer";
+import { getDrcResult, getDrcResultRow, saveDrcResult, type SaveDrcOptions } from "../../../modules/designer/backend/drc-results";
+import { drcSeveritySettings } from "../../../modules/designer/backend/drc/run-digest";
 import { drcOptionsFromProjection, runDrc } from "../../../shared/drc/drc-engine";
 import { board, projection, trace } from "./helpers/drc-fixtures";
+
+/** What the run service records: class ignores and waivers, plus the severity settings. */
+function savedOptions(input: DesignerPcbProjection): SaveDrcOptions {
+  const { ignoredRuleClasses, waivedIds } = drcOptionsFromProjection(input);
+  return { ignoredRuleClasses, waivedIds, ...drcSeveritySettings(input) };
+}
 
 let sqlite: Database;
 let db: Parameters<typeof getDrcResult>[0];
@@ -12,14 +19,16 @@ let report: DrcReport;
 
 beforeEach(async () => {
   sqlite = new Database(":memory:");
-  sqlite.exec(await Bun.file(new URL("../../../modules/designer/backend/migrations/0013_drc_results.sql", import.meta.url)).text());
+  for (const migration of ["0013_drc_results.sql", "0023_drc_result_provenance.sql"]) {
+    sqlite.exec(await Bun.file(new URL(`../../../modules/designer/backend/migrations/${migration}`, import.meta.url)).text());
+  }
   db = drizzle(sqlite) as unknown as Parameters<typeof getDrcResult>[0];
   const input = projection({
     board: board({ drcSeverityOverrides: { TRACE_WIDTH_MIN: "warning" } }),
     traces: [trace("t1", null, [[0, 0], [1, 0]], { widthMm: 0.01 })],
   });
   report = runDrc(input);
-  saveDrcResult(db, input.designId, report, drcOptionsFromProjection(input), "2026-10-22T12:00:00.000Z");
+  saveDrcResult(db, input.designId, report, savedOptions(input), "2026-10-22T12:00:00.000Z");
 });
 afterEach(() => sqlite.close());
 
@@ -44,7 +53,9 @@ test("persisted reports round-trip execution evidence, overrides, and violation 
   const stored = getDrcResult(db, report.designId);
   expect(JSON.stringify(stored?.report)).toBe(JSON.stringify(report));
   const options = JSON.parse(getDrcResultRow(db, report.designId)!.optionsJson);
-  expect(options.severityOverrides).toEqual({ TRACE_WIDTH_MIN: "warning" });
+  expect(options.severityOverrides).toEqual([
+    { code: "TRACE_WIDTH_MIN", severity: "warning", defaultSeverity: "error" },
+  ]);
   expect(options.evidence).toEqual(report.evidence);
   saveDrcResult(db, report.designId, report, { ignoredRuleClasses: [], waivedIds: [] }, "2026-10-22T13:00:00.000Z");
   expect(getDrcResult(db, report.designId)?.ranAt).toBe("2026-10-22T13:00:00.000Z");

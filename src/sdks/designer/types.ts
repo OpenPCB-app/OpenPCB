@@ -1022,8 +1022,8 @@ export type PcbViaProtection =
   | "capped";
 
 /**
- * Via topology. v1 ships only `through`; the schema is forward-compat for HDI
- * (blind/buried/microvia) when inner layers land in Phase C.
+ * Via topology. Only `through` is routable and exportable today; the other
+ * values are schema-level forward-compat for HDI (blind/buried/micro).
  */
 export type PcbViaType = "through" | "blind" | "buried" | "micro";
 
@@ -3373,7 +3373,6 @@ export interface GerberArtifact {
 export interface GerberExportOptions {
   includeBom?: boolean;
   includePickAndPlace?: boolean;
-  includeInnerLayers?: boolean;
 }
 
 export interface GerberExportRequest {
@@ -3386,6 +3385,33 @@ export interface GerberExportResult {
   bundleName: string;
   artifacts: GerberArtifact[];
   warnings: string[];
+}
+
+/**
+ * What the stored DRC result says about the run a manufacturing export relies
+ * on (H19 / OPENPCB-67 §3.2). Display data: the provenance stamp's digests,
+ * not these fields, bind the result to the design.
+ */
+export interface ManufacturingDrcEvidence {
+  ranAtRevision: number;
+  ranAt: string;
+  errors: number;
+  warnings: number;
+  infos: number;
+  waived: number;
+  /** Non-waived `*_UNCHECKED` violations ("the engine did not answer"). */
+  unchecked: number;
+  /** Every suppression route besides per-violation waivers. */
+  ignoredRuleClasses: DrcRuleClass[];
+  /** `board.drcSeverityOverrides`, sorted by code; `defaultSeverity` from the severity table. */
+  severityOverrides: Array<{
+    code: DrcRuleCode;
+    severity: DrcSeverity | "ignore";
+    defaultSeverity: DrcSeverity;
+  }>;
+  /** `board.drcRules` entries with an explicit `severity`, sorted by rule id. */
+  ruleSeverities: Array<{ ruleId: string; severity: DrcSeverity }>;
+  engineVersion: string;
 }
 
 export interface BomRow {
