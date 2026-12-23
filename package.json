@@ -28,6 +28,7 @@
     "typecheck": "npx --no-install tsc -b",
     "typecheck:modules": "npx --no-install tsc -p tsconfig.modules.json",
     "typecheck:frontend": "npm run lint --workspace src/core/frontend",
+    "typecheck:electron": "npx --no-install tsc -p electron/tsconfig.json --noEmit",
     "module": "bun scripts/module-cli.ts",
     "module:create": "bun scripts/module-cli.ts --create",
     "module:validate": "bun scripts/module-cli.ts --validate",

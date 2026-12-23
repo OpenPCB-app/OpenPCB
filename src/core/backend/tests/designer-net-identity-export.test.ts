@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +23,8 @@ const previous = envNames.map((name) => process.env[name]);
 const folder = mkdtempSync(join(tmpdir(), "net-identity-export-"));
 let sdk: DesignerSDK, runtime: ModuleRuntime, server: ReturnType<typeof createHttpServer>;
 
+// Bun 1.3.0 (pinned in CI) rejects a timeout argument on hooks and caps them at the default 5 s.
+setDefaultTimeout(30_000);
 beforeAll(async () => {
   resetSharedSqliteForTesting(); resetCaptureRuntimeForTesting();
   process.env.OPENPCB_DB_PATH = join(folder, "domain.sqlite"); process.env.APP_DATA_DIR = folder;
@@ -32,7 +34,7 @@ beforeAll(async () => {
   await runtime.bootstrap();
   sdk = runtime.getSdkRegistry().resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
   server = createHttpServer({ diagnosticsStore: new DiagnosticsStore(), moduleRegistry, moduleRuntime: runtime });
-}, 30_000);
+});
 beforeEach(() => { process.env.OPENPCB_FEATURE_DESIGNER_OUTPUTQUARANTINE = "0"; });
 afterAll(async () => {
   await runtime?.shutdown(); resetCaptureRuntimeForTesting(); resetSharedSqliteForTesting();

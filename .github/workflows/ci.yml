@@ -74,7 +74,8 @@ jobs:
 
   pure-gates:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    # Browser entries pin a runner image Playwright supports; `ubuntu-latest` moves ahead of it.
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -89,6 +90,9 @@ jobs:
           - name: frontend typecheck
             id: frontend-typecheck
             command: npm run typecheck:frontend
+          - name: Electron typecheck
+            id: electron-typecheck
+            command: npm run typecheck:electron
           - name: generated SDK + command schemas
             id: generation
             command: npm run gen:check
@@ -112,6 +116,7 @@ jobs:
             command: npm run test:drc-worker-smoke
           - name: shell Chromium regressions
             id: shell-browser
+            os: ubuntu-24.04
             command: npm run test:e2e:shell -- --reporter=list,junit,html
           - name: module backend Bun (assistant native/MCP, KiCad parsers)
             id: modules-backend
@@ -231,7 +236,7 @@ jobs:
     needs: core-library-trust
     # A missing trusted release must stay red while runtime failures remain visible.
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -242,9 +247,11 @@ jobs:
             command: npm run test:backend -- --reporter=junit --reporter-outfile="$GITHUB_WORKSPACE/ci-artifacts/backend-junit.xml"
           - name: Chromium E2E
             id: chromium-e2e
+            os: ubuntu-24.04
             command: npm run test:e2e -- --reporter=line,junit,html
           - name: authenticated AgentKit browser workflow
             id: agentkit-browser
+            os: ubuntu-24.04
             command: npx playwright test --config tests/e2e/support/assistant-agentkit.config.ts
     steps:
       - uses: actions/checkout@v4
