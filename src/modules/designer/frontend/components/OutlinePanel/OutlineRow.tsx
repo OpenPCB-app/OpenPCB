@@ -177,6 +177,7 @@ export function OutlineRow({
               key={action.label}
               type="button"
               role="menuitem"
+              aria-keyshortcuts={action.shortcut === "Del" ? "Delete" : action.shortcut}
               disabled={action.disabled}
               onClick={(event) => {
                 event.stopPropagation();
@@ -194,7 +195,10 @@ export function OutlineRow({
             >
               <span>{action.label}</span>
               {action.shortcut ? (
-                <kbd className="rounded-control border border-border-control px-1 font-mono text-2xs text-text-tertiary">
+                <kbd
+                  aria-hidden
+                  className="rounded-control border border-border-control px-1 font-mono text-2xs text-text-tertiary"
+                >
                   {action.shortcut}
                 </kbd>
               ) : null}
