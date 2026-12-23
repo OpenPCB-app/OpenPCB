@@ -9,6 +9,7 @@ import {
   PropertyRow,
 } from "../../../../shared/frontend/ui/property-grid";
 import { SegmentedControl } from "../../../../shared/frontend/ui/segmented-control";
+import { roundDimMm } from "./pcb-board-resize";
 import type { usePcbWorkspace } from "./usePcbWorkspace";
 
 type PcbWorkspace = ReturnType<typeof usePcbWorkspace>;
@@ -244,7 +245,7 @@ export function PcbBoardPanel({
             <PropertyGrid>
               <PropertyRow label="Shape">{shapeLabel(currentOutline)}</PropertyRow>
               <PropertyRow label="Bounding box" mono hint="mm">
-                {widthText} × {heightText}
+                {roundDimMm(currentOutline?.widthMm ?? 0)} × {roundDimMm(currentOutline?.heightMm ?? 0)}
               </PropertyRow>
             </PropertyGrid>
             <p className="px-2 py-1.5 text-2xs leading-snug text-text-tertiary">

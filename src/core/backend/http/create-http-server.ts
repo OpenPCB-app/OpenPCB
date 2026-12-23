@@ -109,6 +109,20 @@ function buildRequest(
   return new Request(url, init);
 }
 
+/** A closed response never drains, so either event ends the wait. */
+function drained(res: ServerResponse): Promise<void> {
+  if (res.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      res.off("drain", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.on("drain", done);
+    res.on("close", done);
+  });
+}
+
 async function writeResponse(
   response: Response,
   res: ServerResponse,
@@ -127,7 +141,12 @@ async function writeResponse(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value) res.write(value);
+      // Without backpressure an endless stream to a stalled client buffers here without bound.
+      if (value && !res.write(value)) await drained(res);
+      if (res.destroyed) {
+        await reader.cancel();
+        return;
+      }
     }
     res.end();
   } finally {

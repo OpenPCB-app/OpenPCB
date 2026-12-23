@@ -1,10 +1,11 @@
 import { useFeatureFlag } from "@/feature-flags";
 import { MANUFACTURING_UNAVAILABLE } from "../../shared/capability-policy";
 import { useGlobalShortcut } from "@shared/frontend/keyboard/use-global-shortcut";
-import { useEffect, useMemo, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { Package } from "lucide-react";
 import type {
   BomLine,
+  BomLineRef,
   BomOverridePatch,
   BomProjection,
 } from "../../../../sdks";
@@ -27,6 +28,14 @@ import { StatusBar, StatusSegment } from "@shared/frontend/ui/status-bar";
 import { StatusDot, type StatusTone } from "@shared/frontend/ui/status-dot";
 import { Textarea } from "@shared/frontend/ui/textarea";
 import { createDesignerApi } from "../api";
+import {
+  bomFieldsOf,
+  bomPartKey,
+  DEFAULT_CURRENCY,
+  useBomDrafts,
+  type BomEdits,
+  type BomSaveState,
+} from "../hooks/use-bom-drafts";
 
 type SortKey = "refs" | "value" | "footprint" | "qty" | "mpn" | "lcsc";
 type FilterKey = "all" | "missing-mpn" | "dnp";
@@ -105,7 +114,12 @@ interface DesignerBomViewProps {
   onShowPcb(placementIds: string[]): void;
 }
 
-export function DesignerBomView({
+/** One view per design: reference names repeat, so no state may carry over to another one. */
+export function DesignerBomView(props: DesignerBomViewProps): ReactElement {
+  return <DesignBomView key={props.designId ?? ""} {...props} />;
+}
+
+function DesignBomView({
   backendURL,
   moduleId,
   designId,
@@ -123,14 +137,23 @@ export function DesignerBomView({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [orderQty, setOrderQty] = useState(5);
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  /** Checked parts, not lines: a line's id changes as parts join or leave it. */
+  const [checkedParts, setCheckedParts] = useState<Set<string>>(new Set());
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({
     key: "refs",
     dir: 1,
   });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selected =
-    bom?.rows.find((row) => row.id === selectedId) ?? bom?.rows[0] ?? null;
+  /** The part being edited. Its line has no lasting id: that changes as parts join or leave it. */
+  const [selection, setSelection] = useState<string | null>(null);
+  const selected = findLine(bom?.rows ?? [], selection) ?? null;
+  const selectedRef =
+    selected?.refs.find((ref) => bomPartKey(ref) === selection) ??
+    selected?.refs[0] ??
+    null;
+  const drafts = useBomDrafts(save);
+  const shownRevision = useRef(-1);
+  const savesShown = useRef(0);
 
   const allRows = bom?.rows ?? [];
   const counts = useMemo(
@@ -145,20 +168,42 @@ export function DesignerBomView({
     (r) => !r.dnp && !hasPartNumber(r),
   ).length;
 
+  /** Shows a loaded BOM unless a newer one is on screen, and keeps the selected part selected. */
+  function showBom(next: BomProjection, isSaveAnswer = false): void {
+    if (next.revision < shownRevision.current) return;
+    shownRevision.current = next.revision;
+    drafts.follow(next, isSaveAnswer);
+    setBom(next);
+    setSelection((current) =>
+      findLine(next.rows, current) || !next.rows[0]
+        ? current
+        : firstPartOf(next.rows[0]),
+    );
+  }
+
+  function showSaved(next: BomProjection | null): void {
+    if (!next) return;
+    savesShown.current += 1;
+    showBom(next, true);
+  }
+
   useEffect(() => {
-    if (!designId) {
-      setBom(null);
-      return;
-    }
+    if (!designId) return;
     let cancelled = false;
+    const savesBefore = savesShown.current;
     setLoading(true);
     setError(null);
     void api
       .getBom(designId)
       .then((next) => {
         if (cancelled) return;
-        setBom(next);
-        setSelectedId((current) => current ?? next.rows[0]?.id ?? null);
+        // Read before a save that has since been shown: it would bring the old values back.
+        if (
+          savesShown.current !== savesBefore &&
+          next.revision <= shownRevision.current
+        )
+          return;
+        showBom(next);
       })
       .catch((err: unknown) => {
         if (!cancelled)
@@ -211,32 +256,50 @@ export function DesignerBomView({
     return { parts, extended, withoutMpn, excluded };
   }, [rows]);
 
+  const isChecked = (row: BomLine): boolean =>
+    row.refs.every((ref) => checkedParts.has(bomPartKey(ref)));
+  const checkedRefs = allRows
+    .flatMap((row) => row.refs)
+    .filter((ref) => checkedParts.has(bomPartKey(ref)));
+  const allChecked = rows.length > 0 && rows.every(isChecked);
+
   function toggleCheckAll(): void {
-    setCheckedIds((current) =>
-      current.size === rows.length && rows.length > 0
-        ? new Set()
-        : new Set(rows.map((r) => r.id)),
+    setCheckedParts(
+      new Set(
+        allChecked ? [] : rows.flatMap((row) => row.refs.map(bomPartKey)),
+      ),
     );
   }
 
-  function toggleCheck(id: string): void {
-    setCheckedIds((current) => {
+  function toggleCheck(row: BomLine): void {
+    const check = !isChecked(row);
+    setCheckedParts((current) => {
       const next = new Set(current);
-      next.has(id) ? next.delete(id) : next.add(id);
+      for (const ref of row.refs)
+        check ? next.add(bomPartKey(ref)) : next.delete(bomPartKey(ref));
       return next;
     });
   }
 
-  async function markCheckedDnp(dnp: boolean): Promise<void> {
+  async function save(ref: BomLineRef, patch: BomOverridePatch): Promise<void> {
     if (!designId) return;
-    const targets = allRows.filter((r) => checkedIds.has(r.id));
-    for (const row of targets) {
-      const refdes = row.refs[0]?.refdes;
-      if (!refdes) continue;
-      const result = await api.updateBomOverride(designId, refdes, { dnp });
-      if (result.bom) setBom(result.bom);
-    }
-    setCheckedIds(new Set());
+    const { bom: next } = await api.updateBomOverride(designId, ref.refdes, patch, ref.partId);
+    showSaved(next);
+  }
+
+  async function markCheckedDnp(dnp: boolean): Promise<void> {
+    const refs = checkedRefs;
+    setCheckedParts(new Set());
+    setBatchError(null);
+    const failed: string[] = [];
+    await drafts.afterSaves(async () => {
+      for (const ref of refs)
+        await save(ref, { dnp }).catch(() => void failed.push(ref.refdes));
+    });
+    if (failed.length > 0)
+      setBatchError(
+        `Could not ${dnp ? "mark" : "clear"} DNP on ${failed.join(", ")}.`,
+      );
   }
 
   function toggleSort(key: SortKey): void {
@@ -245,14 +308,6 @@ export function DesignerBomView({
         ? { key, dir: current.dir === 1 ? -1 : 1 }
         : { key, dir: 1 },
     );
-  }
-
-  async function updateSelected(patch: BomOverridePatch): Promise<void> {
-    if (!designId || !selected) return;
-    const refdes = selected.refs[0]?.refdes;
-    if (!refdes) return;
-    const result = await api.updateBomOverride(designId, refdes, patch);
-    if (result.bom) setBom(result.bom);
   }
 
   async function exportArtifact(
@@ -282,8 +337,10 @@ export function DesignerBomView({
 
   const inspector = (
     <BomInspector
+      key={selectedRef ? bomPartKey(selectedRef) : ""}
       row={selected}
-      onUpdate={updateSelected}
+      partRef={selectedRef}
+      drafts={drafts}
       onShowSchematic={() =>
         selected &&
         onShowSchematic(selected.refs.map((ref) => ref.partId).filter(isString))
@@ -303,7 +360,6 @@ export function DesignerBomView({
     },
     { id: "dnp" as FilterKey, label: `DNP ${counts.dnp}` },
   ];
-  const allChecked = checkedIds.size > 0 && checkedIds.size === rows.length;
   const estCost = bom?.summary.estimatedCost ?? null;
   const currency = bom?.summary.currency ?? null;
   const sortGlyph = sort.key === "refs" ? (sort.dir === 1 ? "▴" : "▾") : "";
@@ -332,9 +388,12 @@ export function DesignerBomView({
         </div>
 
         {/* Column header / bulk action bar */}
-        {checkedIds.size > 0 ? (
+        {checkedRefs.length > 0 ? (
           <div className="flex h-[24px] shrink-0 items-center gap-2 border-b border-border bg-surface-selected px-[10px] text-2xs">
-            <span className="text-text-strong">{checkedIds.size} selected</span>
+            <span className="text-text-strong">
+              {checkedRefs.length}{" "}
+              {checkedRefs.length === 1 ? "part" : "parts"} selected
+            </span>
             <Button size="sm" onClick={() => void markCheckedDnp(true)}>
               Mark DNP
             </Button>
@@ -343,7 +402,7 @@ export function DesignerBomView({
             </Button>
             <button
               type="button"
-              onClick={() => setCheckedIds(new Set())}
+              onClick={() => setCheckedParts(new Set())}
               className="ml-auto text-text-tertiary outline-none hover:text-text-strong"
             >
               Clear selection
@@ -379,6 +438,11 @@ export function DesignerBomView({
           {error ? (
             <div className="p-3 text-xs text-status-danger">{error}</div>
           ) : null}
+          {batchError ? (
+            <div role="alert" className="p-3 text-xs text-status-danger">
+              {batchError}
+            </div>
+          ) : null}
           {loading ? (
             <div className="p-3 text-xs text-text-tertiary">Loading BOM…</div>
           ) : null}
@@ -387,9 +451,11 @@ export function DesignerBomView({
               key={row.id}
               row={row}
               selected={row.id === selected?.id}
-              checked={checkedIds.has(row.id)}
-              onSelect={() => setSelectedId(row.id)}
-              onCheck={() => toggleCheck(row.id)}
+              checked={isChecked(row)}
+              onSelect={() => {
+                if (row.id !== selected?.id) setSelection(firstPartOf(row));
+              }}
+              onCheck={() => toggleCheck(row)}
               currency={currency}
             />
           ))}
@@ -562,56 +628,19 @@ function BomRow({
 
 function BomInspector({
   row,
-  onUpdate,
+  partRef,
+  drafts,
   onShowSchematic,
   onShowPcb,
 }: {
   row: BomLine | null;
-  onUpdate(patch: BomOverridePatch): Promise<void>;
+  /** The part of the line that is edited. */
+  partRef: BomLineRef | null;
+  drafts: ReturnType<typeof useBomDrafts>;
   onShowSchematic(): void;
   onShowPcb(): void;
 }): ReactElement {
-  const [draft, setDraft] = useState<BomOverridePatch>({});
-  const [lastSaved, setLastSaved] = useState("");
-  const [saveState, setSaveState] = useState<
-    "idle" | "saving" | "saved" | "error"
-  >("idle");
-  useEffect(() => {
-    const next = {
-      manufacturer: row?.manufacturer ?? null,
-      manufacturerPartNumber: row?.manufacturerPartNumber ?? null,
-      lcscPartNumber: row?.lcscPartNumber ?? null,
-      supplier: row?.supplier ?? null,
-      unitPrice: row?.unitPrice ?? null,
-      currency: row?.currency ?? "USD",
-      dnp: row?.dnp ?? false,
-      assemblySide:
-        row?.assemblySide === "mixed" ? null : (row?.assemblySide ?? null),
-      notes: row?.notes ?? null,
-    } satisfies BomOverridePatch;
-    setDraft(next);
-    setLastSaved(stablePatchKey(next));
-    setSaveState("idle");
-  }, [row]);
-
-  useEffect(() => {
-    if (!row) return;
-    const normalized = normalizePatch(draft);
-    const nextKey = stablePatchKey(normalized);
-    if (nextKey === lastSaved) return;
-    setSaveState("saving");
-    const timeout = window.setTimeout(() => {
-      void onUpdate(normalized)
-        .then(() => {
-          setLastSaved(nextKey);
-          setSaveState("saved");
-        })
-        .catch(() => setSaveState("error"));
-    }, 650);
-    return () => window.clearTimeout(timeout);
-  }, [draft, lastSaved, onUpdate, row]);
-
-  if (!row) {
+  if (!row || !partRef) {
     return (
       <div className="flex h-full flex-col bg-surface-panel">
         <div className="p-3 text-xs text-text-tertiary">
@@ -622,6 +651,19 @@ function BomInspector({
       </div>
     );
   }
+
+  const stored = bomFieldsOf(row, partRef);
+  const draft = {
+    ...stored,
+    currency: stored.currency ?? DEFAULT_CURRENCY,
+    unitPrice: stored.unitPrice?.toString() ?? "",
+    ...drafts.editsOf(partRef),
+  };
+  const edit = <K extends keyof BomEdits>(name: K, value: BomEdits[K]): void =>
+    drafts.edit(partRef, name, value);
+  const otherFailures = drafts
+    .failedRefs()
+    .filter((refdes) => refdes !== partRef.refdes);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface-panel">
@@ -676,7 +718,7 @@ function BomInspector({
             <Checkbox
               checked={draft.dnp === true}
               onChange={(event) =>
-                setDraft({ ...draft, dnp: event.target.checked })
+                edit("dnp", event.target.checked)
               }
               label="Do not populate"
               wrapperClassName="text-2xs text-text-secondary"
@@ -690,40 +732,38 @@ function BomInspector({
             label="MPN"
             mono
             value={draft.manufacturerPartNumber ?? ""}
-            onChange={(v) => setDraft({ ...draft, manufacturerPartNumber: v })}
+            onChange={(v) => edit("manufacturerPartNumber", v)}
             placeholder="Add part number"
           />
           <RailField
             label="Manufacturer"
             value={draft.manufacturer ?? ""}
-            onChange={(v) => setDraft({ ...draft, manufacturer: v })}
+            onChange={(v) => edit("manufacturer", v)}
           />
           <RailField
             label="Supplier"
             value={draft.supplier ?? ""}
-            onChange={(v) => setDraft({ ...draft, supplier: v })}
+            onChange={(v) => edit("supplier", v)}
           />
           <RailField
             label="Supplier PN"
             mono
             value={draft.lcscPartNumber ?? ""}
-            onChange={(v) => setDraft({ ...draft, lcscPartNumber: v })}
+            onChange={(v) => edit("lcscPartNumber", v)}
           />
           <RailField
             label="Unit price"
             mono
             inputMode="decimal"
-            value={draft.unitPrice?.toString() ?? ""}
-            onChange={(v) =>
-              setDraft({ ...draft, unitPrice: v ? Number(v) : null })
-            }
+            value={draft.unitPrice ?? ""}
+            onChange={(v) => edit("unitPrice", v)}
             hint="@ 1"
           />
           <RailField
             label="Currency"
             mono
             value={draft.currency ?? ""}
-            onChange={(v) => setDraft({ ...draft, currency: v })}
+            onChange={(v) => edit("currency", v.toUpperCase())}
           />
         </PropertyGrid>
 
@@ -733,13 +773,12 @@ function BomInspector({
             <select
               value={draft.assemblySide ?? ""}
               onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  assemblySide:
-                    event.target.value === ""
-                      ? null
-                      : (event.target.value as "top" | "bottom"),
-                })
+                edit(
+                  "assemblySide",
+                  event.target.value === ""
+                    ? null
+                    : (event.target.value as "top" | "bottom"),
+                )
               }
               aria-label="Assembly side"
               className="h-[22px] w-full min-w-0 border border-border-control bg-surface-input px-2 text-xs text-text-strong outline-none focus:border-selection"
@@ -756,7 +795,7 @@ function BomInspector({
           <Textarea
             value={draft.notes ?? ""}
             onChange={(event) =>
-              setDraft({ ...draft, notes: event.target.value })
+              edit("notes", event.target.value)
             }
             aria-label="Notes"
             placeholder="Not set"
@@ -774,7 +813,12 @@ function BomInspector({
       </div>
 
       <div className="shrink-0 border-t border-border px-2 py-1.5 text-2xs">
-        <AutosaveState state={saveState} />
+        <AutosaveState state={drafts.stateOf(partRef)} />
+        {otherFailures.length > 0 ? (
+          <div className="text-status-danger">
+            Not saved: {otherFailures.join(", ")}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -883,7 +927,7 @@ function ExportMenu({
 function AutosaveState({
   state,
 }: {
-  state: "idle" | "saving" | "saved" | "error";
+  state: BomSaveState;
 }): ReactElement {
   const label =
     state === "saving"
@@ -892,9 +936,11 @@ function AutosaveState({
         ? "Saved"
         : state === "error"
           ? "Autosave failed"
-          : "Autosaves changes";
+          : state === "invalid"
+            ? "Unit price must be a number, e.g. 1.25"
+            : "Autosaves changes";
   const color =
-    state === "error"
+    state === "error" || state === "invalid"
       ? "text-status-danger"
       : state === "saved"
         ? "text-status-success"
@@ -902,29 +948,15 @@ function AutosaveState({
   return <div className={color}>{label}</div>;
 }
 
-function normalizePatch(patch: BomOverridePatch): BomOverridePatch {
-  return {
-    manufacturer: emptyToNull(patch.manufacturer),
-    manufacturerPartNumber: emptyToNull(patch.manufacturerPartNumber),
-    lcscPartNumber: emptyToNull(patch.lcscPartNumber),
-    supplier: emptyToNull(patch.supplier),
-    unitPrice: Number.isFinite(patch.unitPrice)
-      ? (patch.unitPrice ?? null)
-      : null,
-    currency: emptyToNull(patch.currency),
-    dnp: patch.dnp ?? false,
-    assemblySide: patch.assemblySide ?? null,
-    notes: emptyToNull(patch.notes),
-  };
+function firstPartOf(row: BomLine): string | null {
+  return row.refs[0] ? bomPartKey(row.refs[0]) : null;
 }
 
-function emptyToNull(value: string | null | undefined): string | null {
-  const trimmed = value?.trim() ?? "";
-  return trimmed ? trimmed : null;
-}
-
-function stablePatchKey(patch: BomOverridePatch): string {
-  return JSON.stringify(normalizePatch(patch));
+function findLine(
+  rows: readonly BomLine[],
+  part: string | null,
+): BomLine | undefined {
+  return rows.find((row) => row.refs.some((ref) => bomPartKey(ref) === part));
 }
 
 function compareRows(a: BomLine, b: BomLine, key: SortKey): number {

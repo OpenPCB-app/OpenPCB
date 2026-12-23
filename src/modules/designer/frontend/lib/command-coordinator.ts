@@ -81,6 +81,7 @@ export class DesignerCommandCoordinator {
   readonly queue = new RevisionCommandQueue<DesignerAction>();
   readonly scope: string;
   private historyPending = new Map<string, Promise<void>>();
+  private ownRevisions = new Map<string, Set<number>>();
   lastConflictAt: number | null = null;
   /** Asked once per refused merge, while the lane is held. */
   confirmNetMerge: ((refusal: NetMergeRefusal) => Promise<boolean>) | null =
@@ -90,6 +91,20 @@ export class DesignerCommandCoordinator {
   }
   setApi(api: Api): void {
     this.api = api;
+  }
+
+  /** True when an acknowledged command or undo/redo from here produced the revision. */
+  isOwnRevision(designId: string, revision: number): boolean {
+    return this.ownRevisions.get(designId)?.has(revision) ?? false;
+  }
+  private recordOwnRevision(
+    designId: string,
+    base: number,
+    revision: number,
+  ): void {
+    if (revision === base) return;
+    const own = this.ownRevisions.get(designId) ?? new Set();
+    this.ownRevisions.set(designId, own.add(revision));
   }
 
   dispatch(
@@ -140,6 +155,7 @@ export class DesignerCommandCoordinator {
         );
       }
       if (!result.ok) this.reject(result);
+      this.recordOwnRevision(designId, baseRevision, result.revision);
       this.recordActivity(designId, result.revision, "command", result.netIdentity);
       return result;
     };
@@ -215,6 +231,7 @@ export class DesignerCommandCoordinator {
           }
           throw new Error(`Nothing to ${kind}`);
         }
+        this.recordOwnRevision(designId, expectedRevision, result.revision);
         this.recordActivity(designId, result.revision, kind, result.netIdentity);
         return result;
       })

@@ -228,7 +228,6 @@ export function DesignerDrcView({
     designId,
     sessionId: DRC_SESSION_ID,
     projection,
-    fallbackRevision: revision,
     onSaved: handleRulesSaved,
   });
 

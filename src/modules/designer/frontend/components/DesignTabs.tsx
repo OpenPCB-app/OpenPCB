@@ -60,6 +60,7 @@ export function DesignTabs({
 }: DesignTabsProps): ReactElement {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const nameBefore = useRef("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     index: number;
@@ -77,7 +78,8 @@ export function DesignTabs({
   const startRename = useCallback(
     (designId: string) => {
       const current = designs.find((d) => d.id === designId);
-      setDraftName(current?.name ?? "");
+      nameBefore.current = current?.name ?? "";
+      setDraftName(nameBefore.current);
       setEditingId(designId);
     },
     [designs],
@@ -86,9 +88,9 @@ export function DesignTabs({
   const commitRename = useCallback(async () => {
     if (!editingId) return;
     const trimmed = draftName.trim();
-    const previous = designs.find((d) => d.id === editingId)?.name ?? "";
     setEditingId(null);
-    if (!trimmed || trimmed === previous) {
+    // Compared with the name editing started from: a rename made elsewhere stays.
+    if (!trimmed || trimmed === nameBefore.current) {
       return;
     }
     try {
@@ -96,7 +98,7 @@ export function DesignTabs({
     } catch {
       /* parent surfaces toast; nothing else to do here */
     }
-  }, [draftName, designs, editingId, onRename]);
+  }, [draftName, editingId, onRename]);
 
   const cancelRename = useCallback(() => {
     setEditingId(null);
