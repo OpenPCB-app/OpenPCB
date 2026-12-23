@@ -374,17 +374,16 @@ describe("Astra run 2 repros", () => {
     expect(Math.abs(only!.necks[0]!.locationMm.y)).toBeLessThanOrEqual(0.05);
   });
 
-  test("#5 two nested 8192-vertex annuli finish fast with no findings", () => {
+  test("#5 two nested 8192-vertex annuli take linear work and have no findings", () => {
     const paths = union([
       circle(100, 8192),
       circle(99, 8192).reverse(),
       circle(98, 8192),
       circle(97, 8192).reverse(),
     ]);
-    const t0 = performance.now();
-    const found = analyse(paths);
-    const ms = performance.now() - t0;
-    expect(ms).toBeLessThan(300);
+    // Comparing every edge pair would take 268 million; over the allowance `analyse` throws.
+    const maxEdgeComparisonsPerUnit = 8 * paths.reduce((sum, ring) => sum + ring.length, 0);
+    const found = analyse(paths, { budgets: { ...ORACLE_BUDGETS, maxEdgeComparisonsPerUnit } });
     for (const f of found) {
       expect(f.necks).toEqual([]);
       expect(f.slivers).toEqual([]);

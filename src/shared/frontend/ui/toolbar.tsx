@@ -9,6 +9,7 @@ export const Toolbar = React.forwardRef<HTMLDivElement, ToolbarProps>(
   ({ className, ...props }, ref) => (
     <div
       ref={ref}
+      role="toolbar"
       className={cn(
         "flex h-[30px] shrink-0 items-center gap-0.5 border-b border-border bg-surface-panel px-1.5 text-text-secondary",
         className,

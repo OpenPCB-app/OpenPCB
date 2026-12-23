@@ -20,7 +20,7 @@ import { LoadingState, Spinner } from "./spinner";
 import { StatusSegment } from "./status-bar";
 import { Switch } from "./switch";
 import { TableRow } from "./data-table";
-import { ToolbarButton } from "./toolbar";
+import { Toolbar, ToolbarButton } from "./toolbar";
 
 const html = (node: React.ReactElement) => renderToStaticMarkup(node);
 const noop = () => {};
@@ -37,6 +37,10 @@ describe("focus ring on kit controls (T-007)", () => {
     const markup = html(node);
     expect(markup).toContain("focus-visible:outline-solid");
     expect(markup).toContain("focus-visible:outline-focus-ring");
+  });
+
+  it("announces a named group of tools as a toolbar", () => {
+    expect(html(<Toolbar aria-label="PCB tools" />)).toMatch(/^<div (?=.*role="toolbar").*aria-label="PCB tools"/);
   });
 
   it("keeps the e2e accessible name of ToolbarButton", () => {
