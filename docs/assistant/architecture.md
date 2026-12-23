@@ -88,8 +88,8 @@ format; only native command batches cross the Designer boundary, retaining recei
 
 The native endpoint uses the public AgentKit MCP adapter. It exposes the real contributor catalog,
 application resource readers and prompt bodies. Read-only mode advertises 14 tools; write-enabled
-mode advertises 22, including scoped policy/proposal helpers. Four prompts and five concrete resource
-types are captured by the current catalog fixture.
+mode advertises 22, including scoped policy/proposal helpers. Four prompts (three in read-only
+mode, which omits the build prompt) and five concrete resource types are captured by the current catalog fixture.
 
 Each live transport session receives a generated actor scope and separate backing conversation.
 Equal client display names do not share bindings or grants. Reconnection starts a fresh session;

@@ -4,7 +4,7 @@ import type {
   AiToolResult,
 } from "agentkit/contracts";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
-import { MODULE_SDK_TOKENS, type DesignerSDK } from "../../../../sdks";
+import { MODULE_SDK_TOKENS, type DesignerSDK, type DrcReport } from "../../../../sdks";
 
 /**
  * Read tools that exist for MCP clients only.
@@ -172,6 +172,27 @@ function makeGetPcbStateTool(ctx: CoreBackendModuleContext): AiTool {
   };
 }
 
+const SEVERITY_ORDER = ["error", "warning", "info"];
+
+/** Open errors first: a long report reaches the client cut from the end. */
+function byRelevance<T extends { severity: string; waived?: boolean }>(violations: T[]): T[] {
+  const rank = (item: T) => (item.waived ? SEVERITY_ORDER.length : 0) + SEVERITY_ORDER.indexOf(item.severity);
+  return [...violations].sort((a, b) => rank(a) - rank(b));
+}
+
+function drcSummary(report: DrcReport): string {
+  const waived = report.violations.filter((item) => item.waived).length;
+  const { errors, warnings, infos } = report.summary;
+  const counts = `DRC: ${report.violations.length - waived} active violation(s) ` +
+    `(${errors} error(s), ${warnings} warning(s), ${infos} info), ${waived} waived.`;
+  const classes = report.evidence?.ignoredRuleClasses ?? [];
+  const codes = report.evidence?.ignoredRuleCodes ?? [];
+  if (classes.length + codes.length === 0) return counts;
+  const ignored = [classes.length ? `rule classes ${classes.join(", ")}` : "", codes.length ? `rule codes ${codes.join(", ")}` : ""];
+  return `${counts} INCOMPLETE: the design ignores ${ignored.filter(Boolean).join(" and ")}. ` +
+    "Violations of these are not reported, so this result does not show that the board is free of them.";
+}
+
 function makeRunErcTool(ctx: CoreBackendModuleContext): AiTool {
   return {
     definition: {
@@ -201,7 +222,7 @@ function makeRunErcTool(ctx: CoreBackendModuleContext): AiTool {
       return {
         ok: true,
         data: report,
-        modelData: report,
+        modelData: { ...report, violations: byRelevance(report.violations) },
         summary: `ERC: ${report.violations.length} violation(s).`,
         sources: [],
         warnings: [],
@@ -241,8 +262,8 @@ function makeRunDrcTool(ctx: CoreBackendModuleContext): AiTool {
       return {
         ok: true,
         data: report,
-        modelData: report,
-        summary: `DRC: ${report.violations.length} violation(s).`,
+        modelData: { ...report, violations: byRelevance(report.violations) },
+        summary: drcSummary(report),
         sources: [],
         warnings: [],
         truncated: false,
@@ -300,7 +321,7 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
       effect: "read",
       capability: "designer.read.export",
       description:
-        "Generate the manufacturing bundle (Gerbers, Excellon drills, optional BOM and pick-and-place) and return its manifest: bundle name, per-file names and byte sizes, and any preflight warnings. File contents are NOT returned — read the openpcb://design/{id}/export/gerber resource for the ZIP.",
+        "Generate the manufacturing bundle (Gerbers, Excellon drills, optional BOM and pick-and-place) and return its manifest: bundle name, per-file names and byte sizes, and any preflight warnings. File contents are NOT returned — the user exports the files themselves from the PCB editor.",
       inputSchema: {
         type: "object",
         properties: {

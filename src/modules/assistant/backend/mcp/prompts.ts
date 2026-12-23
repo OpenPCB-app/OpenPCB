@@ -22,12 +22,17 @@ function userText(text: string) {
   };
 }
 
-export const MCP_PROMPT_DEFINITIONS = [
+const MCP_PROMPT_DEFINITIONS = [
   { name: "openpcb-build-circuit", title: "Build a circuit in OpenPCB", description: "Resolve a BOM from the installed library, create/choose a design, place the parts and wire them — in one pass.", arguments: [{ name: "spec", description: "What to build, e.g. '5V blinking red LED indicator at ~1Hz'.", required: true }] },
   { name: "openpcb-review-schematic", title: "Review the current schematic", description: "Read the connectivity, run ERC, and report concrete problems with the design." },
   { name: "openpcb-drc-triage", title: "Triage DRC violations", description: "Run DRC on the open board and group the violations by root cause, most severe first." },
   { name: "openpcb-bom-check", title: "Check the BOM", description: "Read the BOM and flag rows that would block ordering or assembly." },
 ];
+
+/** Building needs write tools, so a read-only client is not offered it; AgentKit refuses to get an unlisted prompt. */
+export function listMcpPrompts(writesEnabled: boolean) {
+  return MCP_PROMPT_DEFINITIONS.filter((prompt) => writesEnabled || prompt.name !== "openpcb-build-circuit");
+}
 
 const promptBuilders: Record<string, (args: Record<string, string>) => ReturnType<typeof userText>> = {
   "openpcb-build-circuit": ({ spec }: Record<string, string>) =>
