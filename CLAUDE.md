@@ -378,7 +378,7 @@ Full list in `DEVELOPER.md`. What is not obvious from it:
 
 | Fact                                                                                                       | Why it matters                                                              |
 | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `npm run typecheck` runs the root composite `tsc -b` and **excludes `electron/`**                          | A green typecheck does not mean the Electron workspace compiles              |
+| `npm run typecheck` runs the root composite `tsc -b` and **excludes `electron/`**                          | Run `npm run typecheck:electron` too; CI gates on both                       |
 | Packaging is **`electron-builder`, not Electron Forge**                                                    | Older reports say Forge. `npm run build` = frontend bundle + electron-builder |
 | `npm run build` **runs `npm run corelib:fetch` automatically**                                             | The build verifies the fetched `.opclib`: SHA-256, Ed25519 signature, manifest id and component count. A build failure here is a **library integrity failure**, not a bundler bug |
 | `npm run gen:contracts -- --check` is **wired into CI**                                                    | `bun scripts/gen-contract-types.ts` regenerates `board-snapshot.generated.ts`; commit the result or CI fails |
