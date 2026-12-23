@@ -23,7 +23,7 @@ electron/
 │   ├── preferences.ts      # preferences.json (telemetry opt-in)
 │   ├── updater.ts, logger.ts, crash.ts, sentry.ts
 ├── src/preload/index.ts    # contextBridge: window.electronAPI + window.updater
-├── src/mcp-shim/index.ts   # stdio ⇄ Streamable HTTP bridge (own tsup entry)
+├── src/mcp-shim/           # stdio ⇄ Streamable HTTP bridge (own tsup entry; no Electron import)
 ├── build/mcp/              # openpcb-mcp launcher scripts (extraResources)
 ├── tsup.config.ts          # 4 CJS bundles: main, main/drc-worker, mcp/shim, preload (no `clean` — `npm run build` cleans once)
 └── electron-builder.cjs    # Packaging (NOT Electron Forge)
