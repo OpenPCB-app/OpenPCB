@@ -51,6 +51,9 @@ export const WIRE_WIRE_MARGIN_NM = SCHEMATIC_GRID_NM;
 /** Inflation around each power/ground/portal primitive body. */
 export const PRIMITIVE_OBSTACLE_MARGIN_NM = SCHEMATIC_GRID_NM;
 
+/** Usual distance between two pins of a schematic symbol, 2.54 mm. */
+const PIN_PITCH_NM = 2 * SCHEMATIC_GRID_NM;
+
 const PRIMITIVE_PIN_PREFIX = "primitive:";
 
 /** Primitive body bounds (nm) — mirrors the frontend PRIMITIVE_LOCAL_BOUNDS_MM.
@@ -79,49 +82,74 @@ function primitiveIdFromPinId(pinId: string): string | null {
     : null;
 }
 
-function pinBounds(
-  part: DesignerSchematicProjection["parts"][number],
-): Rect | null {
-  if (part.pins.length === 0) return null;
-  const rect: Rect = {
-    minX: Infinity,
-    minY: Infinity,
-    maxX: -Infinity,
-    maxY: -Infinity,
+type Part = DesignerSchematicProjection["parts"][number];
+
+/** The pins of each separately drawn unit of a part. A wire may run between two
+ *  units. Pins shared by all units are drawn with the first one. */
+export function unitPins(part: Part): Part["pins"][] {
+  const units = [
+    ...new Set(part.pins.map((pin) => pin.unit).filter((unit) => unit > 0)),
+  ];
+  if (units.length < 2) return part.pins.length > 0 ? [part.pins] : [];
+  const first = Math.min(...units);
+  return units.map((unit) =>
+    part.pins.filter((pin) => Math.max(pin.unit, first) === unit),
+  );
+}
+
+/** Box through a unit's pin tips. */
+function pinTipRect(pins: Part["pins"]): Rect {
+  const xs = pins.map((pin) => pin.worldPositionNm.x);
+  const ys = pins.map((pin) => pin.worldPositionNm.y);
+  return {
+    minX: Math.min(...xs),
+    minY: Math.min(...ys),
+    maxX: Math.max(...xs),
+    maxY: Math.max(...ys),
   };
-  for (const { worldPositionNm: tip } of part.pins) {
-    rect.minX = Math.min(rect.minX, tip.x);
-    rect.minY = Math.min(rect.minY, tip.y);
-    rect.maxX = Math.max(rect.maxX, tip.x);
-    rect.maxY = Math.max(rect.maxY, tip.y);
+}
+
+/**
+ * The tip box, made longer where the pins stand in two facing rows: there the
+ * body reaches past the outer pins, usually by a pin pitch, and a wire from one
+ * corner pin to the opposite one would cross it.
+ */
+function facingRowsRect(pins: Part["pins"]): Rect {
+  const rect = pinTipRect(pins);
+  const width = rect.maxX - rect.minX;
+  const height = rect.maxY - rect.minY;
+  if (width === 0 || height === 0) return rect;
+  const tips = pins.map((pin) => pin.worldPositionNm);
+  const leftRight = tips.every(({ x }) => x === rect.minX || x === rect.maxX);
+  const topBottom = tips.every(({ y }) => y === rect.minY || y === rect.maxY);
+  // With only the four corners taken, the leads run along the longer side.
+  if (leftRight && (!topBottom || width >= height)) {
+    rect.minY -= PIN_PITCH_NM;
+    rect.maxY += PIN_PITCH_NM;
+  } else if (topBottom) {
+    rect.minX -= PIN_PITCH_NM;
+    rect.maxX += PIN_PITCH_NM;
   }
   return rect;
 }
 
-/** Box through a part's pin tips, one grid step wide each side on an axis where
- *  all pins are in line (a resistor's body has a width). */
-function partBodyRect(
-  part: DesignerSchematicProjection["parts"][number],
-): Rect | null {
-  const rect = pinBounds(part);
-  if (!rect || part.pins.length < 2) return null;
-  if (rect.minX === rect.maxX) {
-    rect.minX -= SCHEMATIC_GRID_NM;
-    rect.maxX += SCHEMATIC_GRID_NM;
+/** Boxes that stand for a unit's body, the roomiest first. */
+function unitBodyRects(pins: Part["pins"], roomy: boolean): Rect[] {
+  const body = facingRowsRect(pins);
+  const rects = roomy ? [inflateRect(body, WIRE_OBSTACLE_MARGIN_NM)] : [];
+  if (pins.length < 2) return rects;
+  // One grid step wide each side where all pins are in line (a resistor's body
+  // has a width).
+  if (body.minX === body.maxX) {
+    body.minX -= SCHEMATIC_GRID_NM;
+    body.maxX += SCHEMATIC_GRID_NM;
   }
-  if (rect.minY === rect.maxY) {
-    rect.minY -= SCHEMATIC_GRID_NM;
-    rect.maxY += SCHEMATIC_GRID_NM;
+  if (body.minY === body.maxY) {
+    body.minY -= SCHEMATIC_GRID_NM;
+    body.maxY += SCHEMATIC_GRID_NM;
   }
-  return rect;
-}
-
-/** Approx body half-extent + clearance inflated around a part's pin bbox. */
-export function partObstacleRect(
-  part: DesignerSchematicProjection["parts"][number],
-): Rect | null {
-  const rect = pinBounds(part);
-  return rect && inflateRect(rect, WIRE_OBSTACLE_MARGIN_NM);
+  // The tip box is what is left when another part's pin is right next to it.
+  return [...rects, body, pinTipRect(pins)];
 }
 
 function rotatePointNm(x: number, y: number, deg: number): Point {
@@ -247,16 +275,15 @@ function bodyObstacles(
   };
   for (const part of projection.parts) {
     const roomy = clearance && !ownerParts.has(part.id);
-    add([roomy ? partObstacleRect(part) : null, partBodyRect(part)]);
+    for (const pins of unitPins(part)) {
+      add(unitBodyRects(pins, roomy));
+    }
   }
   for (const prim of projection.primitives) {
     if (prim.kind === "junction") continue;
     const body = primitiveBodyRect(prim);
     const roomy = clearance && !ownerPrimitives.has(prim.id);
-    add([
-      roomy ? inflateRect(body, PRIMITIVE_OBSTACLE_MARGIN_NM) : null,
-      body,
-    ]);
+    add([roomy ? inflateRect(body, PRIMITIVE_OBSTACLE_MARGIN_NM) : null, body]);
   }
   return obstacles;
 }

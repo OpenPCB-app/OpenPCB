@@ -34,7 +34,7 @@ export function nextReference(
 ): string {
   let max = 0;
   for (const part of parts) {
-    if (!part.reference.startsWith(prefix)) {
+    if (!part.reference.toUpperCase().startsWith(prefix.toUpperCase())) {
       continue;
     }
     const suffix = Number(part.reference.slice(prefix.length));

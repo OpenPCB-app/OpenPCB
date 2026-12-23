@@ -18,19 +18,34 @@ const ELECTRICAL_TYPES = new Set([
   "no_connect",
 ]);
 
+/**
+ * A part placed before units were laid out side by side: pins of different units
+ * coincide, and coinciding pins are one net. Stacked pins of ONE unit are normal
+ * (paralleled supply pins), and so are pins shared by every unit (unit 0).
+ */
+function unitsShareAPosition(
+  part: DesignerSchematicProjection["parts"][number],
+): boolean {
+  const unitAt = new Map<string, number>();
+  return part.pins.some((pin) => {
+    if (pin.unit <= 0) return false;
+    const key = `${pin.worldPositionNm.x}:${pin.worldPositionNm.y}`;
+    const other = unitAt.get(key);
+    unitAt.set(key, pin.unit);
+    return other !== undefined && other !== pin.unit;
+  });
+}
+
 export function checkElectricalMetadata(
   projection: DesignerSchematicProjection,
 ): ErcViolation[] {
   const violations: ErcViolation[] = [];
   for (const part of projection.parts) {
-    const units = new Set(
-      part.pins.filter((pin) => pin.unit > 0).map((pin) => pin.unit),
-    );
-    if (units.size > 1) {
+    if (unitsShareAPosition(part)) {
       violations.push({
         code: "MULTI_UNIT_SYMBOL_UNSUPPORTED",
         severity: "error",
-        message: `Part ${part.reference} combines multiple symbol units in one placement; its connections cannot be validated reliably`,
+        message: `The units of ${part.reference} lie on top of each other, so their pins are joined. Delete ${part.reference} and place it again`,
         anchors: [{ kind: "part", partId: part.id }],
       });
     }

@@ -29,6 +29,7 @@ import type {
   LibrarySymbolPlacementSnapshot,
   LibrarySymbolDetail,
   LibraryTagStat,
+  LibraryUnitPositions,
   LibraryUpdateComponentInput,
 } from "../../../sdks/library";
 import {
@@ -68,6 +69,7 @@ import {
 import { buildIdentityPinMapJson } from "./import/pinmap";
 import { UnqualifiedGeneratorError } from "./import/unqualified-generator-error";
 import { readFootprintAttr } from "./infrastructure/parsers/kicad/kicad-pcb-footprint";
+import { layOutSymbolUnits, translateSymbolModel } from "./symbol-unit-layout";
 import { generationFromProvenance } from "./qualification/classify";
 import {
   classifyFootprintDataJson,
@@ -218,60 +220,6 @@ function isSymbolRenderModel(value: unknown): value is SymbolRenderModel {
   return (value as { kind?: unknown }).kind === "symbol";
 }
 
-function translatePreviewGraphic(
-  graphic: SymbolRenderModel["graphics"][number],
-  dx: number,
-  dy: number,
-): SymbolRenderModel["graphics"][number] {
-  switch (graphic.kind) {
-    case "line":
-      return {
-        ...graphic,
-        a: { x: graphic.a.x + dx, y: graphic.a.y + dy },
-        b: { x: graphic.b.x + dx, y: graphic.b.y + dy },
-      };
-    case "rect":
-      return {
-        ...graphic,
-        x: graphic.x + dx,
-        y: graphic.y + dy,
-      };
-    case "circle":
-      return {
-        ...graphic,
-        center: {
-          x: graphic.center.x + dx,
-          y: graphic.center.y + dy,
-        },
-      };
-    case "arc3":
-      return {
-        ...graphic,
-        start: { x: graphic.start.x + dx, y: graphic.start.y + dy },
-        mid: { x: graphic.mid.x + dx, y: graphic.mid.y + dy },
-        end: { x: graphic.end.x + dx, y: graphic.end.y + dy },
-      };
-    case "polyline":
-      return {
-        ...graphic,
-        points: graphic.points.map((point) => ({
-          x: point.x + dx,
-          y: point.y + dy,
-        })),
-      };
-    case "bezier":
-      return {
-        ...graphic,
-        points: [
-          { x: graphic.points[0].x + dx, y: graphic.points[0].y + dy },
-          { x: graphic.points[1].x + dx, y: graphic.points[1].y + dy },
-          { x: graphic.points[2].x + dx, y: graphic.points[2].y + dy },
-          { x: graphic.points[3].x + dx, y: graphic.points[3].y + dy },
-        ],
-      };
-  }
-}
-
 function alignPreviewToPinSnapshot(
   preview: SymbolRenderModel,
   pins: LibrarySymbolPlacementSnapshot["pins"],
@@ -335,33 +283,12 @@ function alignPreviewToPinSnapshot(
     return preview;
   }
 
-  return {
-    ...preview,
-    graphics: preview.graphics.map((graphic) =>
-      translatePreviewGraphic(graphic, -dx, -dy),
-    ),
-    pins: preview.pins.map((pin) => ({
-      ...pin,
-      anchor: { x: pin.anchor.x - dx, y: pin.anchor.y - dy },
-      bodyEnd: { x: pin.bodyEnd.x - dx, y: pin.bodyEnd.y - dy },
-    })),
-    labels: preview.labels.map((label) => ({
-      ...label,
-      at: { x: label.at.x - dx, y: label.at.y - dy },
-    })),
-    bounds: preview.bounds
-      ? {
-          minX: preview.bounds.minX - dx,
-          minY: preview.bounds.minY - dy,
-          maxX: preview.bounds.maxX - dx,
-          maxY: preview.bounds.maxY - dy,
-        }
-      : null,
-  };
+  return translateSymbolModel(preview, -dx, -dy);
 }
 
 function parseSymbolPlacementSnapshot(
   row: SymbolRow,
+  unitPositions: LibraryUnitPositions,
 ): LibrarySymbolPlacementSnapshot {
   const data = parseJsonObject(row.dataJson);
   const normalized = asRecord(data.normalized);
@@ -421,7 +348,7 @@ function parseSymbolPlacementSnapshot(
         pin !== null,
     );
 
-  return {
+  const snapshot: LibrarySymbolPlacementSnapshot = {
     symbolId: row.id,
     name: row.name,
     referencePrefix: asString(normalized.referencePrefix) ?? "",
@@ -429,6 +356,11 @@ function parseSymbolPlacementSnapshot(
     pins,
     preview: alignPreviewToPinSnapshot(previewRaw, pins),
   };
+  return unitPositions === "library"
+    ? snapshot
+    : layOutSymbolUnits(snapshot, data.raw, (model) =>
+        alignPreviewToPinSnapshot(model, pins),
+      );
 }
 
 /**
@@ -1126,6 +1058,7 @@ export async function getComponentDetail(
 export async function resolveComponentForPlacement(
   ctx: CoreBackendModuleContext,
   componentId: string,
+  unitPositions: LibraryUnitPositions = "side-by-side",
 ): Promise<LibraryComponentPlacementDetail | null> {
   const db = getDb(ctx);
   const componentRow = await db
@@ -1164,7 +1097,7 @@ export async function resolveComponentForPlacement(
 
   return {
     component: mapComponent(componentRow),
-    symbol: parseSymbolPlacementSnapshot(symbolRow),
+    symbol: parseSymbolPlacementSnapshot(symbolRow, unitPositions),
     footprint: parseFootprintPlacementSnapshot(
       footprintRow,
       footprintModelRow,
@@ -2518,8 +2451,8 @@ export function buildSdk(ctx: CoreBackendModuleContext): LibrarySDK {
     getFootprint: (footprintId) => getFootprint(ctx, footprintId),
     getComponentDetail: (componentId) => getComponentDetail(ctx, componentId),
     searchComponents: (params) => searchComponents(ctx, params),
-    resolveComponentForPlacement: (componentId) =>
-      resolveComponentForPlacement(ctx, componentId),
+    resolveComponentForPlacement: (componentId, unitPositions) =>
+      resolveComponentForPlacement(ctx, componentId, unitPositions),
     listTags: (options) => listTags(ctx, options),
     updateComponent: (componentId, patch) =>
       updateComponent(ctx, componentId, patch),

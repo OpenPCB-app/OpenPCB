@@ -77,6 +77,12 @@ export function WireInspectorPanel({
           </>
         ) : null}
       </PropertyGrid>
+      {wire.routeStatus === "colliding" ? (
+        <div className="border-b border-border bg-status-warning-soft px-2 py-1 text-2xs text-status-warning">
+          Shown in amber: no free path was found, so this wire runs over a part
+          or along another wire. Drag it clear.
+        </div>
+      ) : null}
 
       <div className="flex flex-col border-b border-border p-2">
         <Button

@@ -11,6 +11,7 @@ import type {
   DesignerCommand,
   DesignerCommandEnvelope,
   DesignerSDK,
+  LibrarySDK,
 } from "../../../../sdks";
 import { MODULE_SDK_TOKENS } from "../../../../sdks";
 import { resetSharedSqliteForTesting } from "../../db/sqlite-client";
@@ -25,6 +26,7 @@ export type TestServer = ReturnType<typeof createHttpServer>;
 
 export async function bootDesignerRuntime(label: string): Promise<{
   sdk: DesignerSDK;
+  library: LibrarySDK;
   server: TestServer;
 }> {
   resetSharedSqliteForTesting();
@@ -45,10 +47,12 @@ export async function bootDesignerRuntime(label: string): Promise<{
     moduleRegistry,
     moduleRuntime,
   });
-  const sdk = moduleRuntime
-    .getSdkRegistry()
-    .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
-  return { sdk, server };
+  const sdks = moduleRuntime.getSdkRegistry();
+  return {
+    sdk: sdks.resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER),
+    library: sdks.resolve<LibrarySDK>(MODULE_SDK_TOKENS.LIBRARY),
+    server,
+  };
 }
 
 export const TEST_SESSION = "designer-test-session";

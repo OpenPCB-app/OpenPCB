@@ -140,6 +140,14 @@ export function pointOnOrthogonalSegment(
   return false;
 }
 
+/** Whether a wire path has `point` on it, its corners and ends included. */
+export function pathTouchesPoint(path: readonly Point[], point: Point): boolean {
+  return path.some(
+    (b, index) =>
+      index > 0 && pointOnOrthogonalSegment(point, path[index - 1]!, b),
+  );
+}
+
 /** True iff `p` lies strictly INSIDE the axis-aligned segment [a,b] — on the
  *  segment but not equal to either endpoint. */
 export function pointStrictlyInsideOrthogonalSegment(

@@ -62,6 +62,7 @@ import type {
   DesignerCommentThread,
   DesignerCommentThreadStatus,
   DesignerCommentTodoStatus,
+  DesignerLabel,
   DesignerPlacedPart,
   DesignerPin,
   DesignerPrimitive,
@@ -100,7 +101,7 @@ import {
   LABEL_STEM_MM,
   SchematicAttachAnchor,
 } from "./SchematicAttachAnchor";
-import { NetPortalPicker, PwrRailPicker } from "./LabelPicker";
+import { NetNamePicker, type NetNameKind } from "./LabelPicker";
 import { openContextMenu } from "../../../../shared/frontend/context-menu";
 import type { ContextMenuGroup } from "../../../../shared/frontend/context-menu";
 import {
@@ -115,7 +116,11 @@ import {
   simplifyCollinearPath,
 } from "../../../../shared/schematic-routing/manhattan";
 import { planPinMove } from "../../../../shared/schematic-routing/move-plan";
-import { routeWireAvoidingNets } from "../../../../shared/schematic-routing/wire-obstacles";
+import {
+  routeWireAvoidingNets,
+  unitPins,
+} from "../../../../shared/schematic-routing/wire-obstacles";
+import { markNoConnect, mayStayOpen, openPinsOf } from "../lib/open-pins";
 import { computeWireCrossingGaps } from "../../../../shared/schematic-routing/crossing-gaps";
 import {
   dragWireSegment,
@@ -134,6 +139,8 @@ const PRIMITIVE_PIN_HIT_MM = 0.7;
 const WIRE_HIT_MM = 0.3;
 const LABEL_HIT_MM = 1.2;
 const PART_CENTER_FALLBACK_MM = 2.6;
+/** Around a unit's pin columns: a supply box has its pins in one column. */
+const UNIT_HIT_PADDING_MM = 2.54;
 
 // Local-space (mm) AABB per primitive kind, matching the geometry drawn in
 // SchematicPrimitivesLayer. Connection point is at (0, 0); the rest of the
@@ -167,6 +174,12 @@ interface SelectionState {
   wireIds: Set<string>;
   labelIds: Set<string>;
   primitiveIds: Set<string>;
+}
+
+/** One entity under the cursor; a pin id may be a port's `primitive:<id>`. */
+interface SchematicPick {
+  kind: "pin" | "label" | "primitive" | "wire" | "part";
+  id: string;
 }
 
 type ArmedPrimitive =
@@ -234,6 +247,8 @@ export interface SchematicCanvasHandle {
    * supplying an empty string lets the canvas open its inline picker.
    */
   armPrimitive(kind: DesignerPrimitiveKind, text?: string): void;
+  /** Ask for a net name; the next click then places the label. */
+  placeNetLabel(): void;
   /**
    * Arm the next click for a component placement. Click canvas to place;
    * Esc cancels.
@@ -258,7 +273,6 @@ interface SchematicCanvasProps {
     nonce: number;
   } | null;
   wireSourcePinId: string | null;
-  labelDraftText: string;
   canUndo?: boolean;
   canRedo?: boolean;
   draggingComponentId: string | null;
@@ -474,6 +488,39 @@ function worldToPartLocalMm(
     x: part.mirrored ? -rotatedX : rotatedX,
     y: rotatedY,
   };
+}
+
+/**
+ * The boxes that select a part, in its own frame: the drawing's box, or one per
+ * unit where units are drawn apart, so the space between them stays free.
+ */
+function partHitBoxesMm(part: DesignerPlacedPart): BoundsMm[] {
+  const { bounds } = part.symbol.preview;
+  if (!bounds) return [];
+  const units = unitPins(part);
+  if (units.length < 2) return [bounds];
+  return units.map((pins) => {
+    const xs = pins.map((pin) => Units.nmToMm(pin.localPositionNm.x));
+    return {
+      minX: Math.min(...xs) - UNIT_HIT_PADDING_MM,
+      minY: bounds.minY,
+      maxX: Math.max(...xs) + UNIT_HIT_PADDING_MM,
+      maxY: bounds.maxY,
+    };
+  });
+}
+
+/** The part or port a pin belongs to. */
+function ownerOfPin(
+  pinId: string,
+  projection: DesignerSchematicProjection,
+): SchematicPick | null {
+  if (pinId.startsWith("primitive:"))
+    return { kind: "primitive", id: pinId.slice("primitive:".length) };
+  const part = projection.parts.find((each) =>
+    each.pins.some((pin) => pin.id === pinId),
+  );
+  return part ? { kind: "part", id: part.id } : null;
 }
 
 function worldBoundsForPart(
@@ -902,7 +949,6 @@ export const SchematicCanvas = forwardRef<
 >(function SchematicCanvas(props, ref): ReactElement {
   const {
     projection,
-    labelDraftText,
     canUndo = false,
     canRedo = false,
     draggingComponentId,
@@ -970,8 +1016,13 @@ export const SchematicCanvas = forwardRef<
   const [armedPrimitive, setArmedPrimitive] = useState<ArmedPrimitive>(null);
   const [armedComponentDetail, setArmedComponentDetail] =
     useState<LibraryComponentPlacementDetail | null>(null);
-  const [pwrPickerOpen, setPwrPickerOpen] = useState(false);
-  const [netPortalPickerOpen, setNetPortalPickerOpen] = useState(false);
+  /** The open "which name?" dialog. A net name is never guessed. */
+  const [namePicker, setNamePicker] = useState<NetNameKind | null>(null);
+  const armGround = useCallback(() => {
+    setArmedComponentDetail(null);
+    setArmedLabelText(null);
+    setArmedPrimitive({ kind: "gnd" });
+  }, []);
 
   // Single optimistic source of truth: the raw projection with any in-flight
   // move overlaid (parts/primitives at committed positions, pins shifted,
@@ -1289,8 +1340,7 @@ export const SchematicCanvas = forwardRef<
       setArmedComponentDetail(null);
       setArmedLabelText(null);
       setArmedPrimitive(null);
-      setPwrPickerOpen(false);
-      setNetPortalPickerOpen(false);
+      setNamePicker(null);
       setWireSession(null);
       actions.setWireSourcePinId(null);
       if (kind === "gnd") {
@@ -1302,7 +1352,7 @@ export const SchematicCanvas = forwardRef<
         if (railText && railText.length > 0) {
           setArmedPrimitive({ kind: "pwr", railText });
         } else {
-          setPwrPickerOpen(true);
+          setNamePicker("pwr");
         }
         return;
       }
@@ -1311,14 +1361,20 @@ export const SchematicCanvas = forwardRef<
       if (portalText && portalText.length > 0) {
         setArmedPrimitive({ kind: "net_portal", portalText });
       } else {
-        setNetPortalPickerOpen(true);
+        setNamePicker("net_portal");
       }
+    },
+    placeNetLabel() {
+      setArmedComponentDetail(null);
+      setArmedPrimitive(null);
+      setWireSession(null);
+      actions.setWireSourcePinId(null);
+      setNamePicker("label");
     },
     armComponentPlacement(detail) {
       setArmedLabelText(null);
       setArmedPrimitive(null);
-      setPwrPickerOpen(false);
-      setNetPortalPickerOpen(false);
+      setNamePicker(null);
       finalizeDragRef.current(false);
       setWireSession(null);
       actions.setWireSourcePinId(null);
@@ -1689,6 +1745,66 @@ export const SchematicCanvas = forwardRef<
     [effectiveProjection, renderedPrimitivePositionNm],
   );
 
+  const hitPartId = useCallback(
+    (worldNm: PointNm): string | null => {
+      if (!effectiveProjection) {
+        return null;
+      }
+      const cursorMm = toMm(worldNm);
+
+      for (const part of effectiveProjection.parts) {
+        const positionNm = renderedPartPositionNm(part);
+        const local = worldToPartLocalMm(part, cursorMm, positionNm);
+        if (
+          partHitBoxesMm(part).some(
+            (box) =>
+              local.x >= box.minX &&
+              local.x <= box.maxX &&
+              local.y >= box.minY &&
+              local.y <= box.maxY,
+          )
+        ) {
+          return part.id;
+        }
+      }
+
+      let bestPartId: string | null = null;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (const part of effectiveProjection.parts) {
+        const position = toMm(renderedPartPositionNm(part));
+        const d = distanceMm(cursorMm, position);
+        if (d < bestDistance) {
+          bestDistance = d;
+          bestPartId = part.id;
+        }
+      }
+      return bestDistance <= PART_CENTER_FALLBACK_MM ? bestPartId : null;
+    },
+    [effectiveProjection, renderedPartPositionNm],
+  );
+
+  /**
+   * What is under the cursor. Hovering, clicking and the context menu all ask
+   * this, so what lights up is what a click takes. The small targets come first:
+   * a symbol's box is generous, and a wire that runs through it must stay
+   * selectable.
+   */
+  const pickAt = useCallback(
+    (worldNm: PointNm): SchematicPick | null => {
+      const pin = hitPin(worldNm);
+      if (pin) return { kind: "pin", id: pin.id };
+      const labelId = hitLabelId(worldNm);
+      if (labelId) return { kind: "label", id: labelId };
+      const primitiveId = hitPrimitiveId(worldNm);
+      if (primitiveId) return { kind: "primitive", id: primitiveId };
+      const wire = hitWire(worldNm);
+      if (wire) return { kind: "wire", id: wire.wire.id };
+      const partId = hitPartId(worldNm);
+      return partId ? { kind: "part", id: partId } : null;
+    },
+    [hitPin, hitLabelId, hitPrimitiveId, hitWire, hitPartId],
+  );
+
   // Net highlight (hover + selection pin). Element id -> net id lookup from
   // the same projection.nets ERC/netlist use.
   const netIndex = useMemo(
@@ -1715,16 +1831,11 @@ export const SchematicCanvas = forwardRef<
     [hoverNetStore],
   );
 
-  // Priority pin > label > primitive > wire.
   hoverResolveRef.current = (worldNm) => {
-    const pin = hitPin(worldNm);
-    if (pin) return netOfPin(netIndex, pin.id);
-    const labelId = hitLabelId(worldNm);
-    if (labelId) return netIndex.label.get(labelId) ?? null;
-    const primitiveId = hitPrimitiveId(worldNm);
-    if (primitiveId) return netIndex.primitive.get(primitiveId) ?? null;
-    const wire = hitWire(worldNm);
-    return wire ? (netIndex.wire.get(wire.wire.id) ?? null) : null;
+    const pick = pickAt(worldNm);
+    if (!pick || pick.kind === "part") return null;
+    if (pick.kind === "pin") return netOfPin(netIndex, pick.id);
+    return netIndex[pick.kind].get(pick.id) ?? null;
   };
 
   const cancelHover = useCallback(() => {
@@ -1790,45 +1901,6 @@ export const SchematicCanvas = forwardRef<
       useDesignerHighlight.getState().clear();
     }
   }, [effectiveProjection, highlightedNetId, netIndex]);
-
-  const hitPartId = useCallback(
-    (worldNm: PointNm): string | null => {
-      if (!effectiveProjection) {
-        return null;
-      }
-      const cursorMm = toMm(worldNm);
-
-      for (const part of effectiveProjection.parts) {
-        const positionNm = renderedPartPositionNm(part);
-        const bounds = part.symbol.preview.bounds;
-        if (!bounds) {
-          continue;
-        }
-        const local = worldToPartLocalMm(part, cursorMm, positionNm);
-        if (
-          local.x >= bounds.minX &&
-          local.x <= bounds.maxX &&
-          local.y >= bounds.minY &&
-          local.y <= bounds.maxY
-        ) {
-          return part.id;
-        }
-      }
-
-      let bestPartId: string | null = null;
-      let bestDistance = Number.POSITIVE_INFINITY;
-      for (const part of effectiveProjection.parts) {
-        const position = toMm(renderedPartPositionNm(part));
-        const d = distanceMm(cursorMm, position);
-        if (d < bestDistance) {
-          bestDistance = d;
-          bestPartId = part.id;
-        }
-      }
-      return bestDistance <= PART_CENTER_FALLBACK_MM ? bestPartId : null;
-    },
-    [effectiveProjection, renderedPartPositionNm],
-  );
 
   const commitWireToPin = useCallback(
     async (
@@ -1952,8 +2024,7 @@ export const SchematicCanvas = forwardRef<
           armedLabelText ||
           armedPrimitive ||
           armedComponentDetail ||
-          pwrPickerOpen ||
-          netPortalPickerOpen
+          namePicker
         ) {
           event.preventDefault();
           setWireSession(null);
@@ -1964,8 +2035,7 @@ export const SchematicCanvas = forwardRef<
           setArmedLabelText(null);
           setArmedPrimitive(null);
           setArmedComponentDetail(null);
-          setPwrPickerOpen(false);
-          setNetPortalPickerOpen(false);
+          setNamePicker(null);
           actions.setWireSourcePinId(null);
         }
         return;
@@ -2002,9 +2072,17 @@ export const SchematicCanvas = forwardRef<
 
         // Wires connected to deleted parts/primitives are cascade-deleted
         // by the backend. Exclude those from explicit deletion to avoid
-        // "not found" errors.
+        // "not found" errors. A junction is different: wires that can be
+        // joined outlive it, so a selected wire is deleted by name.
         const partIdsToDelete = new Set(selection.partIds);
-        const primitiveIdsToDelete = new Set(selection.primitiveIds);
+        const primitiveIdsToDelete = new Set(
+          projection.primitives.flatMap((primitive) =>
+            primitive.kind !== "junction" &&
+            selection.primitiveIds.has(primitive.id)
+              ? [primitive.id]
+              : [],
+          ),
+        );
         const wireIdsToDelete = new Set(selection.wireIds);
         const pinReferencesDeletedEntity = (pinId: string): boolean => {
           if (pinId.startsWith("primitive:")) {
@@ -2103,25 +2181,25 @@ export const SchematicCanvas = forwardRef<
 
       if (matchesShortcut(event, "L")) {
         event.preventDefault();
-        setArmedLabelText(labelDraftText.trim() || "NET");
+        setNamePicker("label");
         return;
       }
 
       if (matchesShortcut(event, "G")) {
         event.preventDefault();
-        setArmedPrimitive({ kind: "gnd" });
+        armGround();
         return;
       }
 
       if (matchesShortcut(event, "P")) {
         event.preventDefault();
-        setPwrPickerOpen(true);
+        setNamePicker("pwr");
         return;
       }
 
       if (matchesShortcut(event, "H")) {
         event.preventDefault();
-        setNetPortalPickerOpen(true);
+        setNamePicker("net_portal");
         return;
       }
 
@@ -2146,9 +2224,7 @@ export const SchematicCanvas = forwardRef<
     armedLabelText,
     armedPrimitive,
     armedComponentDetail,
-    pwrPickerOpen,
-    netPortalPickerOpen,
-    labelDraftText,
+    namePicker,
     marquee,
     projection,
     selection,
@@ -2465,9 +2541,7 @@ export const SchematicCanvas = forwardRef<
         const snappedWorldNm = snap(worldNm);
         const pin = hitPin(worldNm);
         const wireHit = hitWire(worldNm);
-        const partId = hitPartId(worldNm);
-        const labelId = hitLabelId(worldNm);
-        const primitiveId = hitPrimitiveId(worldNm);
+        const pick = pickAt(worldNm);
 
         if (commentMode && onCreateComment) {
           const r = wrapperRef.current?.getBoundingClientRect();
@@ -2475,17 +2549,7 @@ export const SchematicCanvas = forwardRef<
             anchor: {
               surface: "schematic",
               pointNm: snappedWorldNm,
-              entity: pin
-                ? { kind: "pin", id: pin.id }
-                : wireHit
-                  ? { kind: "wire", id: wireHit.wire.id }
-                  : partId
-                    ? { kind: "part", id: partId }
-                    : labelId
-                      ? { kind: "label", id: labelId }
-                      : primitiveId
-                        ? { kind: "primitive", id: primitiveId }
-                        : undefined,
+              entity: pick ?? undefined,
               sourceRevision: projection.revision,
             },
             screen: {
@@ -2517,17 +2581,18 @@ export const SchematicCanvas = forwardRef<
         }
 
         if (armedLabelText) {
-          const text = armedLabelText.trim();
-          if (!text) {
-            setArmedLabelText(null);
-            return;
-          }
+          const positionNm = pin?.worldPositionNm ?? snappedWorldNm;
           void actions
             .dispatchCommand({
               type: "upsert_label",
-              text,
-              labelId: labelId ?? undefined,
-              positionNm: snappedWorldNm,
+              text: armedLabelText,
+              // Only a label on this very point is renamed. A net does not lose
+              // its name because another label is placed close by.
+              labelId: projection.labels.find(
+                ({ positionNm: at }) =>
+                  at.x === positionNm.x && at.y === positionNm.y,
+              )?.id,
+              positionNm,
             })
             .then(() => {
               setArmedLabelText(null);
@@ -2642,7 +2707,8 @@ export const SchematicCanvas = forwardRef<
           return;
         }
 
-        if (partId) {
+        if (pick?.kind === "part") {
+          const partId = pick.id;
           marquee.cancelMarquee();
           setWireSession(null);
 
@@ -2715,7 +2781,7 @@ export const SchematicCanvas = forwardRef<
           return;
         }
 
-        if (wireHit) {
+        if (wireHit && pick?.kind === "wire") {
           const nextSelection = cloneSelection(selection);
           if (event.modifiers.shift) {
             if (nextSelection.wireIds.has(wireHit.wire.id)) {
@@ -2751,7 +2817,8 @@ export const SchematicCanvas = forwardRef<
           return;
         }
 
-        if (labelId) {
+        if (pick?.kind === "label") {
+          const labelId = pick.id;
           const nextSelection = cloneSelection(selection);
           if (event.modifiers.shift) {
             if (nextSelection.labelIds.has(labelId)) {
@@ -2771,7 +2838,8 @@ export const SchematicCanvas = forwardRef<
           return;
         }
 
-        if (primitiveId) {
+        if (pick?.kind === "primitive") {
+          const primitiveId = pick.id;
           marquee.cancelMarquee();
           setWireSession(null);
 
@@ -2866,15 +2934,24 @@ export const SchematicCanvas = forwardRef<
           y: Math.round(event.worldPoint.y),
         };
 
-        const pin = hitPin(worldNm);
-        const wireHit = hitWire(worldNm);
-        const partId = hitPartId(worldNm);
-        const labelId = hitLabelId(worldNm);
-        const primitiveId = hitPrimitiveId(worldNm);
+        const pick = pickAt(worldNm);
+        // A pin has no menu of its own: it opens the one of its part or port.
+        const target =
+          pick?.kind === "pin" ? ownerOfPin(pick.id, projection) : pick;
+        const idOf = (kind: SchematicPick["kind"]) =>
+          target?.kind === kind ? target.id : null;
+        const partId = idOf("part");
+        const wireId = idOf("wire");
+        const labelId = idOf("label");
+        const primitiveId = idOf("primitive");
 
         const groups: ContextMenuGroup[] = [];
 
         if (partId) {
+          const openPins = openPinsOf(partId, projection);
+          const pinsToMark = openPins.some((pin) => pin.id === pick?.id)
+            ? openPins.filter((pin) => pin.id === pick?.id)
+            : openPins.filter(mayStayOpen);
           if (!selection.partIds.has(partId)) {
             setSelection({
               partIds: new Set([partId]),
@@ -2932,6 +3009,24 @@ export const SchematicCanvas = forwardRef<
                     );
                 },
               },
+              ...(pinsToMark.length > 0
+                ? [
+                    {
+                      kind: "action" as const,
+                      id: "mark-no-connect",
+                      label:
+                        pinsToMark.length === 1
+                          ? `Mark pin ${pinsToMark[0]!.number ?? pinsToMark[0]!.name} no-connect`
+                          : `Mark ${pinsToMark.length} unconnected pins no-connect`,
+                      onSelect: () => {
+                        void markNoConnect(
+                          actions,
+                          pinsToMark.map((pin) => pin.id),
+                        );
+                      },
+                    },
+                  ]
+                : []),
               {
                 kind: "separator",
                 id: "sep-rotate-delete",
@@ -2959,11 +3054,11 @@ export const SchematicCanvas = forwardRef<
               },
             ],
           });
-        } else if (wireHit) {
-          if (!selection.wireIds.has(wireHit.wire.id)) {
+        } else if (wireId) {
+          if (!selection.wireIds.has(wireId)) {
             setSelection({
               partIds: new Set(),
-              wireIds: new Set([wireHit.wire.id]),
+              wireIds: new Set([wireId]),
               labelIds: new Set(),
               primitiveIds: new Set(),
             });
@@ -2981,7 +3076,7 @@ export const SchematicCanvas = forwardRef<
                   void actions
                     .dispatchCommand({
                       type: "delete_entity",
-                      entityId: wireHit.wire.id,
+                      entityId: wireId,
                       entityKind: "wire",
                     })
                     .then(() => setSelection(emptySelection()))
@@ -3152,22 +3247,21 @@ export const SchematicCanvas = forwardRef<
                   id: "place-gnd",
                   label: "Place GND",
                   shortcut: "G",
-                  onSelect: () => setArmedPrimitive({ kind: "gnd" }),
+                  onSelect: armGround,
                 },
                 {
                   kind: "action",
                   id: "place-pwr",
                   label: "Place PWR",
                   shortcut: "P",
-                  onSelect: () => setPwrPickerOpen(true),
+                  onSelect: () => setNamePicker("pwr"),
                 },
                 {
                   kind: "action",
                   id: "place-label",
                   label: "Place net label",
                   shortcut: "L",
-                  onSelect: () =>
-                    setArmedLabelText(labelDraftText.trim() || "NET"),
+                  onSelect: () => setNamePicker("label"),
                 },
               ],
             },
@@ -3188,17 +3282,7 @@ export const SchematicCanvas = forwardRef<
                     anchor: {
                       surface: "schematic",
                       pointNm: snap(worldNm),
-                      entity: pin
-                        ? { kind: "pin", id: pin.id }
-                        : wireHit
-                          ? { kind: "wire", id: wireHit.wire.id }
-                          : partId
-                            ? { kind: "part", id: partId }
-                            : labelId
-                              ? { kind: "label", id: labelId }
-                              : primitiveId
-                                ? { kind: "primitive", id: primitiveId }
-                                : undefined,
+                      entity: pick ?? undefined,
                       sourceRevision: projection.revision,
                     },
                     screen: {
@@ -3279,6 +3363,7 @@ export const SchematicCanvas = forwardRef<
       armedPrimitive,
       armedComponentDetail,
       armDrag,
+      armGround,
       cancelHover,
       commentMode,
       commentThreads,
@@ -3290,16 +3375,13 @@ export const SchematicCanvas = forwardRef<
       draggingComponentId,
       effectiveProjection,
       finalizeDrag,
-      hitLabelId,
-      hitPartId,
       hitPin,
-      hitPrimitiveId,
       hitWire,
-      labelDraftText,
       menuOwnerId,
       marquee,
       onCreateComment,
       onSelectCommentThread,
+      pickAt,
       pinById,
       projection,
       renderedPartPositionNm,
@@ -3497,6 +3579,15 @@ export const SchematicCanvas = forwardRef<
     renderedPrimitivePositionNm,
   ]);
 
+  const labelGhost: DesignerLabel | null =
+    armedLabelText && cursorNm
+      ? {
+          id: "label-ghost",
+          text: armedLabelText,
+          positionNm: hitPin(cursorNm)?.worldPositionNm ?? snap(cursorNm),
+        }
+      : null;
+
   const primitiveGhost: DesignerPrimitive | null = useMemo(() => {
     if (!armedPrimitive || !cursorNm) return null;
     const snapped = hitPin(cursorNm)?.worldPositionNm ?? snap(cursorNm);
@@ -3573,7 +3664,9 @@ export const SchematicCanvas = forwardRef<
           parts={effectiveProjection?.parts ?? []}
           renderedPartPositionNm={renderedPartPositionNm}
           selection={selection}
-          labels={displayedLabels}
+          labels={
+            labelGhost ? [...displayedLabels, labelGhost] : displayedLabels
+          }
           primitives={displayedPrimitives}
           primitiveGhost={primitiveGhost}
           junctions={effectiveProjection?.junctions ?? []}
@@ -3620,22 +3713,24 @@ export const SchematicCanvas = forwardRef<
           await onToggleCommentReaction?.(thread, messageId, emoji);
         }}
       />
-      {pwrPickerOpen ? (
-        <PwrRailPicker
-          onPick={(railText) => {
-            setPwrPickerOpen(false);
-            setArmedPrimitive({ kind: "pwr", railText });
+      {namePicker ? (
+        <NetNamePicker
+          kind={namePicker}
+          onPick={(name) => {
+            setNamePicker(null);
+            setArmedComponentDetail(null);
+            setArmedLabelText(namePicker === "label" ? name : null);
+            setArmedPrimitive(
+              namePicker === "pwr"
+                ? { kind: "pwr", railText: name }
+                : namePicker === "net_portal"
+                  ? { kind: "net_portal", portalText: name }
+                  : null,
+            );
+            // Back to the canvas, so Escape still cancels the placement.
+            wrapperRef.current?.focus();
           }}
-          onCancel={() => setPwrPickerOpen(false)}
-        />
-      ) : null}
-      {netPortalPickerOpen ? (
-        <NetPortalPicker
-          onPick={(portalText) => {
-            setNetPortalPickerOpen(false);
-            setArmedPrimitive({ kind: "net_portal", portalText });
-          }}
-          onCancel={() => setNetPortalPickerOpen(false)}
+          onCancel={() => setNamePicker(null)}
         />
       ) : null}
     </section>
@@ -4000,7 +4095,8 @@ function SchematicScene({
               ]}
               renderOrder={RENDER_ORDER.JUNCTIONS}
             >
-              <circleGeometry args={[0.1, 24]} />
+              {/* Clearly wider than a wire, or a joint reads as a crossing. */}
+              <circleGeometry args={[SYMBOL_PIN_DOT_RADIUS_MM, 24]} />
               <meshBasicMaterial
                 color={t.junctionColor}
                 depthTest={false}
@@ -4018,7 +4114,7 @@ function SchematicScene({
               position={[Units.nmToMm(point.x), Units.nmToMm(point.y), 0]}
               renderOrder={RENDER_ORDER.PREVIEW}
             >
-              <circleGeometry args={[0.14, 24]} />
+              <circleGeometry args={[SYMBOL_PIN_DOT_RADIUS_MM * 1.4, 24]} />
               <meshBasicMaterial
                 color={t.wirePreviewColor}
                 depthTest={false}

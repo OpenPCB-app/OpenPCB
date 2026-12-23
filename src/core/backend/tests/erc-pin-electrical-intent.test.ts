@@ -73,6 +73,8 @@ describe("pin-bound electrical intent ERC", () => {
     expect(after.nets.find((net) => net.pinIds.includes("source"))!.pinIds).toEqual(["source"]);
     expect(runErc(after).violations.map((violation) => violation.anchors)).toEqual([
       [{ kind: "pin", pinId: "other" }],
+      // The rail name reaches this one pin only.
+      [{ kind: "label", labelId: "rail" }],
     ]);
   });
 

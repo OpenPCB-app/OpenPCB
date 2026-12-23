@@ -91,7 +91,7 @@ async function mountSchematic(dispatchCommand = vi.fn(), dispatchCommandsBatch =
       <SchematicCanvas
         {...({
           projection, selectedPartId: null, selectedPinId: null, selectedLabelId: null,
-          wireSourcePinId: null, labelDraftText: "", draggingComponentId: null,
+          wireSourcePinId: null, draggingComponentId: null,
           dragPlacementLoading: false, dragPlacementDetail: null, dragGhostNm: null, actions,
         } as unknown as React.ComponentProps<typeof SchematicCanvas>)}
       />,

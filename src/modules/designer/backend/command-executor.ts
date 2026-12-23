@@ -1,4 +1,4 @@
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { validateSiRulesForSave } from "../../../shared/drc/si/rule-input-validation";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
@@ -51,6 +51,7 @@ import {
   type PlacementCommand,
 } from "./commands/batch";
 import { applyRefreshPartFootprint } from "./commands/refresh-footprint";
+import { settleJunctions } from "./commands/settle-junctions";
 import { applyPinElectricalIntent } from "./commands/pin-electrical-intent";
 import { planDuplicatePart } from "./commands/duplicate-part";
 import {
@@ -253,6 +254,8 @@ export interface ExecuteDesignerCommandParams {
   >;
   /** Present for every `pcb_*` command (see `PcbRowsBefore`). */
   pcbBefore?: PcbRowsBefore;
+  /** One step of a batch: the batch tidies up once, after its last step. */
+  isBatchStep?: boolean;
   onNetRebindApplied?: (delta: RawNetRebindDelta) => void;
 }
 
@@ -1159,10 +1162,18 @@ export function executeDesignerCommand(
           timestamp,
           identityMode,
           placeComponentDetail: null,
+          isBatchStep: true,
           ...(step.pcbBefore ? { pcbBefore: step.pcbBefore } : {}),
         }),
       executePlacements: (group) =>
         executePlacementCommands({ ...group, designId, revision, timestamp }),
+      afterDeletes: (batchTx) =>
+        settleJunctions({
+          tx: batchTx,
+          designId,
+          before: projection,
+          timestamp,
+        }),
     });
   }
   const normalized = normalizeCommandNetReferences({
@@ -2789,19 +2800,19 @@ export function executeDesignerCommand(
       if (trimmed.length === 0) {
         return invalidPrimitive("reference must not be empty");
       }
-      const existing = tx
+      // "r1" next to "R1" reads as one part in the BOM and placement files.
+      const taken = tx
         .select({ id: schematicParts.id })
         .from(schematicParts)
         .where(
           and(
             eq(schematicParts.designId, designId),
-            eq(schematicParts.reference, trimmed),
+            ne(schematicParts.id, command.partId),
+            eq(sql`lower(trim(${schematicParts.reference}))`, trimmed.toLowerCase()),
           ),
         )
         .get();
-      if (existing && existing.id !== command.partId) {
-        return duplicateReference(trimmed);
-      }
+      if (taken) return duplicateReference(trimmed);
       updates.reference = trimmed;
     }
 
@@ -2948,29 +2959,24 @@ export function executeDesignerCommand(
         .where(eq(schematicWires.id, command.entityId))
         .run();
     } else if (command.entityKind === "primitive") {
-      const primitive = tx
-        .select({ id: schematicPrimitives.id })
-        .from(schematicPrimitives)
-        .where(
-          and(
-            eq(schematicPrimitives.designId, designId),
-            eq(schematicPrimitives.id, command.entityId),
-          ),
-        )
-        .get();
+      const primitive = loadPrimitiveById(tx, designId, command.entityId);
       if (!primitive) return entityNotFound(command.entityId, "primitive");
-      const synthPinId = primitivePinId(command.entityId);
-      tx.delete(schematicWires)
-        .where(
-          and(
-            eq(schematicWires.designId, designId),
-            or(
-              eq(schematicWires.sourcePinId, synthPinId),
-              eq(schematicWires.targetPinId, synthPinId),
+      // The wires at a deleted junction may still have somewhere to go:
+      // `settleJunctions` decides, once every delete of this action is done.
+      if (primitive.kind !== "junction") {
+        const synthPinId = primitivePinId(command.entityId);
+        tx.delete(schematicWires)
+          .where(
+            and(
+              eq(schematicWires.designId, designId),
+              or(
+                eq(schematicWires.sourcePinId, synthPinId),
+                eq(schematicWires.targetPinId, synthPinId),
+              ),
             ),
-          ),
-        )
-        .run();
+          )
+          .run();
+      }
       tx.delete(schematicPrimitives)
         .where(eq(schematicPrimitives.id, command.entityId))
         .run();
@@ -2990,6 +2996,8 @@ export function executeDesignerCommand(
         .where(eq(schematicLabels.id, command.entityId))
         .run();
     }
+    if (!params.isBatchStep)
+      settleJunctions({ tx, designId, before: projection, timestamp });
     return okResult(
       bumpRevision(tx, designId, revision, timestamp),
       command.entityId,

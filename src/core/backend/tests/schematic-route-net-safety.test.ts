@@ -44,6 +44,12 @@ const SYMBOLS = {
     [2, 4],
     [2, -4],
   ],
+  /** Inputs on the left, output on the right. */
+  opAmp: [
+    [-6, 2],
+    [-6, -2],
+    [6, 0],
+  ],
 } as const;
 type SymbolName = keyof typeof SYMBOLS;
 
@@ -204,6 +210,30 @@ describe("schematic auto-router keeps nets apart", () => {
     ];
     const { wires } = wireUp(parts, nets);
     expect(circuit(projection(parts, wires))).toEqual(expectedCircuit(nets));
+  });
+
+  test("a wire from a corner pin to the other side goes around the body", () => {
+    // Op-amp feedback: the output is on the right, the input is the lower left
+    // pin. The body reaches 2.54 mm past the input pins.
+    const parts = [part("U1", "opAmp", 0, 0)];
+    const { wires } = wireUp(parts, [["U1:2", "U1:1"]]);
+    expect(wires[0]!.pointsNm.map(({ x, y }) => [x / GRID, y / GRID])).toEqual([
+      [6, 0],
+      [6, -4],
+      [-6, -4],
+      [-6, -2],
+    ]);
+  });
+
+  test("a part right next to the body does not open a way through it", () => {
+    const parts = [part("U1", "opAmp", 0, 0), part("R1", "twoPin", 0, 6, true)];
+    const { wires } = wireUp(parts, [["R1:0", "U1:1"]]);
+    expect(wires[0]!.pointsNm.map(({ x, y }) => [x / GRID, y / GRID])).toEqual([
+      [0, 3],
+      [-7, 3],
+      [-7, -2],
+      [-6, -2],
+    ]);
   });
 
   test("random circuits derive exactly the netlist that was wired", () => {

@@ -8,6 +8,7 @@ import type {
   DesignerSchematicProjection,
   ErcAnchor,
   ErcSeverity,
+  ErcViolation,
 } from "../../../../sdks";
 import { createDesignerApi } from "../api";
 import { useErcStore } from "../stores/erc-store";
@@ -20,6 +21,7 @@ import {
   netBoundsMm,
   partBoundsMm,
   pointBoundsMm,
+  wireBoundsMm,
   type BoundsMm,
 } from "./OutlinePanel/bounds";
 
@@ -36,12 +38,28 @@ export interface DesignerErcViewProps {
     labelIds?: string[];
   }): void;
   onFrameBoundsMm(bounds: BoundsMm): void;
+  /** Marks pins as unused on purpose; false when that failed. */
+  onMarkNoConnect(pinIds: string[]): Promise<boolean>;
   /** When provided, the header shows a close (×) button. */
   onClose?: () => void;
 }
 
 const SEVERITIES: readonly ErcSeverity[] = ["error", "warning", "info"];
-const ROW_COLS = "12px 150px 1fr";
+const ROW_COLS = "12px minmax(0,1fr) auto";
+
+/** The pins a row reports as unconnected, which can be marked no-connect here.
+ *  Not a power pin: that one is an error, and marking it only hides it. */
+function unusedPinIds(violation: ErcViolation): string[] {
+  if (
+    violation.severity === "error" ||
+    (violation.code !== "UNCONNECTED_PIN" &&
+      violation.code !== "UNCONNECTED_INPUT_PIN")
+  )
+    return [];
+  return violation.anchors.flatMap((anchor) =>
+    anchor.kind === "pin" ? [anchor.pinId] : [],
+  );
+}
 
 /**
  * Resolve an ERC anchor to a canvas selection + a frame box.
@@ -71,6 +89,11 @@ function resolveAnchor(
       selection: { wireIds: [...net.wireIds] },
       bounds: netBoundsMm(net, projection),
     };
+  }
+  if (anchor.kind === "wire") {
+    const wire = projection.wires.find((w) => w.id === anchor.wireId);
+    if (!wire) return null;
+    return { selection: { wireIds: [wire.id] }, bounds: wireBoundsMm(wire) };
   }
   if (anchor.kind === "label" || anchor.kind === "primitive") {
     return detachedErcAnchorTarget(anchor, projection);
@@ -103,6 +126,10 @@ function anchorLabel(
       projection.nets.find((n) => n.id === anchor.netId)?.name ?? anchor.netId
     );
   }
+  if (anchor.kind === "wire") {
+    const net = projection.nets.find((n) => n.wireIds.includes(anchor.wireId));
+    return net ? `Wire of ${net.name}` : "Wire";
+  }
   if (anchor.kind === "label" || anchor.kind === "primitive") {
     return (
       detachedErcAnchorTarget(anchor, projection)?.label ??
@@ -130,6 +157,7 @@ export function DesignerErcView({
   projection,
   onSelectOnCanvas,
   onFrameBoundsMm,
+  onMarkNoConnect,
   onClose,
 }: DesignerErcViewProps): ReactElement {
   const api = useMemo(
@@ -166,7 +194,12 @@ export function DesignerErcView({
     const all = report?.violations ?? [];
     return all
       .map((violation, index) => ({ violation, index }))
-      .filter(({ violation }) => filter.has(violation.severity));
+      .filter(({ violation }) => filter.has(violation.severity))
+      .sort(
+        (a, b) =>
+          SEVERITIES.indexOf(a.violation.severity) -
+          SEVERITIES.indexOf(b.violation.severity),
+      );
   }, [report, filter]);
 
   const reportState = validationReportState({
@@ -289,35 +322,59 @@ export function DesignerErcView({
               <span>Violation</span>
               <span />
             </TableHeaderRow>
-            {rows.map(({ violation, index }) => (
-              <TableRow
-                key={`${violation.code}:${index}`}
-                cols={ROW_COLS}
-                selected={index === selectedIndex}
-                role="button"
-                tabIndex={0}
-                title={`${violation.code} · ${violation.anchors
-                  .map((anchor) => anchorLabel(anchor, projection))
-                  .filter(Boolean)
-                  .join(" ↔ ")}`}
-                onClick={() => showViolation(index)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    showViolation(index);
-                  }
-                }}
-                className="cursor-pointer"
-              >
-                <SeverityDiamond severity={violation.severity} />
-                <span className="truncate font-medium text-text-strong">
-                  {violation.code}
-                </span>
-                <span className="truncate text-text-tertiary">
-                  {violation.message}
-                </span>
-              </TableRow>
-            ))}
+            {rows.map(({ violation, index }) => {
+              const unusedPins = unusedPinIds(violation);
+              return (
+                <TableRow
+                  key={`${violation.code}:${index}`}
+                  cols={ROW_COLS}
+                  selected={index === selectedIndex}
+                  role="button"
+                  tabIndex={0}
+                  title={`${violation.code} · ${violation.anchors
+                    .map((anchor) => anchorLabel(anchor, projection))
+                    .filter(Boolean)
+                    .join(" ↔ ")}`}
+                  onClick={() => showViolation(index)}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      showViolation(index);
+                    }
+                  }}
+                  className="min-h-[22px] cursor-pointer"
+                  height="auto"
+                >
+                  <SeverityDiamond severity={violation.severity} />
+                  <span className="py-1">
+                    <span className="block text-text-strong">
+                      {violation.message}
+                    </span>
+                    <span className="block truncate text-2xs text-text-tertiary">
+                      {violation.code}
+                    </span>
+                  </span>
+                  {unusedPins.length > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      title="This pin is unused on purpose. Marks it with an X and clears this entry"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void onMarkNoConnect(unusedPins).then((done) => {
+                          if (done) onRun();
+                        });
+                      }}
+                    >
+                      No-connect
+                    </Button>
+                  ) : (
+                    <span />
+                  )}
+                </TableRow>
+              );
+            })}
           </>
         ) : null}
       </div>

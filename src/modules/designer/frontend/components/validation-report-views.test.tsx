@@ -11,6 +11,7 @@ import { DesignerDrcView } from "./DesignerDrcView";
 
 const mocks = vi.hoisted(() => ({
   api: { runErc: vi.fn(), getDrcResult: vi.fn(), getPcbProjection: vi.fn() },
+  markNoConnect: vi.fn(async (_pinIds: string[]) => true),
   start: vi.fn(async () => {}),
   cancel: vi.fn(async () => {}),
 }));
@@ -45,6 +46,7 @@ function ercView(revision: number | null = 7): ReactElement {
   return createElement(DesignerErcView, {
     moduleId: "designer", designId: "design-1", projection,
     onSelectOnCanvas: vi.fn(), onFrameBoundsMm: vi.fn(),
+    onMarkNoConnect: mocks.markNoConnect,
   });
 }
 
@@ -110,6 +112,31 @@ describe("truthful ERC results", () => {
     expect(host.textContent).toContain("ERC backend down");
     expect(host.textContent).toContain("Previous ERC report: no reported violations");
     expect(host.querySelector("button")?.disabled).toBe(false);
+  });
+
+  test("an unconnected pin is marked no-connect from its row and the check runs again", async () => {
+    useErcStore.getState().setReport({
+      ...report(),
+      violations: [
+        { code: "UNCONNECTED_PIN", severity: "warning", message: "U1.3 is not connected", anchors: [{ kind: "pin", pinId: "u1:3" }] },
+        { code: "UNCONNECTED_INPUT_PIN", severity: "error", message: "U1.7 is a power pin", anchors: [{ kind: "pin", pinId: "u1:7" }] },
+      ],
+      summary: { errors: 1, warnings: 1, infos: 0 },
+    });
+    await render(ercView());
+    // Errors come first, and a chip without supply cannot be waved through.
+    expect(host.textContent!.indexOf("U1.7 is")).toBeLessThan(host.textContent!.indexOf("U1.3 is"));
+    const buttons = [...host.querySelectorAll("button")].filter((button) => button.textContent === "No-connect");
+    expect(buttons).toHaveLength(1);
+    expect(mocks.api.runErc).not.toHaveBeenCalled();
+    await act(async () => buttons[0]!.click());
+    expect(mocks.markNoConnect).toHaveBeenCalledWith(["u1:3"]);
+    expect(mocks.api.runErc).toHaveBeenCalledTimes(1);
+
+    // Nothing changed, so there is nothing to check again.
+    mocks.markNoConnect.mockResolvedValueOnce(false);
+    await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent === "No-connect")?.click());
+    expect(mocks.api.runErc).toHaveBeenCalledTimes(1);
   });
 
   test("absent and wrong-design reports never display an empty result", async () => {

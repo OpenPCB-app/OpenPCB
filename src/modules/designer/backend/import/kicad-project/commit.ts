@@ -201,7 +201,11 @@ export async function commitKicadProjectImport(
     LibraryComponentPlacementDetail | null
   >();
   for (const componentId of new Set(ingestion.componentByRefdes.values())) {
-    const detail = await library.resolveComponentForPlacement(componentId);
+    // A KiCad schematic places the units one by one, each at its own origin.
+    const detail = await library.resolveComponentForPlacement(
+      componentId,
+      "library",
+    );
     placementDetailByComponentId.set(componentId, detail);
   }
 

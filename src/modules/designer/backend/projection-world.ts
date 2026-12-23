@@ -44,7 +44,11 @@ import {
   orthogonalProjection,
   pointStrictlyInsideOrthogonalSegment,
 } from "./routing/manhattan";
-import { asPrimitiveFromPayload, insertPrimitiveRow } from "./primitive-store";
+import {
+  asPrimitiveFromPayload,
+  insertPrimitiveRow,
+  primitivePinId,
+} from "./primitive-store";
 import {
   designHeads,
   schematicLabels,
@@ -585,9 +589,20 @@ export function deriveNetComponents(
   parts: DesignerPlacedPart[],
   wires: DesignerWire[],
   labels: DesignerLabel[],
-  primitives: DesignerPrimitive[] = [],
+  allPrimitives: DesignerPrimitive[] = [],
 ): NetComponentsResult {
   const unionFind = new UnionFind();
+  // A junction node connects the wires that end on it. One without any is a
+  // leftover nobody can see, and must not join the wires that happen to run
+  // over it.
+  const wireEndPinIds = new Set(
+    wires.flatMap((wire) => [wire.sourcePinId, wire.targetPinId]),
+  );
+  const primitives = allPrimitives.filter(
+    (primitive) =>
+      primitive.kind !== "junction" ||
+      wireEndPinIds.has(primitivePinId(primitive.id)),
+  );
 
   // ── Connectivity policy (audit §4.1 + §4.9, fixed rule) ─────────────────
   // Point-like things (pins, labels, primitive connection points) live on
@@ -907,6 +922,22 @@ export function deriveNetComponents(
         const sortedLabels = [...net.names].sort((a, b) => a.localeCompare(b));
         name = sortedLabels[0] ?? `Net_${unnamedIndex++}`;
         if (sortedLabels.length > 0) nameSource = "label";
+      }
+      // A second name on a net disappears from the netlist: either one of them
+      // is a mistake, or two nets were joined by one. Rails against rails and
+      // labels on ground are reported above.
+      const lost = new Map(
+        [...net.portalTexts, ...(net.gndCount > 0 ? [] : net.names)]
+          .sort((a, b) => a.localeCompare(b))
+          .filter((text) => text.toUpperCase() !== name.toUpperCase())
+          .map((text) => [text.toUpperCase(), text] as const),
+      );
+      if (lost.size > 0) {
+        warnings.push({
+          code: "NET_NAME_CONFLICT",
+          netRoot: root,
+          detail: `Net "${name}" is also named ${[...lost.values()].map((text) => `"${text}"`).join(", ")}. Only "${name}" is used. Remove the wrong name, or separate the wires`,
+        });
       }
       return {
         key: root,

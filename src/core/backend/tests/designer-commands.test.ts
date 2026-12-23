@@ -1497,7 +1497,7 @@ describe("designer commands hardening", () => {
     ).toEqual({ x: 4_000_000, y: 0 });
   });
 
-  test("junction split: two disjoint halves + branch, undoable, draggable, cascade-deletable", async () => {
+  test("junction split: two disjoint halves + branch, undoable, draggable, deletable", async () => {
     isolateTestDb("designer-hardening-junction-split");
     const { moduleRuntime, server } = await createRuntimeAndServer();
     const componentId = await importDrawnWireableComponent(server);
@@ -1640,14 +1640,14 @@ describe("designer commands hardening", () => {
       expect(touches).toBe(true);
     }
 
-    // Deleting the junction node cascades its three wires.
+    // Deleting the junction node joins two of its wires and drops the branch.
     await dispatch({
       type: "delete_entity",
       entityKind: "primitive",
       entityId: junction.id,
     });
     const afterDelete = await designerSdk.getSchematicProjection(design.id);
-    expect(afterDelete?.wires.length).toBe(0);
+    expect(afterDelete?.wires.length).toBe(1);
     expect(
       afterDelete?.primitives.some((p) => p.kind === "junction"),
     ).toBe(false);

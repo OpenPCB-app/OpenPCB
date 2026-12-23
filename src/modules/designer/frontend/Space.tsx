@@ -31,6 +31,7 @@ import { DesignerPlaceholderView } from "./components/DesignerPlaceholderView";
 import { DesignerBomView } from "./components/DesignerBomView";
 import { DesignerDrcView } from "./components/DesignerDrcView";
 import { DesignerErcView } from "./components/DesignerErcView";
+import { markNoConnect } from "./lib/open-pins";
 import { DesignerStatusBar } from "./components/DesignerStatusBar";
 import { DesignerSidebar } from "./components/DesignerSidebar";
 import { DesignerRightDock } from "./components/DesignerRightDock";
@@ -1223,7 +1224,6 @@ function DesignerSpaceInner({
         selectedLabelId={state.selectedLabelId}
         selectionRequest={schematicSelectionRequest}
         wireSourcePinId={state.wireSourcePinId}
-        labelDraftText={state.labelDraftText}
         canUndo={state.canUndo}
         canRedo={state.canRedo}
         draggingComponentId={state.draggingComponentId}
@@ -1440,9 +1440,7 @@ function DesignerSpaceInner({
                 pcbComponentCount={pcbComponentCount}
                 threeDSlotRef={setThreeDSlot}
                 onPlaceComponent={openComponentPalette}
-                onAddNetLabel={() =>
-                  canvasRef.current?.armPrimitive("net_portal")
-                }
+                onAddNetLabel={() => canvasRef.current?.placeNetLabel()}
                 onBrowseLibrary={() => navigateToModule("library")}
                 onFrameBoundsMm={(bounds) =>
                   canvasRef.current?.frameToBoundsMm(bounds)
@@ -1645,6 +1643,7 @@ function DesignerSpaceInner({
                 onFrameBoundsMm={(bounds) =>
                   canvasRef.current?.frameToBoundsMm(bounds)
                 }
+                onMarkNoConnect={(pinIds) => markNoConnect(actions, pinIds)}
                 onClose={() => setDockOpen(false)}
               />
             ) : null}

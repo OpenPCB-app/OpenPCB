@@ -11,6 +11,7 @@ import type {
   LibrarySearchParams,
   LibrarySymbol,
   LibraryTagStat,
+  LibraryUnitPositions,
   LibraryUpdateComponentInput,
   PlacedFootprintFrame,
 } from "./types";
@@ -48,6 +49,7 @@ export type {
   LibrarySymbolPinSnapshot,
   LibrarySymbolPlacementSnapshot,
   LibraryTagStat,
+  LibraryUnitPositions,
   LibraryUpdateComponentInput,
   PlacedFootprintFrame,
 } from "./types";
@@ -62,6 +64,7 @@ export interface LibrarySDK {
   searchComponents(params: LibrarySearchParams): Promise<LibraryComponent[]>;
   resolveComponentForPlacement(
     componentId: string,
+    unitPositions?: LibraryUnitPositions,
   ): Promise<LibraryComponentPlacementDetail | null>;
   listTags(options?: LibraryListTagsOptions): Promise<LibraryTagStat[]>;
   updateComponent(

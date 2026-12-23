@@ -23,6 +23,7 @@ import {
   type DesignerAction,
   type NetMergeRefusal,
 } from "../lib/command-coordinator";
+import { joinedNetMessages } from "../lib/joined-nets";
 import type { CommandQueueSnapshot } from "../../../../shared/frontend/commands/revision-command-queue";
 import {
   DESIGNER_BATCH_MAX_COMMANDS,
@@ -62,7 +63,6 @@ export interface DesignerWorkspaceState {
   selectedLabelId: string | null;
   selectedWireId: string | null;
   wireSourcePinId: string | null;
-  labelDraftText: string;
   draggingComponentId: string | null;
   dragPlacementLoading: boolean;
   dragPlacementDetail: LibraryComponentPlacementDetail | null;
@@ -83,7 +83,6 @@ export interface DesignerWorkspaceActions {
   refreshHistory(): Promise<void>;
   setActiveView(view: DesignerView): void;
   setQuery(value: string): void;
-  setLabelDraftText(value: string): void;
   searchComponents(): Promise<void>;
   searchComponentsByQuery(
     query: string,
@@ -236,7 +235,6 @@ export function useDesignerWorkspace(params: {
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
   const [wireSourcePinId, setWireSourcePinId] = useState<string | null>(null);
-  const [labelDraftText, setLabelDraftText] = useState("NET");
   const [draggingComponentId, setDraggingComponentId] = useState<string | null>(
     null,
   );
@@ -634,7 +632,12 @@ export function useDesignerWorkspace(params: {
               : projectionRef.current.revision,
           };
         if (commandSession(command) === SCHEMATIC_SESSION) {
+          const before = projectionRef.current;
           await refreshProjectionForDesign(designId);
+          const after = projectionRef.current;
+          if (before && after && before.designId === after.designId)
+            for (const message of joinedNetMessages(before, after))
+              notify?.(message, "info");
           await refreshHistoryForDesign(designId);
         }
         return result;
@@ -647,6 +650,7 @@ export function useDesignerWorkspace(params: {
       selectedDesignId,
       ensureDesignForPlacement,
       coordinator,
+      notify,
       refreshProjectionForDesign,
       refreshHistoryForDesign,
     ],
@@ -906,7 +910,6 @@ export function useDesignerWorkspace(params: {
       selectedLabelId,
       selectedWireId,
       wireSourcePinId,
-      labelDraftText,
       draggingComponentId,
       dragPlacementLoading,
       dragPlacementDetail,
@@ -932,7 +935,6 @@ export function useDesignerWorkspace(params: {
       refreshHistory,
       setActiveView,
       setQuery,
-      setLabelDraftText,
       searchComponents,
       searchComponentsByQuery,
       fetchAvailableTags,

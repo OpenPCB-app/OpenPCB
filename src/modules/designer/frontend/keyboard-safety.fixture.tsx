@@ -111,7 +111,6 @@ export function KeyboardSafetyFixture() {
               selectedPinId={null}
               selectedLabelId={null}
               wireSourcePinId={null}
-              labelDraftText="NET"
               draggingComponentId={null}
               dragPlacementLoading={false}
               dragPlacementDetail={null}

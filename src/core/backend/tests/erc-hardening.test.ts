@@ -86,6 +86,7 @@ describe("ERC electrical drive", () => {
     ]);
   });
 
+  // A junction without a wire connects nothing, so the pin is simply open.
   test("a junction does not supply its only power input", () => {
     const projection = ercProjection({
       parts: [ercPart([ercPin("power", "power_in")])],
@@ -100,7 +101,7 @@ describe("ERC electrical drive", () => {
     });
     const derived = projectionFromWorld("d", 1, projectionToWorld(projection));
     expect(runErc(derived).violations.map((v) => v.code)).toEqual([
-      "UNDRIVEN_POWER_PIN",
+      "UNCONNECTED_INPUT_PIN",
     ]);
   });
 
@@ -227,18 +228,28 @@ describe("ERC detached schematic anchors", () => {
 });
 
 describe("ERC electrical metadata", () => {
-  test("collapsed multi-unit placements cannot report a clean schematic", () => {
+  test("units placed on top of each other cannot report a clean schematic", () => {
     const projection = ercNetProjection(["input", "passive"]);
-    projection.parts[0]!.pins[1]!.unit = 2;
+    const [first, second] = projection.parts[0]!.pins;
+    second!.unit = 2;
+    second!.worldPositionNm = { ...first!.worldPositionNm };
     expect(runErc(projection).violations).toEqual([
       {
         code: "MULTI_UNIT_SYMBOL_UNSUPPORTED",
         severity: "error",
         message:
-          "Part U1 combines multiple symbol units in one placement; its connections cannot be validated reliably",
+          "The units of U1 lie on top of each other, so their pins are joined. Delete U1 and place it again",
         anchors: [{ kind: "part", partId: "part" }],
       },
     ]);
+  });
+
+  test("units placed side by side are checked like any other part", () => {
+    const projection = ercNetProjection(["input", "passive"]);
+    const second = projection.parts[0]!.pins[1]!;
+    second.unit = 2;
+    second.worldPositionNm = { x: 25_400_000, y: 0 };
+    expect(runErc(projection).violations).toEqual([]);
   });
 
   test("shared unit zero plus one placed unit is supported", () => {

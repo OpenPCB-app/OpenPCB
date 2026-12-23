@@ -6,6 +6,7 @@ import type {
   DesignerPlacedPart,
   DesignerSchematicProjection,
 } from "../../../sdks/designer";
+import { ercFootprint } from "./helpers/erc-fixtures";
 
 function pin(
   id: string,
@@ -57,13 +58,7 @@ function part(
         warnings: [],
       },
     },
-    footprint: {
-      footprintId: "fp",
-      name: "fp",
-      mountType: null,
-      sourceHash: null,
-      preview: null,
-    },
+    footprint: ercFootprint(),
     pins,
   };
 }
@@ -128,6 +123,31 @@ describe("ERC engine", () => {
     ).toEqual([]);
   });
 
+  test("every other pin that leads somewhere is a warning when left open", () => {
+    const types = [
+      "output",
+      "passive",
+      "power_out",
+      "open_collector",
+      "open_emitter",
+      "unspecified",
+    ];
+    const p = part("u1", "U1", [
+      ...types.map((type, index) => pin(`u1-${index}`, `${index}`, type, type)),
+      pin("u1-free", "8", "free"),
+      pin("u1-nc", "9", "no_connect"),
+    ]);
+    const report = runErc(projection([p], []));
+    expect(report.violations.map((v) => [v.code, v.severity])).toEqual(
+      types.map(() => ["UNCONNECTED_PIN", "warning"]),
+    );
+    expect(report.violations[1]?.message).toBe(
+      "U1.1 is not connected. Wire it, or mark it no-connect",
+    );
+    for (const each of p.pins) each.electricalIntent = "no_connect";
+    expect(runErc(projection([p], [])).violations).toEqual([]);
+  });
+
   test("flags two outputs on the same net as error", () => {
     const a = part("u1", "U1", [pin("u1-1", "1", "output")]);
     const b = part("u2", "U2", [pin("u2-1", "1", "output")]);
@@ -150,7 +170,7 @@ describe("ERC engine", () => {
     expect(report.violations).toEqual([]);
   });
 
-  test("flags wired no_connect as warning", () => {
+  test("flags wired no_connect as error", () => {
     // NC pin genuinely connected (shares a 2-pin net with another pin).
     const nc = part("u1", "U1", [pin("u1-1", "NC", "no_connect")]);
     const other = part("u2", "U2", [pin("u2-1", "1", "passive")]);
@@ -161,7 +181,7 @@ describe("ERC engine", () => {
       (v) => v.code === "NO_CONNECT_VIOLATION",
     );
     expect(ncViolations).toHaveLength(1);
-    expect(ncViolations[0]?.severity).toBe("warning");
+    expect(ncViolations[0]?.severity).toBe("error");
   });
 
   test("anchor entries include net id and offending pins for output-short", () => {

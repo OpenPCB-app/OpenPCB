@@ -120,42 +120,50 @@ export function LabelPicker({
 
 const PRESET_RAILS = ["VCC", "VDD", "+5V", "+3V3", "+12V", "-12V"] as const;
 
-export interface PwrRailPickerProps {
-  onPick: (railText: string) => void;
-  onCancel: () => void;
-}
+/** The three ways to name a net on the sheet. */
+export type NetNameKind = "label" | "pwr" | "net_portal";
 
-export function PwrRailPicker({
+const NET_NAME_DIALOG: Record<
+  NetNameKind,
+  Pick<
+    LabelPickerProps,
+    "title" | "subtitle" | "presets" | "placeholder" | "submitLabel"
+  >
+> = {
+  label: {
+    title: "Place net label",
+    subtitle: "Everything with the same net name is connected.",
+    placeholder: "Net name (e.g. SDA, BUS_OUT)",
+    submitLabel: "Place",
+  },
+  net_portal: {
+    title: "Place net portal",
+    subtitle:
+      "A net label drawn as an arrow. Everything with the same net name is connected.",
+    placeholder: "Net name (e.g. SDA, BUS_OUT)",
+    submitLabel: "Place",
+  },
+  pwr: {
+    title: "Place power port",
+    subtitle:
+      "Pick a preset rail or type a custom name. The placed port will force its net's name.",
+    presets: PRESET_RAILS,
+    placeholder: "Custom rail (e.g. +1V8)",
+  },
+};
+
+export function NetNamePicker({
+  kind,
   onPick,
   onCancel,
-}: PwrRailPickerProps): ReactElement {
-  return (
-    <LabelPicker
-      title="Place power port"
-      subtitle="Pick a preset rail or type a custom name. The placed port will force its net's name."
-      presets={PRESET_RAILS}
-      placeholder="Custom rail (e.g. +1V8)"
-      onPick={onPick}
-      onCancel={onCancel}
-    />
-  );
-}
-
-export interface NetPortalPickerProps {
-  onPick: (portalText: string) => void;
+}: {
+  kind: NetNameKind;
+  onPick: (netName: string) => void;
   onCancel: () => void;
-}
-
-export function NetPortalPicker({
-  onPick,
-  onCancel,
-}: NetPortalPickerProps): ReactElement {
+}): ReactElement {
   return (
     <LabelPicker
-      title="Place net portal"
-      subtitle="Net portals with the same name connect across the schematic."
-      placeholder="Net name (e.g. SDA, BUS_OUT)"
-      submitLabel="Place"
+      {...NET_NAME_DIALOG[kind]}
       onPick={onPick}
       onCancel={onCancel}
     />

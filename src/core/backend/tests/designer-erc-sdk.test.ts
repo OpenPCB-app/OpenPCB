@@ -208,7 +208,7 @@ describe("designer ERC SDK + route regression", () => {
     const aOut = pinOf(partA, "output");
     const aNc = pinOf(partA, "no_connect");
 
-    // ── All floating: power_in error, input warning, output/NC clean. ──
+    // ── All floating: power_in error, everything else but NC a warning. ──
     const floating = await designerSdk.runErc(design.id);
     if (!floating) throw new Error("runErc returned null for placed design");
 
@@ -218,13 +218,16 @@ describe("designer ERC SDK + route regression", () => {
     expect(codesFor(floating, aIn)).toEqual([
       { code: "UNCONNECTED_INPUT_PIN", severity: "warning" },
     ]);
-    expect(codesFor(floating, aOut)).toEqual([]);
+    expect(codesFor(floating, aOut)).toEqual([
+      { code: "UNCONNECTED_PIN", severity: "warning" },
+    ]);
     // no_connect pin, isolated, is legal → no violation.
     expect(codesFor(floating, aNc)).toEqual([]);
 
-    // Two probe parts → 2 floating power_in (error) + 2 floating input (warning).
+    // Two probe parts → 2 floating power_in (error) + 2 each of floating input,
+    // output and passive (warning); the probe also has no footprint (warning).
     expect(floating.summary.errors).toBe(2);
-    expect(floating.summary.warnings).toBe(2);
+    expect(floating.summary.warnings).toBe(8);
 
     // getProjectionAndErc must return the SAME report at the SAME revision,
     // computed off a single projection fetch.
@@ -304,9 +307,10 @@ describe("designer ERC SDK + route regression", () => {
       { code: "UNCONNECTED_INPUT_PIN", severity: "warning" },
     ]);
 
-    // One undriven supply, one floating supply, and one floating signal input.
+    // One undriven supply and one floating supply; a floating input, output and
+    // passive pin, and two parts without a footprint.
     expect(connected.erc.summary.errors).toBe(2);
-    expect(connected.erc.summary.warnings).toBe(1);
+    expect(connected.erc.summary.warnings).toBe(5);
 
     // Same-revision invariant + route agreement still hold post-mutation.
     expect(connected.erc.revision).toBe(connected.projection.revision);

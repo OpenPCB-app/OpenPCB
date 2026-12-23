@@ -230,6 +230,13 @@ export interface LibrarySymbolPinSnapshot {
   unit: number;
 }
 
+/**
+ * Where the units of a multi-unit symbol go. `"side-by-side"` (the default)
+ * makes one part whose units do not touch. `"library"` keeps every unit at its
+ * own origin, for a caller that places units one at a time.
+ */
+export type LibraryUnitPositions = "side-by-side" | "library";
+
 export interface LibrarySymbolPlacementSnapshot {
   symbolId: string;
   name: string;

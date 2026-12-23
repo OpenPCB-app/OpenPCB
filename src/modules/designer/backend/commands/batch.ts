@@ -202,6 +202,8 @@ export function executeBatchCommands(params: {
   projection: DesignerSchematicProjection;
   executeStep: BatchStepExecutor;
   executePlacements: BatchPlacementExecutor;
+  /** Called once, after the last step, when the batch deleted anything. */
+  afterDeletes: (tx: DbClient) => void;
 }): DesignerDispatchResult {
   const { designId, revision, timestamp, command } = params;
   assertBatchable(command);
@@ -252,6 +254,8 @@ export function executeBatchCommands(params: {
         }
         stale = true;
       }
+      if (command.commands.some((step) => step.type === "delete_entity"))
+        params.afterDeletes(tx);
       // Every step bumped the head from the SAME base revision, so the batch
       // is exactly one revision — or none, when every step was a no-op.
       return okResult(applied > 0 ? revision + 1 : revision, null, legality);

@@ -81,7 +81,7 @@ the validation section, not in the presence or names of these regressions.
 | Imported NC intent disappeared silently | Inspect emits `kicad_no_connect_unsupported` and the marker count. Import still omits these markers; this is disclosure of unsupported intent, not NC support. | Same marker-import regression. |
 | Connected inputs could lack a driver | Check signal and power drive independently of graphical attachment. A wire, junction, label, or named power primitive does not itself prove a source. Preserve isolated-pin diagnostics without duplicates. | `src/core/backend/tests/erc-hardening.test.ts` |
 | Net naming/attachment evidence was not surfaced in ERC | Preserve conflicting power-rail and ground-label diagnostics through both projection paths; report unattached labels and named ports with precise anchors. | `src/core/backend/tests/erc-net-diagnostics.test.ts`, `erc-hardening.test.ts` |
-| Unsupported symbol metadata could appear checked | Emit `MULTI_UNIT_SYMBOL_UNSUPPORTED` when one placement contains multiple positive pin units and `PIN_ELECTRICAL_TYPE_UNKNOWN` for unsupported types. These diagnostics expose unreliable or unassessed connectivity; they do not repair it. | `src/core/backend/tests/erc-hardening.test.ts` |
+| Unsupported symbol metadata could appear checked | Emit `MULTI_UNIT_SYMBOL_UNSUPPORTED` when pins of different units of one placement share a position (a part placed before units were laid out side by side) and `PIN_ELECTRICAL_TYPE_UNKNOWN` for unsupported types. These diagnostics expose unreliable or unassessed connectivity; they do not repair it. | `src/core/backend/tests/erc-hardening.test.ts` |
 | An old ERC request could overwrite a new design | A generation change invalidates old successes and failures. Reset design scope in a layout effect before panel passive effects start a new run. | `src/modules/designer/frontend/stores/erc-store.test.ts`, `use-erc-design-scope.test.ts` |
 | Explicit DRC override cancelled the route | Restore canvas focus before removing the clicked override button. Keep the active gesture and explicit override; Enter still uses the normal commit gate. Apply the same focus handling to Tune. | `tests/e2e/pcb-drc.spec.ts`, `pcb-live-parity.spec.ts`; Tune hotkey focus is covered in `pcb-routing.spec.ts`. |
 | A fast PCB click could leave a selection gesture active | Finish marquee selection through the hook's queued state updater even if pointer-up precedes the render exposing pointer-down. Preserve existing drag ordering and shortcut scope. | `tests/e2e/pcb-routing.spec.ts` sends pointer-down/up in one task, then verifies one Escape exits idle Tune. |
@@ -97,7 +97,7 @@ These distinctions prevent a deliberate limited contract from being confused wit
 | Boundary | Classification and consequence |
 | --- | --- |
 | Imported NC and power-source assertions | Native pin-bound assertions are supported; imported KiCad markers are still warned about and omitted. Assertions on arbitrary wire locations need a faithful mapping before import can preserve them. Named rails remain naming intent, not proof of a source. |
-| Multi-unit symbols | Correctness hazard in placement and import. Unit/part/pin mapping can introduce artificial shorts when pins from multiple units share one placement. ERC now reports mixed positive units as unsupported. Separate unit instances and package pin identity remain unresolved; the diagnostic cannot repair a corrupted graph. |
+| Multi-unit symbols | A placed part carries all its units, drawn side by side on the grid (`src/modules/library/backend/symbol-unit-layout.ts`), so no two pins of different units share a position. A unit cannot be placed or moved on its own. Parts placed earlier keep their stored pins; where units overlap there, ERC reports `MULTI_UNIT_SYMBOL_UNSUPPORTED` and the part has to be placed again. KiCad project import keeps the library positions its wires were drawn to. |
 | Hierarchical import | Representation gap with correctness consequences. Sheets are flattened; local/hierarchical scope is not faithfully preserved. Equal labels in separate instances can acquire unintended shared identity. |
 | Same-footprint pad pairs | Deliberate exemption with incomplete coverage. `checks/clearance-judge.ts` uses `shortTierOnly` for exact intra-footprint pairs, bypassing ordinary clearance/fab tiers; inexact pairs have a broader exception. Replace blanket provenance exemptions with explicit supported intent, not silently with a new threshold. |
 | Custom and degenerate pads | Geometry coverage gap. Bounding-shape approximations and skipped/inexact shapes cannot establish exact shorts, clearance, or connectivity. Unsupported geometry requires visible coverage diagnostics before a clean report can be interpreted broadly. |
@@ -121,6 +121,31 @@ Intentional NC suppresses only that isolated pin's unconnected diagnostic. Conne
 design. External-source intent supplies the pin's current net without naming or joining nets, and
 does not add another physical output driver. It does not prove voltage compatibility or current
 capacity. Move, rotation, mirroring, footprint refresh, delete/undo, and reopen preserve the assertion.
+
+### Schematic ERC rules
+
+The rules live in `src/modules/designer/backend/erc/`. Pins that a symbol stacks on one spot (same
+unit, name and type) count as one pin. Severities follow KiCad's defaults in spirit: an error is
+something that cannot work, a warning is something to look at. A correct small design must report
+nothing (`src/core/backend/tests/erc-correct-design.test.ts`).
+
+| Code | Severity | Reported when |
+| --- | --- | --- |
+| `UNCONNECTED_INPUT_PIN` | error for `power_in`, else warning | An input, tri-state, bidirectional or power input leads nowhere. |
+| `UNCONNECTED_PIN` | warning | Any other pin leads nowhere, except `free` and `no_connect` types. |
+| `UNDRIVEN_POWER_PIN`, `UNDRIVEN_INPUT_PIN` | error, warning | The net of a power input or input has no source. |
+| `OUTPUT_OUTPUT_SHORT` | error | Two pins of a net drive against each other: `output` against `output`, `power_out`, `open_collector` or `open_emitter`; `power_out` against `power_out`, `open_collector`, `open_emitter` or `tri_state`. |
+| `NO_CONNECT_VIOLATION`, `NO_CONNECT_INTENT_VIOLATION` | error | A pin that must stay open, by its type or by its mark, is wired. |
+| `DUPLICATE_REFERENCE`, `UNANNOTATED_REFERENCE` | error, warning | Two parts have the same reference, ignoring case; a reference has no number. |
+| `MISSING_FOOTPRINT` | warning | A part has no usable footprint. |
+| `PART_SHORTED` | warning | Both pins of a two-pin passive part are on one net. Jumpers and net ties (`JP`, `NT`) are meant to be. |
+| `NET_NAME_CONFLICT`, `PWR_RAIL_CONFLICT`, `LABEL_OVERRIDDEN_BY_GND` | warning | One net carries more than one name. |
+| `SINGLE_PIN_NET_NAME` | warning | A named net reaches fewer than two pins, usually a misspelt name. |
+| `UNCONNECTED_LABEL`, `UNCONNECTED_PORT` | warning | A label or port touches nothing. |
+| `WIRES_OVERLAP`, `DANGLING_WIRE_END` | warning | Wires of two nets run on top of each other; a wire ends at nothing. |
+| `WIRE_NOT_CLEAR` | info | An automatic wire found no clear way and runs over a part or along a wire. |
+
+Pin types that KiCad only warns about when joined, such as `unspecified`, are not reported.
 
 `duplicate_part` copies the placed snapshot rather than resolving the current library entry. It
 preserves pin intent, symbol, footprint, value, properties and pose, allocates fresh part/pin IDs and

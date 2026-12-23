@@ -17,6 +17,37 @@ export function ercPin(id: string, electricalType: string, x = 0): DesignerPin {
   };
 }
 
+/** A part that exists on the board: a footprint with one pad. */
+export function ercFootprint(): DesignerPlacedPart["footprint"] {
+  return {
+    footprintId: "footprint",
+    name: "footprint",
+    mountType: null,
+    sourceHash: null,
+    preview: {
+      kind: "footprint",
+      units: "mm",
+      name: "footprint",
+      graphics: [],
+      pads: [
+        {
+          id: "pad",
+          number: "1",
+          shape: "rect",
+          centerMm: { x: 0, y: 0 },
+          widthMm: 1,
+          heightMm: 1,
+          rotationDeg: 0,
+          layer: "F.Cu",
+        },
+      ],
+      labels: [],
+      bounds: null,
+      warnings: [],
+    },
+  };
+}
+
 export function ercPart(pins: DesignerPin[]): DesignerPlacedPart {
   return {
     id: "part",
@@ -46,13 +77,7 @@ export function ercPart(pins: DesignerPin[]): DesignerPlacedPart {
         warnings: [],
       },
     },
-    footprint: {
-      footprintId: "footprint",
-      name: "footprint",
-      mountType: null,
-      sourceHash: null,
-      preview: null,
-    },
+    footprint: ercFootprint(),
   };
 }
 

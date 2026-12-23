@@ -84,7 +84,7 @@ export interface DesignerSchematicProjection {
 }
 
 export interface DesignerNetDiagnostic {
-  code: "PWR_RAIL_CONFLICT" | "LABEL_OVERRIDDEN_BY_GND";
+  code: "PWR_RAIL_CONFLICT" | "LABEL_OVERRIDDEN_BY_GND" | "NET_NAME_CONFLICT";
   netRoot: string;
   detail: string;
 }
@@ -2763,6 +2763,7 @@ export type ErcAnchor =
   | { kind: "pin"; pinId: string }
   | { kind: "net"; netId: string }
   | { kind: "part"; partId: string }
+  | { kind: "wire"; wireId: string }
   | { kind: "label"; labelId: string }
   | { kind: "primitive"; primitiveId: string };
 
