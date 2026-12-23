@@ -42,6 +42,7 @@ import { DEFAULT_HOLE_TO_HOLE_MM } from "../../../../../shared/drc/rule-resolver
 import { MODULE_SDK_TOKENS } from "../../../../../sdks";
 import type { CoreBackendModuleContext } from "../../../../../core/contracts/modules/backend-module";
 import { resolveCaptureRuntime } from "../../capture";
+import { designEventsFor } from "../../design-events";
 import { commandLog, designHeads, pcbEntities } from "../../schema";
 import { createDefaultPcbBoardSettings } from "../../pcb/pcb-defaults";
 import { serializePcbBoardSettings } from "../../pcb/pcb-store";
@@ -263,6 +264,11 @@ export async function commitKicadProjectImport(
     },
   );
   const { schematic: schematicSummary, pcb: pcbSummary } = txResult;
+  designEventsFor(ctx.db.db as object).publish({
+    type: "design.created",
+    designId,
+    revision: 0,
+  });
 
   warnings.push(...schematicSummary.warnings, ...pcbSummary.warnings);
 

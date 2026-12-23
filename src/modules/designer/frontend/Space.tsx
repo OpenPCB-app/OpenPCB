@@ -35,6 +35,7 @@ import { DesignerSidebar } from "./components/DesignerSidebar";
 import { DesignerRightDock } from "./components/DesignerRightDock";
 import { useDrcStore } from "./pcb/drc/drc-store";
 import { usePcbViewStore } from "./pcb/pcb-view-store";
+import { boardSizeOf } from "./pcb/board-size-of";
 import { setPcbCursorPoint } from "./pcb/pcb-cursor-store";
 import { setSchematicCursorPoint } from "./stores/schematic-cursor-store";
 import { ercIssueCount, useErcStore } from "./stores/erc-store";
@@ -65,6 +66,7 @@ import { Board3DCanvas } from "./three-d/Board3DCanvas";
 import { DesignerChatDock, PendingApprovalsBadge } from "../../assistant/frontend";
 import { useDesignerTabsStore } from "./stores/designer-tabs-store";
 import { useActiveDesignSync } from "./hooks/useActiveDesignSync";
+import { useDesignerEvents } from "./hooks/useDesignerEvents";
 import type {
   DesignerPlacedPart,
   DesignerUnresolvedFootprint,
@@ -446,6 +448,7 @@ function DesignerSpaceInner({
     pinNumbers: string[];
   } | null>(null);
   const [pcbRefreshToken, setPcbRefreshToken] = useState(0);
+  const [boardSizeToken, setBoardSizeToken] = useState(0);
   const identityTarget = useRef({ designId: state.selectedDesignId, scope: state.commandScope });
   identityTarget.current = { designId: state.selectedDesignId, scope: state.commandScope };
   const observeIdentityChange = useCallback(async (designId: string, revision: number) => {
@@ -1155,27 +1158,36 @@ function DesignerSpaceInner({
     window.addEventListener("pointercancel", stop);
   };
 
+  // The list can drop a deleted design before the deletion is handled.
+  const designNames = useRef(new Map<string, string>());
+  useEffect(() => {
+    for (const { id, name } of state.designs) designNames.current.set(id, name);
+  }, [state.designs]);
+  const handleDesignsDeleted = (isDeleted: (id: string) => boolean) => {
+    const tabs = useDesignerTabsStore.getState();
+    const gone = tabs.openDesignIds.filter(isDeleted);
+    if (gone.length === 0) return;
+    for (const id of gone) {
+      closeTabAction(id);
+      actions.releaseDeletedDesign(id);
+      const name = designNames.current.get(id) ?? "An open design";
+      addToast(`${name} was deleted elsewhere`, "warning");
+    }
+    const { activeDesignId: next } = useDesignerTabsStore.getState();
+    if (next !== tabs.activeDesignId)
+      navigateToModule("designer", next ?? undefined);
+  };
+  const reportDesignChange = useDesignerEvents({
+    backendURL,
+    moduleId,
+    selectedDesignId: state.selectedDesignId,
+    actions,
+    onDeleted: handleDesignsDeleted,
+  });
   const handleAssistantDesignChanged = useCallback(
-    (change?: {
-      kind: "applied" | "rejected" | "tool";
-      designId?: string;
-      revision?: number;
-    }) => {
-      if (change?.revision !== undefined && change.designId) {
-        actions.notifyExternalRevisionBump(change.designId, change.revision);
-      }
-
-      void (async () => {
-        await actions.refreshDesigns();
-        if (!change?.designId || change.designId === state.selectedDesignId) {
-          await Promise.all([
-            actions.refreshProjection(),
-            actions.refreshHistory(),
-          ]);
-        }
-      })();
-    },
-    [actions, state.selectedDesignId],
+    (change?: { designId?: string; revision?: number }) =>
+      reportDesignChange(change?.designId, change?.revision),
+    [reportDesignChange],
   );
 
   const canvasContent = () => {
@@ -1350,7 +1362,12 @@ function DesignerSpaceInner({
         snapshot={state.commandQueue}
         refresh={actions.refreshProjection}
         discard={actions.discardRetainedCommands}
-        reapply={actions.reapplyRetainedCommand}
+        reapply={async (id) => {
+          const edit = state.commandQueue?.retained.find((item) => item.id === id)?.input;
+          await actions.reapplyRetainedCommand(id);
+          if (edit?.kind === "command" && boardSizeOf(edit.command))
+            setBoardSizeToken((token) => token + 1);
+        }}
       />
       {state.error ? (
         <div className="shrink-0 border-b border-border bg-status-danger-soft px-3 py-1 text-xs text-status-danger">
@@ -1468,10 +1485,14 @@ function DesignerSpaceInner({
                   notifyExternalRevisionBump={
                     actions.notifyExternalRevisionBump
                   }
+                  registerLiveProjection={actions.registerLiveProjection}
+                  registerInteraction={actions.registerInteraction}
+                  mayShowRevision={actions.mayShowRevision}
                   onDrcCountChange={setPcbLiveDrc}
                   onUnresolvedFootprintsChange={setPcbUnresolvedFootprints}
                   onFixFootprint={openChangeFootprint}
                   refreshToken={pcbRefreshToken}
+                  boardSizeToken={boardSizeToken}
                   onSelectionCountChange={setPcbSelectionCount}
                   commentThreads={comments.threads}
                   activeCommentThreadId={comments.activeThreadId}
@@ -1535,6 +1556,7 @@ function DesignerSpaceInner({
               backendURL={backendURL}
               moduleId={moduleId}
               selectedDesignId={state.selectedDesignId}
+              revision={state.commandQueue?.revision}
               error={state.error}
               controlsTarget={threeDSlot}
             />

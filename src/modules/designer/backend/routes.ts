@@ -23,6 +23,7 @@ import {
   getActiveDesignState,
   setActiveDesignId,
 } from "./active-design";
+import { designEventsFor, designEventStream } from "./design-events";
 import { inspectDxf } from "./import/dxf/to-outline";
 import { DxfImportError } from "./import/dxf/parse-dxf";
 import { buildExportBundle } from "./export";
@@ -3180,7 +3181,11 @@ export function registerRoutes(
   router: ModuleRouterHandle,
   ctx: CoreBackendModuleContext,
 ): void {
-  registerNetIdentityRoutes(router, { db: ctx.db.db as BetterSQLite3Database<Record<string, unknown>>, logger: ctx.logger, success });
+  const designEvents = designEventsFor(ctx.db.db as object);
+  registerNetIdentityRoutes(router, {
+    db: ctx.db.db as BetterSQLite3Database<Record<string, unknown>>, logger: ctx.logger, success,
+    onRevision: (designId, revision) => designEvents.publish({ type: "design.changed", designId, revision }),
+  });
   const store = createDesignerStore(ctx);
   // ONE run registry per module context — the SDK resolves the same instance,
   // so a run started through either surface is joined by the other (09 §5).
@@ -3227,6 +3232,12 @@ export function registerRoutes(
       commandPattern: "phase2-envelope",
     });
   });
+
+  // Changes from every writer, so an open editor can refresh. Unauthenticated
+  // like the rest of this module: EventSource cannot send the app token.
+  router.get("/events", ({ req }) =>
+    designEventStream(designEvents, req.signal),
+  );
 
   router.post("/designs", async ({ req }) => {
     const body = await parseJsonBody<unknown>(req);
@@ -3408,10 +3419,15 @@ export function registerRoutes(
     async ({ params, req }) => {
       const designId = params.getOrThrow("designId");
       const refdes = params.getOrThrow("refdes");
-      const patch = parseBomOverridePatch(await parseJsonBody<unknown>(req));
-      const override = await store.updateBomOverride(designId, refdes, patch);
+      const body = await parseJsonBody<unknown>(req);
+      const patch = parseBomOverridePatch(body);
+      const partId = asRecord(body)?.partId;
+      if (partId !== undefined && typeof partId !== "string") {
+        throw new ValidationError("partId must be a string");
+      }
+      const override = await store.updateBomOverride(designId, refdes, patch, partId);
       if (!override) {
-        throw new NotFoundError(`Design '${designId}' not found`);
+        throw new NotFoundError(`Design '${designId}' or its part '${refdes}' not found`);
       }
       const bom = await store.getBomProjection(designId);
       return success({ override, bom });

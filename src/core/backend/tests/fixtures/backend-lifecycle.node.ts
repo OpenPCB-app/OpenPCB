@@ -4,10 +4,13 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer, type Server } from "node:http";
+import { connect } from "node:net";
 import Database from "better-sqlite3";
 import { startBackendRuntime, type StartedBackendRuntime } from "../../runtime";
 import { ModuleRuntime } from "../../modules/module-loader";
 import { ModuleRouterRegistry } from "../../router/module-registry";
+import { getSharedDb } from "../../db/sqlite-client";
+import { designEventsFor } from "../../../../modules/designer/backend/design-events";
 import { buildCoreLibraryFixture } from "../helpers/core-library-fixture-data";
 import type { ModuleDefinition } from "../../../contracts/modules/backend-module";
 
@@ -367,4 +370,46 @@ test("occupied listener startup disposes host so same AgentKit DB can reopen", a
   } finally {
     await closeServer(occupied);
   }
+});
+
+test("design event stream releases gone and stalled clients and never blocks shutdown", async () => {
+  const runtime = await startBackendRuntime({
+    host: "127.0.0.1",
+    port: 0,
+    localApi: security,
+    secretStore,
+  });
+  const url = `${runtime.url}/api/modules/designer/events`;
+  const bus = designEventsFor(getSharedDb());
+
+  const gone = new AbortController();
+  await fetch(url, { signal: gone.signal });
+  assert.equal(bus.subscriberCount, 1);
+  gone.abort();
+  await waitUntil(() => bus.subscriberCount === 0);
+
+  const stalled = connect(runtime.port, "127.0.0.1");
+  stalled.on("error", () => undefined);
+  stalled.pause();
+  stalled.write(
+    `GET /api/modules/designer/events HTTP/1.1\r\nHost: 127.0.0.1:${runtime.port}\r\n\r\n`,
+  );
+  await waitUntil(() => bus.subscriberCount === 1);
+  const designId = "x".repeat(64 * 1024);
+  for (let i = 0; i < 2000 && bus.subscriberCount > 0; i++) {
+    bus.publish({ type: "design.changed", designId, revision: i });
+    if (i % 20 === 0) await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(bus.subscriberCount, 0);
+  stalled.destroy();
+
+  const open = await fetch(url);
+  const body = open.text();
+  await Promise.race([
+    runtime.close(),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Runtime close deadlocked")), 5000),
+    ),
+  ]);
+  assert.match(await body, /: connected/);
 });

@@ -328,7 +328,8 @@ function aggregateRows(parts: readonly PartContext[]): BomLine[] {
       dnp: part.dnp,
     };
     if (existing) {
-      existing.refs.push(ref);
+      const differs = differingFields(part, existing.first);
+      existing.refs.push(differs ? { ...ref, differs } : ref);
       existing.warnings.push(...part.warnings);
       // Refs in a line may disagree on description; keep the first non-empty.
       if (!existing.description && part.description) {
@@ -374,6 +375,26 @@ function aggregateRows(parts: readonly PartContext[]): BomLine[] {
   }
   rows.sort((a, b) => refdesCompare(a.refs[0]?.refdes ?? "", b.refs[0]?.refdes ?? ""));
   return rows;
+}
+
+/** Fields that parts of one line may disagree on; the others are part of the line's key. */
+const PER_PART_FIELDS = [
+  "manufacturer",
+  "supplier",
+  "unitPrice",
+  "currency",
+  "assemblySide",
+  "notes",
+] as const;
+
+function differingFields(
+  part: PartContext,
+  shown: PartContext,
+): BomLineRef["differs"] {
+  const names = PER_PART_FIELDS.filter((name) => part[name] !== shown[name]);
+  return names.length > 0
+    ? Object.fromEntries(names.map((name) => [name, part[name]]))
+    : undefined;
 }
 
 function formatBomCsvRow(row: BomLine): string {

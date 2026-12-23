@@ -139,6 +139,7 @@ import {
   listDesignCreationReceipts,
 } from "./design-creation-receipts";
 import { insertDesign } from "./design-initialization";
+import { designEventsFor } from "./design-events";
 import { deleteDesignNetIdentity } from "./net-identity/state-store";
 import { readNetIdentityState } from "./net-identity/state-store";
 import { ensureNetIdentity } from "./net-identity/ensure";
@@ -247,6 +248,7 @@ export interface DesignerStore {
     designId: string,
     refdes: string,
     patch: BomOverridePatch,
+    expectedPartId?: string,
   ): Promise<BomOverride | null>;
   searchLibraryComponents(
     params: DesignerSearchLibraryParams,
@@ -313,6 +315,7 @@ export function createDesignerStore(
   // Process-wide singleton: both store instances (sdk.ts / routes.ts) feed one
   // capture log + registry. No-op when the dataset.capture flag is off.
   const capture = resolveCaptureRuntime(ctx);
+  const events = designEventsFor(db);
   function resolveSessionHistory(
     designId: string,
     sessionId: string,
@@ -517,7 +520,12 @@ export function createDesignerStore(
         entry,
       };
     });
-    if (replay.entry && replay.result.ok)
+    if (replay.entry && replay.result.ok) {
+      events.publish({
+        type: "design.changed",
+        designId,
+        revision: replay.result.revision,
+      });
       capture.onHistoryReplay({
         designId,
         editorSessionId: sessionId,
@@ -527,12 +535,22 @@ export function createDesignerStore(
         forwardPatches: replay.entry.forwardPatches,
         inversePatches: replay.entry.inversePatches,
       });
+    }
     return replay.result;
   }
 
   return {
     async createDesignOperation(input, identity) {
-      const result = createDesignOperation(ctx.db, input, identity);
+      let created = false;
+      const result = createDesignOperation(ctx.db, input, identity, () => {
+        created = true;
+      });
+      if (created && result.ok)
+        events.publish({
+          type: "design.created",
+          designId: result.design.id,
+          revision: result.design.revision,
+        });
       if (result.ok) hooks?.afterCommandCommit?.(identity.actionId);
       return result;
     },
@@ -548,9 +566,15 @@ export function createDesignerStore(
     async createDesign(input) {
       const id = crypto.randomUUID();
       const timestamp = nowIso();
-      return ctx.db.transaction((txRaw) =>
+      const design = ctx.db.transaction((txRaw) =>
         insertDesign(txRaw as DbClient, input ?? {}, id, timestamp),
       );
+      events.publish({
+        type: "design.created",
+        designId: id,
+        revision: design.revision,
+      });
+      return design;
     },
 
     async listDesigns() {
@@ -645,6 +669,11 @@ export function createDesignerStore(
       if (!updated) {
         return null;
       }
+      events.publish({
+        type: "design.renamed",
+        designId,
+        revision: updated.revision,
+      });
       return mapDesignSummary(updated);
     },
 
@@ -652,8 +681,13 @@ export function createDesignerStore(
       // Delete every per-design row in ONE transaction so a mid-delete failure
       // rolls back cleanly and no orphan rows survive (children before parents,
       // head last). Covers all designer tables keyed by designId.
-      ctx.db.transaction((txRaw) => {
+      const deleted = ctx.db.transaction((txRaw) => {
         const tx = txRaw as DbClient;
+        const existed = tx
+          .select({ id: designHeads.id })
+          .from(designHeads)
+          .where(eq(designHeads.id, designId))
+          .get();
         tx.delete(commentReactions)
           .where(eq(commentReactions.designId, designId))
           .run();
@@ -696,7 +730,10 @@ export function createDesignerStore(
         tx.delete(cloudLink).where(eq(cloudLink.designId, designId)).run();
         deleteDesignNetIdentity(tx, designId);
         tx.delete(designHeads).where(eq(designHeads.id, designId)).run();
+        return existed !== undefined;
       });
+      if (deleted)
+        events.publish({ type: "design.deleted", designId, revision: null });
     },
 
     async getSchematicProjection(designId) {
@@ -745,14 +782,14 @@ export function createDesignerStore(
       return listBomOverrides(db, designId);
     },
 
-    async updateBomOverride(designId, refdes, patch) {
+    async updateBomOverride(designId, refdes, patch, expectedPartId) {
       const head = db
         .select()
         .from(designHeads)
         .where(eq(designHeads.id, designId))
         .get();
       if (!head) return null;
-      return upsertBomOverride(db, designId, refdes, patch, nowIso());
+      return upsertBomOverride(db, designId, refdes, patch, nowIso(), expectedPartId);
     },
 
     async searchLibraryComponents(params) {
@@ -853,6 +890,7 @@ export function createDesignerStore(
       const history = resolveSessionHistory(designId, envelope.sessionId);
       const previousHistory = history.snapshot();
       let committed = false;
+      let changedRevision: number | null = null;
 
       try {
         const result = ctx.db.transaction((txRaw) => {
@@ -1149,9 +1187,17 @@ export function createDesignerStore(
             });
           }
 
+          if (result.ok && result.revision !== head.revision)
+            changedRevision = result.revision;
           return result;
         });
         committed = true;
+        if (changedRevision !== null)
+          events.publish({
+            type: "design.changed",
+            designId,
+            revision: changedRevision,
+          });
         // Test fault injection at the durable commit/publication boundary.
         hooks?.afterCommandCommit?.(envelope.commandId);
 

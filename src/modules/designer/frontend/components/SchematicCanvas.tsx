@@ -54,6 +54,7 @@ import {
 } from "../../../../shared/frontend/canvas/defaults";
 import { isShortcutBlocked } from "@shared/frontend/keyboard/shortcut-guard";
 import { useEditorShortcutScope } from "@shared/frontend/keyboard/use-editor-shortcut-scope";
+import { CommandRetainedError } from "../../../../shared/frontend/commands/revision-command-queue";
 import { matchesShortcut, formatShortcut } from "@shared/frontend/ui/shortcut";
 import type {
   DesignerCommand,
@@ -78,6 +79,8 @@ import {
 } from "../../../../shared/domain/editor-grid";
 import { useGridPreferences } from "../stores/grid-prefs";
 import { useGridHotkeys } from "../hooks/use-grid-hotkeys";
+import { usePointerRelease } from "../hooks/use-pointer-release";
+import { useRefreshHold } from "../hooks/use-refresh-hold";
 import { snapWireWaypointNm } from "../lib/grid";
 import type { ViewportState } from "../types";
 import { COMPONENT_DND_MIME } from "./DesignerSidebar";
@@ -988,6 +991,8 @@ export const SchematicCanvas = forwardRef<
   const [pendingMove, setPendingMove] = useState<PendingMoveState | null>(null);
   const moveChainRef = useRef<Promise<void>>(Promise.resolve());
   const movesInFlightRef = useRef(0);
+  /** Drops still behind an earlier one, so not in the command queue yet. */
+  const unsentMovesRef = useRef(0);
   // Latest finalizer — window listeners registered at gesture start call
   // through this ref so they can never commit via a stale closure.
   const finalizeDragRef = useRef<(commit: boolean) => void>(() => {});
@@ -1909,6 +1914,19 @@ export const SchematicCanvas = forwardRef<
     [actions],
   );
 
+  const gestureActive = (): boolean =>
+    Boolean(wireSession || marquee.marqueeSession || dragRef.current);
+  useRefreshHold(
+    actions.registerInteraction,
+    menuOwnerId,
+    () => gestureActive() || unsentMovesRef.current > 0,
+  );
+  usePointerRelease(
+    marquee.marqueeSession !== null,
+    marquee.finishMarquee,
+    marquee.cancelMarquee,
+  );
+
   useEditorShortcutScope(wrapperRef, {
     ownerId: menuOwnerId,
     identity: projection?.designId,
@@ -1935,9 +1953,7 @@ export const SchematicCanvas = forwardRef<
         event.preventDefault();
         // History must not invalidate geometry beneath an unfinished gesture.
         if (
-          wireSession ||
-          marquee.marqueeSession ||
-          dragRef.current ||
+          gestureActive() ||
           armedLabelText ||
           armedPrimitive ||
           armedComponentDetail ||
@@ -1956,9 +1972,7 @@ export const SchematicCanvas = forwardRef<
 
       if (matchesShortcut(event, "Escape")) {
         if (
-          wireSession ||
-          marquee.marqueeSession ||
-          dragRef.current ||
+          gestureActive() ||
           armedLabelText ||
           armedPrimitive ||
           armedComponentDetail ||
@@ -2230,16 +2244,18 @@ export const SchematicCanvas = forwardRef<
           }),
         );
         movesInFlightRef.current += 1;
+        unsentMovesRef.current += 1;
         moveChainRef.current = moveChainRef.current
-          .then(() =>
-            actions.dispatchCommandsBatch([
+          .then(() => {
+            unsentMovesRef.current -= 1;
+            return actions.dispatchCommandsBatch([
               {
                 type: "update_wire_geometry",
                 wireId: state.wireId,
                 pointsNm: finalPoints,
               },
-            ]),
-          )
+            ]);
+          })
           .catch((err) =>
             actions.setError(
               err instanceof Error ? err.message : "Failed to move wire",
@@ -2300,8 +2316,12 @@ export const SchematicCanvas = forwardRef<
       // (including its projection refresh) settled, so concurrent chains can
       // never interleave move commands or race baseRevision.
       movesInFlightRef.current += 1;
+      unsentMovesRef.current += 1;
       moveChainRef.current = moveChainRef.current
-        .then(() => actions.dispatchCommandsBatch(commands))
+        .then(() => {
+          unsentMovesRef.current -= 1;
+          return actions.dispatchCommandsBatch(commands);
+        })
         .catch((err) =>
           actions.setError(
             err instanceof Error ? err.message : "Failed to move",
@@ -2581,17 +2601,22 @@ export const SchematicCanvas = forwardRef<
             return;
           }
 
+          const wireFailed = (fallback: string) => (err: unknown) => {
+            // The refused wire is retained for review; drawing on would submit it twice.
+            if (err instanceof CommandRetainedError) {
+              setWireSession(null);
+              actions.setWireSourcePinId(null);
+            }
+            actions.setError(err instanceof Error ? err.message : fallback);
+          };
+
           if (pin && pin.id !== activeSession.sourcePinId) {
             void commitWireToPin(sourcePin, pin, activeSession.waypointsNm)
               .then(() => {
                 setWireSession(null);
                 actions.setWireSourcePinId(null);
               })
-              .catch((err) =>
-                actions.setError(
-                  err instanceof Error ? err.message : "Failed to wire",
-                ),
-              );
+              .catch(wireFailed("Failed to wire"));
             return;
           }
 
@@ -2606,13 +2631,7 @@ export const SchematicCanvas = forwardRef<
                 setWireSession(null);
                 actions.setWireSourcePinId(null);
               })
-              .catch((err) =>
-                actions.setError(
-                  err instanceof Error
-                    ? err.message
-                    : "Failed to create wire junction",
-                ),
-              );
+              .catch(wireFailed("Failed to create wire junction"));
             return;
           }
 

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState, type ReactElement } from "react";
+import { useCallback, type ReactElement } from "react";
 import { Trash2 } from "lucide-react";
 import type {
   DesignerLabel,
   DesignerSchematicProjection,
 } from "../../../../../sdks";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
+import { useFieldDraft } from "../../hooks/use-field-draft";
 import { Button } from "@shared/frontend/ui/button";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
@@ -25,17 +26,17 @@ export function LabelInspectorPanel({
   dispatchCommand,
   setError,
 }: LabelInspectorPanelProps): ReactElement {
-  const [textDraft, setTextDraft] = useState(label.text);
-
-  useEffect(() => {
-    setTextDraft(label.text);
-  }, [label.text]);
+  const [textDraft, setTextDraft, typeText] = useFieldDraft(
+    label.text,
+    label.id,
+  );
 
   const memberNet = projection.nets.find((net) =>
     net.labelIds.includes(label.id),
   );
 
   const commitText = useCallback(async () => {
+    setTextDraft(textDraft);
     const trimmed = textDraft.trim();
     if (trimmed.length === 0 || trimmed === label.text) {
       setTextDraft(label.text);
@@ -60,6 +61,7 @@ export function LabelInspectorPanel({
     label.positionNm,
     label.text,
     setError,
+    setTextDraft,
     textDraft,
   ]);
 
@@ -84,7 +86,7 @@ export function LabelInspectorPanel({
         <PropertyRow label="Text" className="h-[26px]">
           <input
             value={textDraft}
-            onChange={(event) => setTextDraft(event.target.value)}
+            onChange={(event) => typeText(event.target.value)}
             onBlur={() => void commitText()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
