@@ -370,7 +370,14 @@ which owns the registry, `ContextResolver`, proposals and the write policy.
 - **stdio clients** use the bundled shim (`electron/src/mcp-shim/`), launched by
   `build/mcp/openpcb-mcp{,.cmd}` via `ELECTRON_RUN_AS_NODE` on the app's own Electron binary — no
   system Node needed. It ships through `extraResources` because nothing inside `app.asar` is
-  spawnable. The app must be running; there is no headless fallback (one SQLite writer).
+  spawnable. The app must be running for tool calls; there is no headless fallback (one SQLite
+  writer).
+- **The shim owns its MCP session with the app** (`upstream.ts`), because the app drops sessions on
+  restart, on every settings change and after 30 idle minutes. It answers `initialize` itself, so
+  clients register it while the app is closed; pings to notice changes and sends `list_changed`; and
+  opens the next session on demand. Two rules must hold: a tool call that may have reached the app is
+  **never sent again**, and after a lost session a call without `designId` is refused unless the pin
+  was restored. It also supplies the server `instructions` (AgentKit sends none; ≤ 2,000 characters).
 
 ## Commands — agent-relevant deltas
 

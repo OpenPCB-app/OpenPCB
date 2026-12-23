@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -116,20 +117,28 @@ export function writeMcpPortfile(input: {
     );
     return null;
   }
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
   try {
-    writeFileSync(filePath, JSON.stringify(contents, null, 2), {
+    // The bridge reads this file at any moment, so it must never see half of
+    // it. `mode` applies only when a file is created, hence the chmod for a
+    // leftover temporary file.
+    writeFileSync(temporaryPath, JSON.stringify(contents, null, 2), {
       encoding: "utf8",
       mode: 0o600,
     });
-    // `mode` applies only when the file is created; a pre-existing file would
-    // otherwise keep whatever permissions it had while now holding the token.
-    chmodSync(filePath, 0o600);
+    chmodSync(temporaryPath, 0o600);
+    renameSync(temporaryPath, filePath);
     log.info(`MCP portfile written: ${filePath}`);
     return contents;
   } catch (error) {
     // Non-fatal: the app still runs, only the MCP shim loses its discovery
     // path. HTTP clients pointed at the URL directly are unaffected.
     log.warn(`Failed to write MCP portfile: ${String(error)}`);
+    try {
+      rmSync(temporaryPath, { force: true });
+    } catch (cleanupError) {
+      log.warn(`Failed to remove ${temporaryPath}: ${String(cleanupError)}`);
+    }
     return null;
   }
 }
