@@ -522,3 +522,40 @@ test("a deferred build is dropped when the chat is rebound to another design", a
   assert.equal(domain.service.contextResolver.getPrimaryDesign(chat.id)?.refId, other.id);
   await assertNoPlacementCorrection(domain, checked.runId);
 });
+
+test("a chat that switches design is listed under the design it edits, also after a restart with older bindings", async () => {
+  const place = placement("place_after_switch");
+  domain = await isolatedHttpDomain(
+    [
+      { calls: [{ id: "switch", name: "designer_resolve_design", arguments: { query: "Reference", allowAlreadyBound: true } }] },
+      { content: "Switched" },
+      { newRun: true, calls: [place] },
+      { content: "Placed" },
+    ],
+    false,
+    { preserveDirectory: true },
+  );
+  place.arguments.components.push({ componentId: domain.componentId, quantity: 1 });
+  const { chatId, designId } = await boundChat(domain);
+  const reference = await domain.designer.createDesign({ name: "Reference" });
+  await submit(domain, chatId, "switch");
+  await submit(domain, chatId, "edit", "add another part to this board");
+  const listedUnder = async () =>
+    ((await (await domain!.request(`/v1/chats/${chatId}`)).json()) as { metadata: Record<string, unknown> }).metadata.designId;
+  assert.equal(await listedUnder(), reference.id);
+  assert.equal(domain.service.contextResolver.getPrimaryDesign(chatId)?.refId, reference.id);
+  assert.equal((await domain.designer.getSchematicProjection(reference.id))!.parts.length, 1);
+  assert.equal((await domain.designer.getSchematicProjection(designId))!.parts.length, 0);
+
+  domain.service.contextStore.createBinding(chatId, {
+    id: crypto.randomUUID(), kind: "design", refId: designId, label: "Matrix", role: "primary", status: "active",
+  });
+  const existingDirectory = domain.directory;
+  await domain.close();
+  domain = await isolatedHttpDomain([], false, { existingDirectory });
+  assert.deepEqual(
+    domain.service.contextStore.listBindings(chatId).map((item) => item.refId),
+    [reference.id],
+  );
+  assert.equal(await listedUnder(), reference.id);
+});

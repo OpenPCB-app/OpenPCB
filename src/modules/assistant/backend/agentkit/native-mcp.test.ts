@@ -32,6 +32,7 @@ let restoreInference: (() => void) | undefined;
 beforeEach(async () => {
   domain = await isolatedDomain();
   store = new SqliteAssistantStore(`${domain.dbPath}.mcp-agentkit`);
+  await domain.contextResolver.connectChats(store);
   settings = { mcpEnabled: true, mcpAllowWrites: true };
   actors = new NativeMcpActors(() => settings);
   policy = new SessionWritePolicy();
@@ -357,6 +358,142 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     const summary = await call(session, "designer_get_design_summary");
     expect(summary.isError).not.toBe(true);
     expect((await snapshot()).parts).toHaveLength(0);
+  });
+
+  const sessionChat = () => actors.sessions()[0]!.chatId;
+  const primaries = (chatId = sessionChat()) => domain.contextStore.listBindings(chatId)
+    .filter((item) => item.kind === "design" && item.role === "primary" && item.status === "active").map((item) => item.refId);
+
+  test("switching a session's design leaves exactly the last one bound, and resolving moves an existing pin", async () => {
+    const other = (await domain.designer.createDesign({ name: "Switch target" })).id;
+    const third = (await domain.designer.createDesign({ name: "Third board" })).id;
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    expect((await call(session, "designer_resolve_design", { query: "Switch target" })).data).toMatchObject({ status: "already-bound-to-other-design" });
+    expect(primaries()).toEqual([designId]);
+    const switched = await call(session, "designer_resolve_design", { query: "Switch target", allowAlreadyBound: true });
+    expect(switched.data).toMatchObject({ status: "resolved", resolvedDesign: { id: other },
+      session: { boundDesignId: other, pinnedDesignId: other, message: expect.stringContaining("calls without designId act on it") } });
+    expect(primaries()).toEqual([other]);
+    const placed = await call(session, "designer_place_components", placement("after_switch", 1));
+    expect(placed.data).toMatchObject({ status: "ok", appliedCount: 1, designId: other });
+    expect((await snapshot()).parts).toHaveLength(0);
+    await call(session, "designer_resolve_design", { query: "Third board", allowAlreadyBound: true });
+    expect(primaries()).toEqual([third]);
+    await call(session, "designer_get_design_summary", { designId: other });
+    expect(primaries()).toEqual([other]);
+  });
+
+  test("looking up the design read last does not move the pin", async () => {
+    const reference = (await domain.designer.createDesign({ name: "Reference board" })).id;
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    await call(session, "designer_get_design_summary", { designId: reference });
+    const lookup = await call(session, "designer_resolve_design", { query: "Reference board" });
+    expect(lookup.data).toMatchObject({ status: "resolved", message: "Already bound to Reference board." });
+    expect(lookup.data.session).toBeUndefined();
+    expect((await call(session, "designer_place_components", placement("after_lookup", 1))).data).toMatchObject({ designId, appliedCount: 1 });
+    expect((await snapshot(reference)).parts).toHaveLength(0);
+  });
+
+  test("replaying a creation moves no pin, and says so when the design was deleted", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const input = { name: "Short lived", action_id: "create_ShortLived_1" };
+    const newId = String((await call(session, "designer_create_design", input)).data.designId);
+    await call(session, "designer_use_design", { designId });
+    await call(session, "designer_get_design_summary", { designId: newId });
+    const replayed = await call(session, "designer_create_design", input);
+    expect(replayed.data).toMatchObject({ status: "already_applied", session: { boundDesignId: newId, pinnedDesignId: designId,
+      message: expect.stringContaining(`calls without designId act on '${designId}'`) } });
+    await deleteDesign(newId);
+    const gone = await call(session, "designer_create_design", input);
+    expect(gone.data).toMatchObject({ status: "already_applied", session: { pinnedDesignId: designId } });
+    const { message } = gone.data.session as { message: string };
+    expect(message).toContain("no longer exists");
+    expect(message).toContain("new action_id");
+    expect((await domain.designer.listDesigns()).map((item) => item.id)).toEqual([designId]);
+    expect((await call(session, "designer_place_components", placement("after_replay", 1))).data).toMatchObject({ designId, appliedCount: 1 });
+  });
+
+  test("the action_id of a creation is only promised to work within one session", async () => {
+    const session = await initialize();
+    const tools = ((await rpc("tools/list", undefined, session)).value.result as { tools: Array<{ name: string; description: string }> }).tools;
+    const description = tools.find((item) => item.name === "designer_create_design")!.description;
+    expect(description).toContain("within this MCP session");
+    expect(description).toContain("after a reconnect, call designer_list_designs before retrying");
+  });
+
+  test("a session that already holds several primaries ends with one, or none when unpinned without a UI design", async () => {
+    const other = (await domain.designer.createDesign({ name: "Second primary" })).id;
+    const third = (await domain.designer.createDesign({ name: "Third primary" })).id;
+    const session = await initialize();
+    await call(session, "designer_list_designs");
+    const corrupt = () => { for (const refId of [designId, other, third]) domain.contextStore.createBinding(sessionChat(),
+      { id: crypto.randomUUID(), kind: "design", refId, label: refId, role: "primary", status: "active" }); };
+    for (const target of [designId, other, third]) {
+      corrupt();
+      await call(session, "designer_use_design", { designId: target });
+      expect(primaries()).toEqual([target]);
+    }
+    corrupt();
+    await call(session, "designer_use_design", { designId: null });
+    expect(primaries()).toEqual([]);
+  });
+
+  test("creating a design from a bound session rebinds it; the pin follows and replaying the action_id creates nothing", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const input = { name: "Created over MCP", action_id: "create_OverMcp_1" };
+    const created = await call(session, "designer_create_design", input);
+    expect(created.isError).not.toBe(true);
+    const newId = String(created.data.designId);
+    expect(created.data).toMatchObject({ status: "ok", appliedCount: 1, session: { boundDesignId: newId, pinnedDesignId: newId } });
+    expect(newId).not.toBe(designId);
+    expect(primaries()).toEqual([newId]);
+    // With a designId the Designer would list, and by default open, the session's chat as one of its own.
+    expect((await store.conversations.getChat(sessionChat()))?.metadata).toEqual({ source: "mcp-server" });
+    const placed = await call(session, "designer_place_components", placement("into_created", 1));
+    expect(placed.data).toMatchObject({ status: "ok", appliedCount: 1, designId: newId });
+    expect((await snapshot()).parts).toHaveLength(0);
+
+    const count = async () => (await domain.designer.listDesigns()).length;
+    const before = await count();
+    expect((await call(session, "designer_create_design", input)).data).toMatchObject({ status: "already_applied", designId: newId });
+    const proposalId = String(created.data.proposalId);
+    expect(await applier.getOutcome(`native:${proposalId}`)).toMatchObject({ status: "applied", appliedOps: 1 });
+    expect(await proposals.apply({ proposalId, operationId: `native:${proposalId}` })).toMatchObject({ status: "applied", appliedOps: 1 });
+    const renamed = await call(session, "designer_create_design", { ...input, name: "Different" });
+    expect(renamed.isError).toBe(true);
+    expect(JSON.stringify(renamed.value)).toContain("OPERATION_IDENTITY_CONFLICT");
+    expect((await call(session, "designer_create_design", { name: "Bad key", action_id: "nope" })).isError).toBe(true);
+    expect(await count()).toBe(before);
+
+    await call(session, "designer_use_design", { designId });
+    const late = await call(session, "designer_create_design", input);
+    expect(late.data).toMatchObject({ status: "already_applied", session: { boundDesignId: designId, pinnedDesignId: designId } });
+    expect(String((late.data.session as { message: string }).message)).toContain(`calls without designId act on '${designId}'`);
+    expect(primaries()).toEqual([designId]);
+    expect(await count()).toBe(before);
+  });
+
+  test("without a pin, a call after creation is refused rather than sent to the design used before", async () => {
+    setActiveDesignId(designId);
+    const session = await initialize();
+    expect((await call(session, "designer_get_design_summary")).isError).not.toBe(true);
+    const created = await call(session, "designer_create_design", { name: "Unpinned creation" });
+    const newId = String(created.data.designId);
+    expect(created.data).toMatchObject({ status: "ok", session: { boundDesignId: newId, pinnedDesignId: null } });
+    const refused = await call(session, "designer_place_components", placement("unpinned", 1));
+    expect(refused.data).toMatchObject({ errorCode: "DESIGN_TARGET_AMBIGUOUS",
+      candidates: [{ designId: newId, source: "session" }, { designId, source: "ui-active" }] });
+    expect((await snapshot()).parts).toHaveLength(0);
+    setActiveDesignId(newId);
+    expect((await call(session, "designer_place_components", placement("focused", 1))).data).toMatchObject({ designId: newId, appliedCount: 1 });
+    const second = await call(session, "designer_create_design", { name: "Unpinned creation" });
+    expect(second.data).toMatchObject({ status: "ok" });
+    expect(primaries()).toEqual([String(second.data.designId)]);
+    expect(second.data.designId).not.toBe(newId);
   });
 
   test("malformed JSON-RPC fails at the protocol layer without mutation and the session survives", async () => {

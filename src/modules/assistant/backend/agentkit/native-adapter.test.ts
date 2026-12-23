@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { SqliteAssistantStore } from "agentkit/adapters-sqlite";
 import { ProposalService, SessionWritePolicy, defaultClock, defaultIds, type AssistantStore, type ProposalApplier } from "agentkit/host";
 import type { AiTool, AiToolExecutionContext } from "agentkit/core";
@@ -37,6 +37,7 @@ beforeEach(async () => {
   store = new SqliteAssistantStore(`${domain.dbPath}.agentkit`);
   appContext = new NativeContextStore(domain.ctx);
   resolver = new ContextResolver(domain.ctx, appContext);
+  await resolver.connectChats(store);
   ({ applier, proposals } = pipeline());
   const chat = await store.conversations.createChat({ title: "Native AgentKit" });
   chatId = chat.id;
@@ -460,6 +461,97 @@ describe("real native domain through AgentKit proposal pipeline", () => {
     const newRun = await tool("designer_create_design").execute({ ...invocation, runId: "new-submission" }, { name: "Receipt design" });
     expect(newRun.ok).toBe(false);
     expect(newRun.warnings.join()).toContain("already bound");
+  });
+
+  const metadata = async (chat: string) => (await store.conversations.getChat(chat))?.metadata;
+  const primaries = (chat: string) => appContext.listBindings(chat)
+    .filter((item) => item.kind === "design" && item.role === "primary" && item.status === "active").map((item) => item.refId);
+
+  test("re-resolving replaces the primary design, the same design is a no-op and the unforced refusal stays", async () => {
+    const second = (await domain.designer.createDesign({ name: "Second board" })).id;
+    const third = (await domain.designer.createDesign({ name: "Third board" })).id;
+    const refused = await resolver.resolveDesign(chatId, "Second board");
+    expect(refused).toMatchObject({ status: "already-bound-to-other-design",
+      message: 'This chat is bound to "Native adapter". Start a new chat to work on "Second board".' });
+    expect(primaries(chatId)).toEqual([designId]);
+    for (const [name, id] of [["Second board", second], ["Third board", third]] as const) {
+      expect((await resolver.resolveDesign(chatId, name, { allowAlreadyBound: true })).status).toBe("resolved");
+      expect(resolver.getPrimaryDesign(chatId)?.refId).toBe(id);
+      expect(primaries(chatId)).toEqual([id]);
+      expect(await metadata(chatId)).toMatchObject({ designId: id, designName: name });
+    }
+    const bound = appContext.listBindings(chatId);
+    await resolver.resolveDesign(chatId, "Third board", { allowAlreadyBound: true });
+    expect(appContext.listBindings(chatId)).toEqual(bound);
+    const create = await tool("designer_create_design").execute({ ...context, runId: "bound-create" }, { name: "Refused" });
+    expect(create.ok).toBe(false);
+    expect(create.warnings.join()).toContain('This chat is already bound to "Third board". Start a new chat');
+  });
+
+  test("of several stored primaries the newest wins, and every way of binding leaves one", async () => {
+    const designs = [designId];
+    for (const name of ["P2", "P3", "P4", "P5"]) designs.push((await domain.designer.createDesign({ name })).id);
+    const corrupt = async () => {
+      const chat = (await store.conversations.createChat({ title: "Several primaries" })).id;
+      // Equal timestamps: only insertion order can tell which choice was last.
+      setSystemTime(new Date());
+      for (const refId of designs) appContext.createBinding(chat,
+        { id: crypto.randomUUID(), kind: "design", refId, label: refId, role: "primary", status: "active" });
+      setSystemTime();
+      expect(resolver.getPrimaryDesign(chat)?.refId).toBe(designs.at(-1)!);
+      return chat;
+    };
+    const oldest = await corrupt();
+    await resolver.bindDesign(oldest, { id: designs[0]!, name: "Native adapter" });
+    expect(primaries(oldest)).toEqual([designs[0]!]);
+    const newest = await corrupt();
+    await resolver.resolveDesign(newest, "P5", { allowAlreadyBound: true });
+    expect(primaries(newest)).toEqual([designs.at(-1)!]);
+    expect(primaries(chatId)).toEqual([designId]);
+  });
+
+  test("of several stored primaries the one the chat is listed under wins over a newer one", async () => {
+    const newer = (await domain.designer.createDesign({ name: "Newer" })).id;
+    const chat = (await store.conversations.createChat({ title: "Listed", metadata: { kept: true, designId, designName: "Native adapter" } })).id;
+    const unlisted = (await store.conversations.createChat({ title: "Unlisted" })).id;
+    for (const target of [chat, unlisted]) for (const refId of [designId, newer]) appContext.createBinding(target,
+      { id: crypto.randomUUID(), kind: "design", refId, label: refId, role: "primary", status: "active" });
+    await new ContextResolver(domain.ctx, appContext).connectChats(store);
+    expect(primaries(chat)).toEqual([designId]);
+    expect(await metadata(chat)).toEqual({ kept: true, designId, designName: "Native adapter" });
+    expect(primaries(unlisted)).toEqual([newer]);
+    expect(await metadata(unlisted)).toMatchObject({ designId: newer });
+  });
+
+  test("a deleted design the chat was listed under does not win over a stored primary that still exists", async () => {
+    const chat = (await store.conversations.createChat({ title: "Listed under a deleted design", metadata: { designId: "deleted" } })).id;
+    for (const refId of [designId, "deleted"]) appContext.createBinding(chat,
+      { id: crypto.randomUUID(), kind: "design", refId, label: refId, role: "primary", status: "active" });
+    await new ContextResolver(domain.ctx, appContext).connectChats(store);
+    expect(primaries(chat)).toEqual([designId]);
+    expect(await metadata(chat)).toMatchObject({ designId });
+  });
+
+  test("a failed binding write leaves both the binding and the chat metadata on the old design", async () => {
+    const other = await domain.designer.createDesign({ name: "Never bound" });
+    const write = spyOn(appContext, "setPrimaryBinding").mockImplementation(() => { throw new Error("disk full"); });
+    try { await expect(resolver.bindDesign(chatId, other)).rejects.toThrow("disk full"); }
+    finally { write.mockRestore(); }
+    expect(primaries(chatId)).toEqual([designId]);
+    expect(await metadata(chatId)).toMatchObject({ designId, designName: "Native adapter" });
+  });
+
+  test("parallel binds leave one primary design", async () => {
+    const other = (await domain.designer.createDesign({ name: "Parallel board" })).id;
+    const auto = (await store.conversations.createChat({ title: "Parallel auto-bind" })).id;
+    const bound = await Promise.all([designId, other, designId].map((id) => resolver.maybeAutoBindDesign(auto, id)));
+    expect(primaries(auto)).toHaveLength(1);
+    expect(bound.filter(Boolean).map((item) => item!.refId)).toEqual(Array(bound.filter(Boolean).length).fill(primaries(auto)[0]!));
+    const resolved = (await store.conversations.createChat({ title: "Parallel resolve" })).id;
+    await Promise.all(["Native adapter", "Parallel board"].map((name) =>
+      resolver.resolveDesign(resolved, name, { allowAlreadyBound: true })));
+    expect(primaries(resolved)).toHaveLength(1);
+    for (const chat of [auto, resolved]) expect((await metadata(chat))?.designId).toBe(primaries(chat)[0]!);
   });
 
   test("read-only, foreign actor, unknown operation and nested PCB deletion fail closed", async () => {

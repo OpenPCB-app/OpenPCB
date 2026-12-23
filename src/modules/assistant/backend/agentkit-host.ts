@@ -44,6 +44,8 @@ export interface OpenPcbAgentKitHostOptions {
   applicationDatabasePath?: string;
   nativeBinding?: string;
   clock?: Clock;
+  /** Runs once, before recovery or any task can touch a chat. */
+  onStoreOpened?: (store: AssistantStore) => Promise<void>;
   contributors: ToolSetContributor[] | ((services: AgentKitContributorServices) => ToolSetContributor[]);
   proposalApplier: ProposalApplier | ((services: { store: AssistantStore }) => ProposalApplier);
   contextProvider?: ContextProvider;
@@ -87,6 +89,7 @@ export async function createOpenPcbAgentKitHost(
   try {
     await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
     store = new NodeSqliteAssistantStore(databasePath, { nativeBinding: options.nativeBinding, clock: options.clock });
+    await options.onStoreOpened?.(store);
     const services = composeHost(options, store);
     turns = services.turns;
     await recoverOnBoot({ taskRunner: services.runner, proposals: services.proposals });

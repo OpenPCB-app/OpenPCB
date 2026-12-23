@@ -27,6 +27,11 @@ export function deterministicDesignId(key: string): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+/** Actor scopes are minted by the server, so this never depends on what a client claims to be. */
+export function isMcpScope(actorScope: string): boolean {
+  return actorScope.startsWith("mcp:");
+}
+
 export function nativeIdentity(proposal: ProposalRecord): NativeIdentity {
   const value = proposal.envelope.nativeIdentity;
   if (!value || typeof value !== "object") throw new Error("NATIVE_IDENTITY_MISSING");

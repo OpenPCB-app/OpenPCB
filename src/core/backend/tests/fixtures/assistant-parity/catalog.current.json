@@ -1,5 +1,5 @@
 {
-  "sha256": "36ac69acaa8da648f08bd1e90d8e9fc118c4eb9184239fe999cddb969e7d9231",
+  "sha256": "291a87ca7d0dd6cbbba076922bda821bfd6901ac63f76e86074c06d8d9d82661",
   "data": {
     "formatVersion": 2,
     "scope": "Canonical AgentKit desktop contracts; pure native domain and separate MCP store; no inference or packaged qualification",
@@ -1319,7 +1319,7 @@
         },
         {
           "name": "designer_resolve_design",
-          "description": "Resolve a design by natural-language name. On a clean unambiguous match in an unbound chat, binds the chat to that design.",
+          "description": "Resolve a design by natural-language name. On a clean unambiguous match in an unbound chat, binds the chat to that design. In an MCP session, allowAlreadyBound: true moves an already bound session to the match, and an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do. Without it, a bound session and its pin stay as they are.",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -1755,7 +1755,7 @@
         },
         {
           "name": "designer_create_design",
-          "description": "Create a new empty OpenPCB design and bind this chat to it. Use after the user has chosen a project direction and wants a new schematic canvas.",
+          "description": "Create a new empty OpenPCB design and bind this chat to it. Use after the user has chosen a project direction and wants a new schematic canvas. In an MCP session this also works while another design is bound: the session moves to the new design, and an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do. To make a retry safe, also pass action_id, e.g. create_PowerSupply_1: within this MCP session, repeating it with the same arguments creates nothing new. A new session does not know the key: after a reconnect, call designer_list_designs before retrying.",
           "inputSchema": {
             "type": "object",
             "properties": {
@@ -2648,7 +2648,7 @@
         },
         {
           "name": "designer_resolve_design",
-          "description": "Resolve a design by natural-language name. On a clean unambiguous match in an unbound chat, binds the chat to that design.",
+          "description": "Resolve a design by natural-language name. On a clean unambiguous match in an unbound chat, binds the chat to that design. In an MCP session, allowAlreadyBound: true moves an already bound session to the match, and an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do. Without it, a bound session and its pin stay as they are.",
           "inputSchema": {
             "type": "object",
             "properties": {

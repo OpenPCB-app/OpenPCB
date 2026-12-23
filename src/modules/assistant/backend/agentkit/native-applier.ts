@@ -7,7 +7,7 @@ import { applyDesignerPlaceComponentsProposal, applySchematicProposalOperations,
   type SchematicProposalEnvelope } from "../tools/designer-tools";
 import { applyCompiledPlan } from "../compiler/apply";
 import type { CompiledPlan } from "../compiler/lowering";
-import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, nativeIdentity } from "./native-identity";
+import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, isMcpScope, nativeIdentity } from "./native-identity";
 import { nativeScope } from "./native-stage";
 
 export interface NativeProposalApplierOptions {
@@ -108,11 +108,8 @@ class NativeProposalApplier implements ProposalApplier {
     if (proposal.kind === "designer_create_design") {
       const result = await this.designer.createDesignOperation({ name: String(envelope.name) }, identity);
       if (!result.ok) throw new Error(result.code);
-      await this.options.contextResolver?.maybeAutoBindDesign(proposal.chatId, result.design.id);
-      const chat = await this.options.store.conversations.getChat(proposal.chatId);
-      if (chat) await this.options.store.conversations.updateChat(proposal.chatId, {
-        metadata: { ...chat.metadata, designId: result.design.id, designName: result.design.name },
-      });
+      if (isMcpScope(this.options.actorScope)) await this.options.contextResolver?.bindDesign(proposal.chatId, result.design);
+      else await this.options.contextResolver?.maybeAutoBindDesign(proposal.chatId, result.design.id);
       return;
     }
     if (proposal.kind === "designer_compile_circuit") {

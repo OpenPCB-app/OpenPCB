@@ -18,7 +18,7 @@ export function createNativeMcpContributor(options: Omit<NativeToolContributorOp
       const native = await createNativeToolContributor({ ...options, actorScope }).contribute(contribution);
       const extended = new AiToolRegistry();
       registerExtendedReadTools(extended, options.context);
-      return [...native, ...extended.list()].map((tool): AiTool => ({ definition: tool.definition,
+      return [...native, ...extended.list()].map((tool): AiTool => ({ definition: sessionDefinition(tool.definition),
         execute: (context, input) => executeSessionTool(options, actorScope, tool, context, input) }))
         .concat(pinTool(options, actorScope));
     },
@@ -40,11 +40,56 @@ async function executeSessionTool(
     await bindSession(options, context.chatId, target.designId);
     args.designId = target.designId;
   }
-  const result = await tool.execute(context, acceptsDesign ? args : input);
+  const result = await followChosenDesign(options, actorScope, context.chatId, tool.definition.name, args,
+    await tool.execute(context, acceptsDesign ? args : input));
   if (!result.data || typeof result.data !== "object" || !("proposalId" in result.data)) return result;
   const data = result.data as Record<string, unknown>;
   return { ...result, modelData: { ...(result.modelData && typeof result.modelData === "object" ? result.modelData : {}),
     proposalId: data.proposalId, proposalStatus: data.status, envelope: data.envelope, outcome: data.outcome } };
+}
+
+const PIN_FOLLOWS = "an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do.";
+const SESSION_NOTES: Record<string, string> = {
+  designer_create_design: `In an MCP session this also works while another design is bound: the session moves to the new design, and ${PIN_FOLLOWS} ` +
+    "To make a retry safe, also pass action_id, e.g. create_PowerSupply_1: within this MCP session, repeating it with the same arguments " +
+    "creates nothing new. A new session does not know the key: after a reconnect, call designer_list_designs before retrying.",
+  designer_resolve_design: `In an MCP session, allowAlreadyBound: true moves an already bound session to the match, and ${PIN_FOLLOWS} ` +
+    "Without it, a bound session and its pin stay as they are.",
+};
+
+function sessionDefinition(definition: AiTool["definition"]): AiTool["definition"] {
+  const note = SESSION_NOTES[definition.name];
+  return note ? { ...definition, description: `${definition.description} ${note}` } : definition;
+}
+
+/**
+ * A design the agent asked to switch to outranks an earlier pin; a pin left behind would silently
+ * send the next call without designId to the old design. A lookup or a replay switches nothing, so
+ * it must not move the pin. No pin is created where none was.
+ */
+async function followChosenDesign(
+  options: McpOptions, actorScope: string, chatId: string, toolName: string, args: Record<string, unknown>, result: AiToolResult,
+): Promise<AiToolResult> {
+  const data = result.data as { resolvedDesign?: { id: string }; envelope?: { designId: string } } | null;
+  const model = (result.modelData ?? data) as { status?: string; appliedCount?: number } | null;
+  const resolved = toolName === "designer_resolve_design" && args.allowAlreadyBound === true ? data?.resolvedDesign?.id : undefined;
+  const created = toolName === "designer_create_design" && model?.appliedCount ? data?.envelope?.designId : undefined;
+  const chosen = resolved ?? created;
+  if (!chosen) return result;
+  const bound = options.contextResolver.getPrimaryDesign(chatId)?.refId ?? null;
+  const switched = bound === chosen && (resolved !== undefined || model?.status === "ok");
+  if (switched && options.actors.pinnedDesign(actorScope)) options.actors.pin(actorScope, chosen);
+  const pinned = options.actors.pinnedDesign(actorScope);
+  const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+  const message = !await designer?.getDesign(chosen)
+    ? `Design '${chosen}' no longer exists. This call created nothing and left the session as it was; ` +
+      `use a new action_id to create another design. ${TARGET_HINT}`
+    : pinned === chosen ? `This session is pinned to '${chosen}'; calls without designId act on it.`
+    : pinned ? `This session is pinned to '${pinned}', not to '${chosen}'; calls without designId act on '${pinned}'. ${TARGET_HINT}`
+    : bound === chosen ? `This session is bound to '${chosen}' but has no pin: calls without designId act on it only while the OpenPCB UI ` +
+      `shows it and are refused otherwise. ${TARGET_HINT}`
+    : `This session is not bound to '${chosen}'. ${TARGET_HINT}`;
+  return { ...result, modelData: { ...model, session: { boundDesignId: bound, pinnedDesignId: pinned, message } } };
 }
 
 interface TargetCandidate { designId: string; name: string | null; source: "explicit" | "pinned" | "session" | "ui-active" | "available" }
@@ -112,9 +157,6 @@ async function bindSession(options: McpOptions, chatId: string, designId: string
   const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
   const design = await designer?.getDesign(designId);
   if (!design) throw new Error(`Design '${designId}' not found.`);
-  const prior = options.contextResolver.getPrimaryDesign(chatId);
-  if (prior?.refId === designId) return;
-  if (prior) options.contextStore.deleteBinding(chatId, prior.id);
   await options.contextResolver.bindDesign(chatId, { id: design.head.id, name: design.head.name });
 }
 
@@ -141,8 +183,8 @@ function pinTool(options: McpOptions, actorScope: string): AiTool {
         const active = designer?.getActiveDesignId();
         if (active) await bindSession(options, context.chatId, active);
         else {
-          const prior = options.contextResolver.getPrimaryDesign(context.chatId);
-          if (prior) options.contextStore.deleteBinding(context.chatId, prior.id);
+          let prior;
+          while ((prior = options.contextResolver.getPrimaryDesign(context.chatId))) options.contextStore.deleteBinding(context.chatId, prior.id);
         }
       }
       options.actors.pin(actorScope, requested);

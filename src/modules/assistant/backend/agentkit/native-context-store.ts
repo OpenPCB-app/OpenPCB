@@ -34,7 +34,7 @@ export class NativeContextStore implements ContextBindingStore {
 
   listBindings(chatId: string): AssistantContextBindingDto[] {
     return this.context.db.rawSql<Record<string, unknown>>(
-      "SELECT * FROM assistant_native_context_binding WHERE chat_id=? ORDER BY created_at, id", [chatId],
+      "SELECT * FROM assistant_native_context_binding WHERE chat_id=? ORDER BY created_at, rowid", [chatId],
     ).map((row) => ({
       id: String(row.id), chatId: String(row.chat_id), kind: String(row.kind) as AiContextBinding["kind"],
       refId: String(row.ref_id), label: String(row.label), role: String(row.role) as AiContextBinding["role"],
@@ -42,6 +42,12 @@ export class NativeContextStore implements ContextBindingStore {
       metadata: row.metadata ? JSON.parse(String(row.metadata)) as Record<string, unknown> : undefined,
       createdAt: String(row.created_at), updatedAt: String(row.updated_at),
     }));
+  }
+
+  listPrimaryChats(kind: AiContextBinding["kind"]): string[] {
+    return this.context.db.rawSql<{ chat_id: string }>(
+      "SELECT DISTINCT chat_id FROM assistant_native_context_binding WHERE kind=? AND role='primary' AND status='active'", [kind],
+    ).map((row) => row.chat_id);
   }
 
   createBinding(chatId: string, binding: AiContextBinding): AssistantContextBindingDto {
@@ -52,6 +58,16 @@ export class NativeContextStore implements ContextBindingStore {
         JSON.stringify(binding.metadata ?? null), timestamp, timestamp],
     );
     return this.listBindings(chatId).find((item) => item.id === binding.id)!;
+  }
+
+  setPrimaryBinding(chatId: string, binding: AiContextBinding): AssistantContextBindingDto {
+    return this.context.db.transaction(() => {
+      this.context.db.rawSql(
+        "DELETE FROM assistant_native_context_binding WHERE chat_id=? AND kind=? AND role='primary' AND status='active' AND id<>?",
+        [chatId, binding.kind, binding.id],
+      );
+      return this.listBindings(chatId).find((item) => item.id === binding.id) ?? this.createBinding(chatId, binding);
+    });
   }
 
   updateBindingStatus(bindingId: string, status: AiContextBindingStatus): void {

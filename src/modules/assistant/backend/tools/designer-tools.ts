@@ -43,6 +43,8 @@ export interface ProposalConversationPort {
 
 export interface DesignerToolOptions {
   stageCreateDesign?: (name: string) => Promise<AiToolResult<unknown>>;
+  /** Lets designer_create_design move an already bound chat to the new design instead of refusing. */
+  createDesignRebinds?: boolean;
   stageProposal?: (envelope: PlacementProposalEnvelope | SchematicProposalEnvelope) => Promise<AiToolResult<unknown>>;
   isSessionAutoApplyAllowed?: (input: {
     chatId: string;
@@ -986,6 +988,7 @@ export function makeDesignerCreateDesignTool(
   ctx: CoreBackendModuleContext,
   contextResolver: ContextResolver,
   stage?: (name: string) => Promise<AiToolResult<unknown>>,
+  rebinds = false,
 ): AiTool<DesignerCreateDesignInput, DesignerCreateDesignOutput | null> {
   return {
     definition: {
@@ -1017,7 +1020,7 @@ export function makeDesignerCreateDesignTool(
       const chatId = execCtx.chatId;
       if (!chatId) return failedTool("Chat context missing.", execCtx.limits);
       const primary = contextResolver.getPrimaryDesign(chatId);
-      if (primary?.status === "active") {
+      if (primary?.status === "active" && !rebinds) {
         return failedTool(
           `This chat is already bound to "${primary.label}". Start a new chat to create another design.`,
           execCtx.limits,
@@ -3946,7 +3949,7 @@ export function registerDesignerTools(
     ) as unknown as AiTool,
   );
   registry.register(
-    makeDesignerCreateDesignTool(ctx, contextResolver, options.stageCreateDesign) as unknown as AiTool,
+    makeDesignerCreateDesignTool(ctx, contextResolver, options.stageCreateDesign, options.createDesignRebinds) as unknown as AiTool,
   );
   registry.register(
     makeDesignerProposeSchematicEditsTool(
