@@ -29,6 +29,15 @@ export function nativeScope(actorScope: string, designId: string, chatId: string
   return `${actorScope}:chat:${chatId}:design:${designId}`;
 }
 
+/** The one warning of a proposal that leaves nothing of the request out. */
+export function isMalformedActionWarning(warning: string): boolean {
+  return warning.startsWith("Ignored malformed action_id");
+}
+
+export function scopeDesign(scopeKey: string): string {
+  return scopeKey.slice(scopeKey.lastIndexOf(":design:") + ":design:".length);
+}
+
 export function nativeToolFailure(message: string, context: AiToolExecutionContext): AiToolResult<null> {
   return { ok: false, status: "partial", data: null, warnings: [message], sources: [],
     truncated: false, limits: context.limits, summary: message };
@@ -45,7 +54,8 @@ export async function findNativeDuplicate(
     return nativeToolFailure("OPERATION_IDENTITY_CONFLICT: action_id arguments changed.", context);
   }
   const outcome = prior.operationId ? await deps.store.proposals.getOutcome(prior.operationId) : null;
-  const status = prior.status === "applied" ? outcome?.status === "partial" ? "partial" : "already_applied" : "pending";
+  const status = prior.status === "applied" ? outcome?.status === "partial" ? "partial" : "already_applied" :
+    prior.status === "rejected" || prior.status === "failed" || prior.status === "invalidated" ? prior.status : "pending";
   return proposalResult(prior, context, status, outcome);
 }
 
@@ -100,7 +110,7 @@ async function executeStagedProposal(
       scopeKey, risk, actorId: grant.actorId, payloadFingerprint: fingerprint, revision }));
   const placement = proposal.kind === "designer_place_components" ? proposal.envelope.payload as
     { requiresPartialConfirmation?: boolean } | undefined : undefined;
-  const malformedAction = proposal.warnings.some((warning) => warning.startsWith("Ignored malformed action_id"));
+  const malformedAction = proposal.warnings.some(isMalformedActionWarning);
   if ((risk === "destructive" && !scopedDestructiveGrant) || placement?.requiresPartialConfirmation || malformedAction ||
       proposal.truncated || nativeIdentity(proposal).expectedUnits === 0) {
     return proposalResult(proposal, context, "pending", null);
@@ -121,17 +131,20 @@ async function executeStagedProposal(
 
 function proposalResult(
   proposal: ProposalRecord, context: AiToolExecutionContext,
-  status: "ok" | "partial" | "pending" | "already_applied",
+  status: "ok" | "partial" | "pending" | "already_applied" | "rejected" | "failed" | "invalidated",
   outcome: Awaited<ReturnType<ProposalService["apply"]>> | null,
 ): AiToolResult {
   const blocked = status === "pending" && proposal.status !== "pending";
-  const failed = status === "partial" || blocked;
-  const warnings = [...proposal.warnings, ...(blocked ? [`Proposal is ${proposal.status}; inspect before retrying.`] : [])];
+  const closed = status === "rejected" || status === "failed" || status === "invalidated";
+  const failed = status === "partial" || blocked || closed;
+  const reason = closed ? proposal.reason ?? proposal.decision?.reason : undefined;
+  const warnings = [...proposal.warnings, ...(blocked ? [`Proposal is ${proposal.status}; inspect before retrying.`] : []),
+    ...(closed ? [`This action_id is closed: its proposal is ${status}${reason ? ` (${reason})` : ""}. To try again, send a new action_id (for a tool without one, changed arguments).`] : [])];
   return {
     ok: !failed, status: failed ? "partial" : "ok",
     data: { proposalId: proposal.id, status: proposal.status, kind: proposal.kind, risk: proposal.risk,
       operationCount: proposal.operations.length, envelope: proposal.envelope, outcome },
-    modelData: { status, appliedCount: outcome?.appliedOps ?? 0, ...modelDomainOutcome(outcome),
+    modelData: { status, ...(reason ? { reason } : {}), appliedCount: outcome?.appliedOps ?? 0, ...modelDomainOutcome(outcome),
       skipped: [...warnings.map((reason) => ({ id: "build", reason })),
         ...(outcome?.failedOps.map((item) => ({ id: String(item.opIndex), reason: item.error })) ?? [])] },
     summary: `${status}: ${proposal.toolName}`, warnings, sources: [],
@@ -139,7 +152,7 @@ function proposalResult(
   };
 }
 
-function modelDomainOutcome(outcome: Awaited<ReturnType<ProposalService["apply"]>> | null): Record<string, unknown> {
+export function modelDomainOutcome(outcome: Awaited<ReturnType<ProposalService["apply"]>> | null): Record<string, unknown> {
   if (!outcome?.resultJson) return {};
   const decoded = JSON.parse(outcome.resultJson) as {
     designId: string;

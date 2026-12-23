@@ -7,11 +7,15 @@ import {
   type DesignerSDK,
 } from "../../../sdks";
 import { findPrimary } from "agentkit/core";
+import type { AssistantStore } from "agentkit/host";
 
 export interface ContextBindingStore {
   listBindings(chatId: string): AssistantContextBindingDto[];
-  createBinding(chatId: string, binding: AiContextBinding): AssistantContextBindingDto;
+  /** Must be synchronous and atomic: afterwards `binding` is the chat's only active primary of its kind. */
+  setPrimaryBinding(chatId: string, binding: AiContextBinding): AssistantContextBindingDto;
   updateBindingStatus(bindingId: string, status: AiContextBindingStatus): void;
+  /** Chats with at least one active primary of this kind. */
+  listPrimaryChats(kind: AiContextBinding["kind"]): string[];
 }
 
 export interface DesignSummaryHit {
@@ -61,6 +65,8 @@ function score(
 }
 
 export class ContextResolver {
+  private chats: AssistantStore | undefined;
+
   constructor(
     private readonly ctx: CoreBackendModuleContext,
     private readonly store: ContextBindingStore,
@@ -76,8 +82,40 @@ export class ContextResolver {
     return this.store.listBindings(chatId);
   }
 
+  /**
+   * Lets every bind keep an in-app chat's metadata.designId/designName equal to the primary design.
+   * The chats are in a second database that opens after this resolver exists, so connect it before
+   * any run.
+   *
+   * Older databases can hold several active primaries for one chat. The one chat.metadata names
+   * wins, because the UI lists the chat under that design and its edits went there. Without such a
+   * match the newest wins: each was inserted when a design was chosen, so it is the last choice.
+   */
+  async connectChats(chats: AssistantStore): Promise<void> {
+    this.chats = chats;
+    for (const chatId of this.store.listPrimaryChats("design")) {
+      const chat = await chats.conversations.getChat(chatId);
+      const primaries = () =>
+        this.store
+          .listBindings(chatId)
+          .filter(
+            (item) =>
+              item.kind === "design" &&
+              item.role === "primary" &&
+              item.status === "active",
+          );
+      // A deleted design must not win over one that still exists.
+      if (primaries().length > 1) await this.refreshBindingHealth(chatId);
+      const kept =
+        primaries().find((item) => item.refId === chat?.metadata.designId) ??
+        this.getPrimaryDesign(chatId);
+      if (kept)
+        await this.bindDesign(chatId, { id: kept.refId, name: kept.label });
+    }
+  }
+
   getPrimaryDesign(chatId: string): AssistantContextBindingDto | undefined {
-    const bindings = this.store.listBindings(chatId);
+    const bindings = [...this.store.listBindings(chatId)].reverse();
     return findPrimary(bindings, "design") as
       | AssistantContextBindingDto
       | undefined;
@@ -162,19 +200,55 @@ export class ContextResolver {
     };
   }
 
+  /** Replaces the chat's primary design; a no-op for the design already bound. */
   async bindDesign(
     chatId: string,
     design: { id: string; name: string },
   ): Promise<AssistantContextBindingDto> {
-    const binding: AiContextBinding = {
-      id: crypto.randomUUID(),
-      kind: "design",
-      refId: design.id,
-      label: design.name,
-      role: "primary",
-      status: "active",
+    return (await this.setPrimary(chatId, design, true))!;
+  }
+
+  /**
+   * Null when the chat is bound to another design and `replace` is false.
+   * Chats and bindings are in two databases, so no transaction spans both. Working inside the chat
+   * transaction serializes concurrent binds, and writing the binding last means that a failure
+   * there rolls the metadata back.
+   */
+  private async setPrimary(
+    chatId: string,
+    design: { id: string; name: string },
+    replace: boolean,
+  ): Promise<AssistantContextBindingDto | null> {
+    const bind = async (chats?: AssistantStore) => {
+      const chat = await chats?.conversations.getChat(chatId);
+      const primary = this.getPrimaryDesign(chatId);
+      if (primary && primary.refId !== design.id && !replace) return null;
+      // The Designer lists a chat under metadata.designId, and an external session is not one of its chats.
+      if (
+        chats &&
+        chat &&
+        chat.metadata.source !== "mcp-server" &&
+        chat.metadata.designId !== design.id
+      )
+        await chats.conversations.updateChat(chatId, {
+          metadata: {
+            ...chat.metadata,
+            designId: design.id,
+            designName: design.name,
+          },
+        });
+      if (primary?.refId === design.id)
+        return this.store.setPrimaryBinding(chatId, primary);
+      return this.store.setPrimaryBinding(chatId, {
+        id: crypto.randomUUID(),
+        kind: "design",
+        refId: design.id,
+        label: design.name,
+        role: "primary",
+        status: "active",
+      });
     };
-    return this.store.createBinding(chatId, binding);
+    return this.chats ? this.chats.transaction(bind) : bind();
   }
 
   /**
@@ -191,10 +265,18 @@ export class ContextResolver {
     if (!designer) return null;
     const design = await designer.getDesign(designId);
     if (!design) return null;
-    return this.bindDesign(chatId, {
-      id: design.head.id,
-      name: design.head.name,
-    });
+    // Checked again there: a concurrent call may have bound the chat while the design was loading.
+    return this.setPrimary(
+      chatId,
+      { id: design.head.id, name: design.head.name },
+      false,
+    );
+  }
+
+  async designHead(
+    designId: string,
+  ): Promise<{ name: string; revision: number } | null> {
+    return (await this.getDesignerSdk()?.getDesignHead(designId)) ?? null;
   }
 
   /**

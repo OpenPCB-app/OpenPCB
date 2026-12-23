@@ -82,7 +82,7 @@ export function ModelSelectorPill({
   const ref = useRef<HTMLDivElement | null>(null);
   const dot = dotColor(selectedProvider);
   const enabledProviders = providers.filter((p) => p.enabled);
-  // A <select> whose value has no matching option renders the first option as
+  // A native select whose value has no matching option renders the first option as
   // chosen, so picking it fires no change event. Keep an explicit placeholder /
   // current-value option so every visible choice is actually selectable.
   const providerListed = enabledProviders.some((p) => p.id === providerId);

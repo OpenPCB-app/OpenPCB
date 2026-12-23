@@ -14,6 +14,7 @@ import {
 import { SingleProcessTaskRunner } from "agentkit/runner-local";
 import type { TasksSDK } from "../../../sdks/tasks";
 import { createRunMonitor, type RunDesignLookup } from "./agentkit/run-monitor";
+import { listUndecidedAgentProposals } from "./agentkit/agent-proposals";
 import type { ProviderCredentialAccess } from "../../../core/contracts/credentials/renderer";
 import type { CoreBackendModuleContext } from "../../../core/contracts/modules/backend-module";
 import { ValidationError } from "../../../core/contracts/errors";
@@ -44,6 +45,8 @@ export interface OpenPcbAgentKitHostOptions {
   applicationDatabasePath?: string;
   nativeBinding?: string;
   clock?: Clock;
+  /** Runs once, before recovery or any task can touch a chat. */
+  onStoreOpened?: (store: AssistantStore) => Promise<void>;
   contributors: ToolSetContributor[] | ((services: AgentKitContributorServices) => ToolSetContributor[]);
   proposalApplier: ProposalApplier | ((services: { store: AssistantStore }) => ProposalApplier);
   contextProvider?: ContextProvider;
@@ -62,6 +65,7 @@ export interface OpenPcbAgentKitHost extends AgentKitContributorServices {
   conversations: ConversationService;
   runner: SingleProcessTaskRunner;
   monitor: TasksSDK;
+  undecidedAgentProposals(designId: string | null): string[];
   toolCatalog: ToolCatalog;
   providers: ProviderStore;
   settings: SettingsStore;
@@ -87,6 +91,7 @@ export async function createOpenPcbAgentKitHost(
   try {
     await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
     store = new NodeSqliteAssistantStore(databasePath, { nativeBinding: options.nativeBinding, clock: options.clock });
+    await options.onStoreOpened?.(store);
     const services = composeHost(options, store);
     turns = services.turns;
     await recoverOnBoot({ taskRunner: services.runner, proposals: services.proposals });
@@ -178,6 +183,7 @@ function exposeHost(
     store: services.store, proposals: services.proposals, policy: services.policy,
     turns: services.turns, runner: services.runner, monitor: services.monitor, toolCatalog: services.toolCatalog,
     conversations: services.conversations,
+    undecidedAgentProposals: (designId) => listUndecidedAgentProposals(services.store, designId),
     providers: services.providers, settings: services.settings, credentialAccess: services.credentialAccess,
     submitMessage: (input) => submit(input, false),
     regenerate: (input) => submit(input, true),

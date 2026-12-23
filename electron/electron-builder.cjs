@@ -114,17 +114,15 @@ module.exports = {
       to: "keys",
       filter: ["*.pub"],
     },
-    // stdio MCP bridge. Must live OUTSIDE app.asar — an MCP client spawns the
-    // launcher as a process, and nothing inside the archive is executable.
+    // Skills for Claude Code, copied to the data folder on launch
+    // (src/main/claude-code-skills.ts).
+    { from: "resources/claude-plugin", to: "claude-plugin" },
+    // stdio MCP bridge. The app copies it to its data folder on launch and
+    // writes the launcher that MCP clients start there (src/main/mcp-launcher.ts).
     {
       from: "dist/mcp",
       to: "mcp",
       filter: ["shim.js"],
-    },
-    {
-      from: "build/mcp",
-      to: "mcp",
-      filter: ["openpcb-mcp", "openpcb-mcp.cmd"],
     },
     {
       from: path.relative(__dirname, path.join(repoRoot, "src")),

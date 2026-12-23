@@ -13,7 +13,9 @@ import {
   dayKey
 } from "./components/chat-format";
 import { ChatComposer } from "./components/ChatComposer";
+import { ExternalSessionNote } from "./components/ExternalSessionNote";
 import { MessageCard } from "./components/MessageCard";
+import { PendingApprovals } from "./components/PendingApprovals";
 import type { MentionReference } from "./types/mention";
 
 import { AssistantHeader } from "./components/AssistantHeader";
@@ -57,7 +59,8 @@ export function AssistantSpace(props: ModuleSpaceProps): ReactElement {
   const availability = useAssistantAvailability();
   if (availability && !availability.available) {
     return (
-      <div className="flex h-full min-h-0 bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <div className="flex h-full min-h-0 flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <PendingApprovals designId={null} />
         <AssistantUnavailable availability={availability} />
       </div>
     );
@@ -74,6 +77,7 @@ function AvailableAssistantSpace(props: ModuleSpaceProps): ReactElement {
 
       <main className="relative flex min-w-0 flex-1 flex-col">
         <AssistantHeader state={state} />
+        <PendingApprovals designId={null} />
         <div
           ref={scroll.scrollRef}
           className="relative min-h-0 flex-1 overflow-auto"
@@ -130,7 +134,7 @@ function AvailableAssistantSpace(props: ModuleSpaceProps): ReactElement {
             <RunVerification event={verification} truncated={chat.truncated} finishReason={chat.finishReason} notices={notices} />
             {messages.length === 0 ? (
               <div className="px-4">
-                <EmptyState onPrompt={setInput} />
+                {state.externalSession ? <p className="text-sm text-text-secondary">No messages in this session.</p> : <EmptyState onPrompt={setInput} />}
               </div>
             ) : (
               (() => {
@@ -252,7 +256,7 @@ function AvailableAssistantSpace(props: ModuleSpaceProps): ReactElement {
                 </div>
               ) : null}
               <div className="rounded-xl shadow-xl shadow-slate-900/5 dark:shadow-black/40">
-                <ChatComposer
+                {state.externalSession ? <ExternalSessionNote /> : <ChatComposer
                   value={input}
                   onChange={setInput}
                   onSubmit={() => void submit()}
@@ -278,7 +282,7 @@ function AvailableAssistantSpace(props: ModuleSpaceProps): ReactElement {
                   backendURL={backendURL}
                   workspaceId="default"
                   chatId={selectedChatId ?? undefined}
-                />
+                />}
               </div>
               <div className="mt-1.5 text-center text-[10px] text-slate-500">
                 Assistant can make mistakes. Verify critical design decisions.

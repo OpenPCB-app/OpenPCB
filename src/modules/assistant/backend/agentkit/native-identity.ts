@@ -27,6 +27,11 @@ export function deterministicDesignId(key: string): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+/** Actor scopes are minted by the server, so this never depends on what a client claims to be. */
+export function isMcpScope(actorScope: string): boolean {
+  return actorScope.startsWith("mcp:");
+}
+
 export function nativeIdentity(proposal: ProposalRecord): NativeIdentity {
   const value = proposal.envelope.nativeIdentity;
   if (!value || typeof value !== "object") throw new Error("NATIVE_IDENTITY_MISSING");
@@ -96,6 +101,11 @@ export function dispatchedRisk(kind: string, envelope: Record<string, unknown>):
   if (kind === "designer_place_components") return commandRisk(list(content, "placements").map(() => ({ type: "place_part" })));
   if (!Array.isArray(content)) throw new Error("UNKNOWN_NATIVE_OPERATION");
   return commandRisk(content);
+}
+
+/** Only the desktop decision route records a user decision; every tool path decides as policy. */
+export function isUserDecided(proposal: ProposalRecord): boolean {
+  return proposal.decision?.actor === "user";
 }
 
 export function authorizeNativeProposal(proposal: ProposalRecord, actorScope: string, readOnly = false): boolean {

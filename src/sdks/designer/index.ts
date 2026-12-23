@@ -290,6 +290,8 @@ export interface DesignerSDK {
    */
   getActiveDesignId(): string | null;
   getDesign(designId: string): Promise<DesignerDesignRecord | null>;
+  /** Name and revision alone, without building the schematic projection. */
+  getDesignHead(designId: string): Promise<Pick<DesignerDesignSummary, "name" | "revision"> | null>;
   updateDesign(
     designId: string,
     input: UpdateDesignerDesignInput,

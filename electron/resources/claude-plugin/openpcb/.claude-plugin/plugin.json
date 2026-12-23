@@ -1,0 +1,6 @@
+{
+  "name": "openpcb",
+  "version": "1.0.0",
+  "description": "Build a circuit, review a schematic, check a BOM and fix the connection to OpenPCB.",
+  "author": { "name": "OpenPCB" }
+}

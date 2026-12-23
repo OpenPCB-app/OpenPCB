@@ -5,6 +5,7 @@ import "electron-log/preload";
 import { contextBridge, ipcRenderer } from "electron";
 import type { RendererCredentials } from "../../../src/core/contracts/credentials/renderer.js";
 import type { RendererLocalApi } from "../../../src/core/contracts/security/local-api.js";
+import type { McpSetupConfig, RendererClaudeCode } from "../../../src/core/contracts/app/mcp-setup.js";
 import type { DraftJournal } from "../../../src/core/contracts/app/draft-journal.js";
 
 interface BackendReadyPayload {
@@ -33,16 +34,6 @@ interface AppVersions {
   osRelease: string;
 }
 
-interface McpConfig {
-  /** Absolute path to the bundled stdio launcher; null when unpackaged. */
-  shimPath: string | null;
-  shimAvailable: boolean;
-  portfilePath: string;
-  /** Streamable HTTP endpoint; null until the backend is listening. */
-  url: string | null;
-  token: string;
-}
-
 const credentials: RendererCredentials = {
   set: (request) => ipcRenderer.invoke("credentials:set", request),
   clear: (request) => ipcRenderer.invoke("credentials:clear", request),
@@ -50,7 +41,16 @@ const credentials: RendererCredentials = {
 };
 const localApi: RendererLocalApi = { bootstrap: () => ipcRenderer.invoke("local-api:bootstrap") };
 
+const claudeCode: RendererClaudeCode = {
+  status: () => ipcRenderer.invoke("mcp:claude-code:status"),
+  connect: () => ipcRenderer.invoke("mcp:claude-code:connect"),
+  disconnect: () => ipcRenderer.invoke("mcp:claude-code:disconnect"),
+  addSkills: () => ipcRenderer.invoke("mcp:claude-code:add-skills"),
+  removeSkills: () => ipcRenderer.invoke("mcp:claude-code:remove-skills"),
+};
+
 contextBridge.exposeInMainWorld("electronAPI", {
+  claudeCode,
   draftJournal: {
     read: (key: string) => ipcRenderer.invoke("draft-journal:read", key),
     write: (input) => ipcRenderer.invoke("draft-journal:write", input),
@@ -80,7 +80,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getAppVersions: (): Promise<AppVersions> => {
     return ipcRenderer.invoke("app:get-versions");
   },
-  getMcpConfig: (): Promise<McpConfig> => {
+  getMcpConfig: (): Promise<McpSetupConfig> => {
     return ipcRenderer.invoke("mcp:config");
   },
   openUserDataFolder: (): Promise<{ dir: string; error: string | null }> => {

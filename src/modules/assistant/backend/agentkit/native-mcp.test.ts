@@ -1,18 +1,26 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SqliteAssistantStore } from "agentkit/adapters-sqlite";
+import type { AiToolResult } from "agentkit/contracts";
 import * as McpFramework from "agentkit/mcp-server";
-import { ProposalService, SessionWritePolicy, defaultClock, defaultIds, type ProposalApplier } from "agentkit/host";
+import { ProposalService, LeaseLostError, SessionWritePolicy, defaultClock, defaultIds, type ProposalApplier } from "agentkit/host";
 import { isolatedDomain, UI_SESSION, type ParityDomain } from "../../../../core/backend/tests/fixtures/assistant-parity/domain";
 import { createNativeMcpEndpoint } from "./native-mcp";
 import { createNativeMcpProposalApplier } from "./native-mcp-applier";
 import { NativeMcpActors, type NativeMcpSettings } from "./native-mcp-actors";
 import { nativeIdentity } from "./native-identity";
+import { mcpToolResult } from "./native-mcp-result";
 import { allowNativeSession } from "./native-session-grants";
 import * as ProviderClients from "./providers";
 import { committedChange, type ProposalPresentation } from "../../frontend/agentkit-projections";
 import { setActiveDesignId } from "../../../designer/backend/active-design";
 import { createDesignerStore } from "../../../designer/backend/store";
+import { NotFoundError } from "../../../../core/contracts/errors";
 import { createModuleDb } from "../../../../core/backend/db/module-db-factory";
+import { importOpclib } from "../../../library/backend/sync/opclib-importer";
+import { readOpclibFromPath } from "../../../library/backend/sync/opclib-reader";
 
 const TOKEN = "native-mcp-test-token";
 let domain: ParityDomain;
@@ -32,6 +40,7 @@ let restoreInference: (() => void) | undefined;
 beforeEach(async () => {
   domain = await isolatedDomain();
   store = new SqliteAssistantStore(`${domain.dbPath}.mcp-agentkit`);
+  await domain.contextResolver.connectChats(store);
   settings = { mcpEnabled: true, mcpAllowWrites: true };
   actors = new NativeMcpActors(() => settings);
   policy = new SessionWritePolicy();
@@ -122,13 +131,15 @@ async function deleteDesign(target: string) {
   await createDesignerStore({ ...domain.ctx, moduleId: "designer", db: createModuleDb("designer") }).deleteDesign(target);
 }
 
+const BUILD_SKILL = new URL("../../../../../electron/resources/claude-plugin/openpcb/skills/build-circuit/SKILL.md", import.meta.url);
+
 describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
-  test("22 exact tools, original resources and prompts; no provider, task or inference surface", async () => {
+  test("25 exact tools, original resources and prompts; no provider, task or inference surface", async () => {
     const inference = await watchInference();
     const session = await initialize();
     const catalog = await rpc("tools/list", undefined, session);
     const entries = (catalog.value.result as { tools: Array<{ name: string; inputSchema: unknown }> }).tools;
-    expect(entries).toHaveLength(22);
+    expect(entries).toHaveLength(25);
     for (const native of domain.registry.listDefinitions()) {
       expect(entries.find((item) => item.name === native.name)?.inputSchema).toEqual(native.inputSchema);
     }
@@ -151,7 +162,8 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
   test("pin, real two-part edit, IDs, receipt replay, undo and explicitly approved delete exactly once", async () => {
     const inference = await watchInference();
     const session = await initialize();
-    expect((await call(session, "designer_use_design", { designId })).data).toEqual({ pinnedDesignId: designId });
+    expect((await call(session, "designer_use_design", { designId })).data).toEqual({ ok: true, status: "ok",
+      summary: `Session pinned to design '${designId}'.`, warnings: [], truncated: false, pinnedDesignId: designId });
     const placed = await call(session, "designer_place_components", placement("mcp_place"));
     expect(placed.isError).not.toBe(true);
     expect(placed.data).toMatchObject({ status: "ok", appliedCount: 2, designId });
@@ -183,6 +195,67 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     expect((await disconnect(session)).status).toBe(200);
     expect(await applier.getOutcome(`native:${proposalId}`)).toEqual(outcome);
     inference.assertNone();
+  });
+
+  test("the build-circuit skill for Claude Code works as written, within the limits it states", async () => {
+    const skill = readFileSync(BUILD_SKILL, "utf8");
+    const limits = (skill.match(/at most (\d+) (?:parts|wires)/g) ?? []).map((text) => Number(/\d+/.exec(text)![0]));
+    expect(limits).toHaveLength(2);
+    const [maxParts, maxWires] = limits as [number, number];
+    const example = JSON.parse(/```json\n([\s\S]*?)```/.exec(skill)![1]!) as Array<{ source: string; target: string | { net: string } }>;
+    const session = await initialize();
+    const created = await call(session, "designer_create_design", { name: "Skill", action_id: /`(create_\w+)`/.exec(skill)![1] });
+    const target = String(created.data.designId);
+    await call(session, "designer_use_design", { designId: target });
+    const place = (key: string, count: number) => call(session, "designer_propose_schematic_edits", { action_id: `place_${key}_${target}`,
+      title: "Parts", summary: "Parts", parts: Array.from({ length: count }, (_, index) =>
+        ({ componentId: domain.componentId, positionNm: { x: (index % 5) * 76_200_000, y: Math.floor(index / 5) * 76_200_000 } })) });
+
+    expect((await place("all", maxParts)).data.status).toBe("ok");
+    const { parts } = await snapshot(target);
+    expect(parts).toHaveLength(maxParts);
+    // The example names R1 and D1; the parts here have references of their own.
+    const own: Record<string, string> = { R1: parts[0]!.reference, D1: parts[1]!.reference };
+    const reference = (pin: string) => pin.replace(/^\w+/, (name) => own[name] ?? name);
+    const wire = (key: string, wires: unknown[]) => call(session, "designer_propose_schematic_wires",
+      { action_id: `wire_${key}_${target}`, title: "Wires", summary: "Wires", wires });
+    const wired = await wire("all", example.map(({ source, target: to }) =>
+      ({ source: reference(source), target: typeof to === "string" ? reference(to) : to })));
+    expect(wired.data.status).toBe("ok");
+    const erc = await call(session, "designer_run_erc");
+    expect((erc.data.violations as Array<{ code: string }>).map((item) => item.code).filter((code) => /PORT|LABEL/.test(code))).toEqual([]);
+
+    // One more than the skill allows is cut and waits for the user.
+    expect((await place("over", maxParts + 1)).data.status).toBe("pending");
+    expect((await wire("over", Array.from({ length: maxWires + 1 }, () => ({ source: `${parts[2]!.reference}.1`, target: { net: "GND" } })))).data.status).toBe("pending");
+  });
+
+  // Wiring can join nets while the tool says "ok" and ERC stays silent, so this compares the pins of every net.
+  test("a 555 circuit built the way the build-circuit skill says has exactly the intended nets", async () => {
+    const skill = readFileSync(BUILD_SKILL, "utf8");
+    const spacing = Number(/(\d+) apart in x and y, with five parts to a row/.exec(skill)![1]);
+    const folder = fileURLToPath(new URL("../../../../../resources/core-library", import.meta.url));
+    const library = await readOpclibFromPath(join(folder, readdirSync(folder).find((name) => name.endsWith(".opclib"))!));
+    await importOpclib({ ...domain.ctx, moduleId: "library", db: createModuleDb("library") }, library, { installOrigin: "bundled" });
+    const [timer, header, resistor, led, capacitor] = ["ic.ne555-soic-8", "connector.pin-header-1x02-2-54mm",
+      "passive.resistor", "opto.led", "passive.capacitor"].map((id) => `openpcb.core.${id}`);
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const placed = await call(session, "designer_propose_schematic_edits", { action_id: `place_555_${designId}`, title: "Parts", summary: "Parts",
+      parts: [timer, header, resistor, resistor, resistor, led, capacitor, capacitor, capacitor].map((componentId, index) =>
+        ({ componentId, positionNm: { x: (index % 5) * spacing, y: Math.floor(index / 5) * spacing } })) });
+    expect(placed.data.status).toBe("ok");
+    const nets: Record<string, string[]> = {
+      "+5V": ["J1.1", "U1.8", "U1.4", "R1.1", "C3.1"], GND: ["J1.2", "U1.1", "C1.2", "C2.2", "D1.1", "C3.2"],
+      DIS: ["R1.2", "U1.7", "R2.1"], THR: ["R2.2", "U1.6", "U1.2", "C1.1"], CV: ["U1.5", "C2.1"], OUT: ["U1.3", "R3.1"], LED_A: ["R3.2", "D1.2"],
+    };
+    const wired = await call(session, "designer_propose_schematic_wires", { action_id: `wire_555_${designId}`, title: "Wires", summary: "Wires",
+      wires: Object.entries(nets).flatMap(([net, pins]) => pins.map((source) => ({ source, target: { net } }))) });
+    expect(wired.data.status).toBe("ok");
+    const { parts, nets: built } = await snapshot();
+    const names = new Map(parts.flatMap((part) => part.pins.map((pin) => [pin.id, `${part.reference}.${pin.number}`] as const)));
+    expect(Object.fromEntries(built.map((net) => [net.name, net.pinIds.flatMap((id) => names.get(id) ?? []).sort()])))
+      .toEqual(Object.fromEntries(Object.entries(nets).map(([net, pins]) => [net, [...pins].sort()])));
   });
 
   test("revoking live MCP writes after first receipt prevents every later command unit", async () => {
@@ -284,10 +357,14 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     expect((await snapshot(other)).parts).toHaveLength(0);
     const proposal = (await store.proposals.get(proposalId))!;
     const foreign = { ...proposal, envelope: { ...proposal.envelope, nativeIdentity: { ...nativeIdentity(proposal), actorScope: `mcp:${crypto.randomUUID()}` } } };
-    expect(await applier.apply({ proposal: foreign, operationId: "foreign" })).toMatchObject({ status: "failed", appliedOps: 0 });
+    const operationId = `native:${proposalId}`;
+    expect(await applier.apply({ proposal: foreign, operationId })).toMatchObject({ status: "failed", appliedOps: 0,
+      failedOps: [{ error: "OPERATION_IDENTITY_CONFLICT" }] });
     settings.mcpAllowWrites = false;
     expect(actors.canApprove(proposal)).toBe(false);
-    expect(await applier.apply({ proposal, operationId: "revoked" })).toMatchObject({ status: "failed", appliedOps: 0 });
+    const policyDecided = { ...proposal, decision: { actor: "policy" as const, policyId: "test", decidedAt: proposal.createdAt } };
+    expect(await applier.apply({ proposal: policyDecided, operationId })).toMatchObject({ status: "failed", appliedOps: 0,
+      failedOps: [{ error: "MCP_ACTOR_DENIED" }] });
     expect((await snapshot()).parts).toHaveLength(2);
   });
 
@@ -307,6 +384,315 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     expect((await rpc("tools/list", undefined, session)).response.status).toBe(503);
     settings.mcpEnabled = true;
     expect((await rpc("tools/list", undefined, session)).response.status).toBe(404);
+  });
+
+  test("non-standard origins are refused although a parsed URL gives them all the same null origin", async () => {
+    for (const origin of ["evil://x", "app://other", "app://openpcb", "null"]) {
+      expect((await rpc("initialize", {}, undefined, { origin })).response.status).toBe(403);
+    }
+  });
+
+  test("the build prompt is offered only while writes are on", async () => {
+    settings.mcpAllowWrites = false;
+    const session = await initialize();
+    const listed = (await rpc("prompts/list", undefined, session)).value.result as { prompts: Array<{ name: string }> };
+    expect(listed.prompts.map((item) => item.name)).toEqual(["openpcb-review-schematic", "openpcb-drc-triage", "openpcb-bom-check"]);
+    expect((await rpc("prompts/get", { name: "openpcb-build-circuit", arguments: { spec: "LED" } }, session)).value)
+      .toMatchObject({ error: { code: -32602 } });
+    for (const { name } of listed.prompts) {
+      const body = JSON.stringify((await rpc("prompts/get", { name }, session)).value.result);
+      expect(body).not.toMatch(/designer_propose|designer_place|compile_circuit/);
+    }
+  });
+
+  test("changing the in-app context size keeps the MCP session, which always reads with the large limits", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    Object.assign(settings, { contextSizePreference: "small" });
+    const seeded = await call(session, "designer_place_components", placement("limits", 1));
+    expect(seeded.isError).not.toBe(true);
+    const real = await snapshot();
+    const read = spyOn(domain.designer, "getSchematicProjection").mockResolvedValue({ ...real,
+      parts: Array.from({ length: 600 }, (_, index) => ({ ...real.parts[0]!, id: `p${index}`, reference: `C${index}` })) });
+    try {
+      Object.assign(settings, { contextSizePreference: "medium" });
+      const summary = await call(session, "designer_get_design_summary");
+      expect(summary.response.status).toBe(200);
+      expect(summary.data).toMatchObject({ ok: true, truncated: true });
+      expect(String(summary.data.truncationNotice)).toMatch(/^Cut to fit .*only part of the result before that/);
+      const shown = (summary.data.schematic as { parts: unknown[] }).parts;
+      expect(shown.length).toBeGreaterThan(200);
+    } finally { read.mockRestore(); }
+  });
+
+  test("a failure without data reaches the client with its verdict, warnings and error, never as null", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const bom = spyOn(domain.designer, "getBomProjection").mockResolvedValue(null);
+    try {
+      const failed = await rpc("tools/call", { name: "designer_get_bom", arguments: {} }, session);
+      const result = failed.value.result as { isError: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(result.content.map((item) => item.text)).not.toContain("null");
+      const message = `Design '${designId}' not found.`;
+      expect(result.content[0]!.text).toBe(message);
+      expect(JSON.parse(result.content[1]!.text)).toEqual({ ok: false, status: "error", summary: message,
+        errorCode: "tool_failed", errorMessage: message, warnings: [message], truncated: false });
+    } finally { bom.mockRestore(); }
+    const refused = await call(session, "designer_get_bom", { designId: "gone" });
+    expect(refused.data).toMatchObject({ ok: false, status: "error", errorCode: "DESIGN_TARGET_STALE", candidates: [{ designId: "gone" }] });
+    expect(refused.data.warnings).toEqual([refused.data.errorMessage]);
+  });
+
+  test("a tool field that shares an envelope name keeps its place and the envelope value stays readable", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const real = (await domain.designer.getBomProjection(designId))!;
+    const spy = spyOn(domain.designer, "getBomProjection").mockResolvedValue({ ...real, warnings: ["Row 1 has no MPN."] });
+    try {
+      const bom = await call(session, "designer_get_bom");
+      expect(bom.data).toMatchObject({ ok: true, status: "ok", summary: real.summary, warnings: ["Row 1 has no MPN."],
+        toolResult: { summary: `BOM rev ${real.revision}: ${real.rows.length} line(s).` } });
+      expect(bom.data.toolResult).not.toHaveProperty("warnings");
+    } finally { spy.mockRestore(); }
+  });
+
+  test("proposal results carry a compact reference instead of the staged envelope", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const placed = await call(session, "designer_place_components", placement("compact", 2));
+    expect(placed.data).toMatchObject({ ok: true, status: "ok", proposalStatus: "applied", kind: "designer_place_components",
+      risk: expect.any(String), designId, baseRevision: 0, appliedCount: 2, failedCount: 0 });
+    expect(placed.data).not.toHaveProperty("envelope");
+    expect(placed.data).not.toHaveProperty("outcome");
+    expect((placed.data.results as Array<{ createdEntityId: string; revision: number }>).map((item) => item.revision)).toEqual([1, 2]);
+    const stored = (await store.proposals.get(String(placed.data.proposalId)))!;
+    expect(stored.envelope.payload).toBeDefined();
+    const dispatch = spyOn(domain.designer, "dispatchOperation").mockRejectedValue(new Error("disk full"));
+    try {
+      const failed = await call(session, "designer_place_components", placement("compact_failed", 1));
+      expect(failed.isError).toBe(true);
+      expect(failed.data).toMatchObject({ ok: false, status: "failed", summary: "failed: designer_place_components",
+        errorCode: "tool_failed", appliedCount: 0, proposalStatus: "failed", failedCount: 1, toolResult: { status: "error" } });
+      expect((failed.value.result as { content: Array<{ text: string }> }).content[0]!.text).toBe("failed: designer_place_components");
+      expect(JSON.stringify(failed.data.skipped)).toContain("disk full");
+      expect(String(failed.data.errorMessage)).toContain("disk full");
+    } finally { dispatch.mockRestore(); }
+  });
+
+  test("an apply that broke off with an unknown outcome is an error, not an approval", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const apply = spyOn(proposals, "apply").mockRejectedValue(new Error("database is locked"));
+    try {
+      const broken = await call(session, "designer_place_components", placement("unknown_outcome", 1));
+      expect(broken.isError).toBe(true);
+      expect(broken.data).toMatchObject({ ok: false, status: "error", proposalStatus: "approved" });
+      expect((broken.value.result as { content: Array<{ text: string }> }).content[0]!.text).toBe("database is locked");
+      expect(String(broken.data.errorMessage)).toContain("read the design before you try again");
+    } finally { apply.mockRestore(); }
+  });
+
+  test("a read that stopped at the tool's own limit says how to get the rest", () => {
+    const notice = (name: string, rows: number) => String((mcpToolResult(
+      { name, description: "", effect: "read", inputSchema: { type: "object", properties: { query: {}, limit: {} } } } as never,
+      { ok: true, data: { results: Array.from({ length: rows }, () => "x".repeat(900)) }, sources: [], warnings: [], truncated: true, limits: {} } as never,
+    ).modelData as { truncationNotice: string }).truncationNotice);
+    expect(notice("library_search_components", 10)).toContain("Raise limit (at most 50)");
+    expect(notice("library_search_components", 50)).toContain("Ask for less");
+    expect(notice("library_search_components", 50)).not.toContain("Raise limit");
+    expect(notice("library_resolve_bom", 10)).toContain("beyond the first 30");
+    expect(notice("library_get_component_detail", 5)).not.toContain("Ask for less");
+  });
+
+  test("a repeated action_id reports how its proposal really ended and asks for a new one", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    await call(session, "designer_place_components", placement("closed", 2));
+    const deletion = (name: string) => ({ action_id: `delete_${name}_${designId}`, title: "Delete C1", summary: "Remove C1",
+      entities: [{ entityId: "C1", entityKind: "part" }] });
+    const first = await call(session, "designer_propose_schematic_deletions", deletion("refused"));
+    expect((await call(session, "designer_propose_schematic_deletions", deletion("refused"))).data)
+      .toMatchObject({ ok: true, status: "pending", proposalStatus: "pending" });
+    await proposals.reject({ proposalId: String(first.data.proposalId), decidedBy: "desktop", reason: "C1 is needed" });
+    const rejected = await call(session, "designer_propose_schematic_deletions", deletion("refused"));
+    expect(rejected.isError).toBe(true);
+    expect(rejected.data).toMatchObject({ ok: false, status: "rejected", proposalStatus: "rejected", reason: "C1 is needed" });
+    expect(String(rejected.data.errorMessage)).toContain("rejected (C1 is needed)");
+    expect(String(rejected.data.errorMessage)).toContain("new action_id");
+    const second = await call(session, "designer_propose_schematic_deletions", deletion("stale"));
+    expect(second.data).toMatchObject({ status: "pending" });
+    await call(session, "designer_place_components", placement("closed_next", 1));
+    await proposals.approve({ proposalId: String(second.data.proposalId), actor: "user", decidedBy: "desktop" });
+    await expect(proposals.apply({ proposalId: String(second.data.proposalId), operationId: `native:${second.data.proposalId}` })).rejects.toThrow();
+    const record = (await store.proposals.get(String(second.data.proposalId)))!;
+    expect(record).toMatchObject({ status: "failed", reason: expect.any(String) });
+    const stale = await call(session, "designer_propose_schematic_deletions", deletion("stale"));
+    expect(stale.data).toMatchObject({ ok: false, status: "failed", proposalStatus: "failed", reason: record.reason });
+    const third = await call(session, "designer_propose_schematic_deletions", deletion("again"));
+    expect(third.data).toMatchObject({ ok: true, status: "pending" });
+    await store.proposals.transition(String(third.data.proposalId), ["pending"], "invalidated", { reason: "revision_conflict" });
+    expect((await call(session, "designer_propose_schematic_deletions", deletion("again"))).data)
+      .toMatchObject({ ok: false, status: "invalidated", reason: "revision_conflict" });
+  });
+
+  test("an unexpected exception is logged without arguments and answered; denial and cancellation stay with AgentKit", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const log = spyOn(domain.ctx.logger, "error").mockImplementation(() => undefined);
+    const run = spyOn(domain.designer, "runErc").mockRejectedValue(new Error("SQLITE_IOERR at /home/someone/data.sqlite"));
+    try {
+      const crashed = await call(session, "designer_run_erc", { designId });
+      expect(crashed.isError).toBe(true);
+      expect(crashed.data).toMatchObject({ ok: false, status: "error", errorCode: "exec_failed", phase: "execution" });
+      expect(log).toHaveBeenCalledTimes(1);
+      const [, entry] = log.mock.calls[0]! as [string, { id: string }];
+      expect(entry).toEqual({ id: expect.any(String), tool: "designer_run_erc", errorMessage: "SQLITE_IOERR at /home/someone/data.sqlite" });
+      expect(String(crashed.data.errorMessage)).toContain(entry.id);
+      expect(JSON.stringify(crashed.value)).not.toContain("/home/someone");
+      run.mockRejectedValue(new NotFoundError("Design sheet is missing."));
+      expect(String((await call(session, "designer_run_erc", { designId })).data.errorMessage)).toContain("Design sheet is missing");
+      for (const error of [new Error("MCP_ACTOR_DENIED"), new DOMException("stopped", "AbortError"), new LeaseLostError("task")]) {
+        log.mockClear();
+        run.mockRejectedValue(error);
+        const passed = await call(session, "designer_run_erc", { designId });
+        expect(passed.isError).toBe(true);
+        expect(Object.keys(passed.data).sort()).toEqual(["errorCode", "errorMessage", "phase", "retryable"]);
+        expect(log).not.toHaveBeenCalled();
+      }
+    } finally { run.mockRestore(); log.mockRestore(); }
+  });
+
+  test("DRC summary separates waived violations and never hides ignored rules", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const real = (await domain.designer.runDrc(designId))!;
+    const violation = (id: string, severity: "error" | "warning", waived?: boolean) => ({ id, code: "TRACE_WIDTH_MIN", ruleClass: "width",
+      severity, message: id, anchors: [], ...(waived ? { waived } : {}) }) as unknown as (typeof real.violations)[number];
+    const run = spyOn(domain.designer, "runDrc");
+    try {
+      run.mockResolvedValue({ ...real, violations: [violation("a", "error", true), violation("b", "warning"), violation("c", "error")],
+        summary: { errors: 1, warnings: 1, infos: 0 } });
+      const open = await call(session, "designer_run_drc");
+      expect((open.data.toolResult as { summary: string }).summary).toBe("DRC: 2 active violation(s) (1 error(s), 1 warning(s), 0 info), 1 waived.");
+      expect((open.data.violations as Array<{ id: string }>).map((item) => item.id)).toEqual(["c", "b", "a"]);
+      run.mockResolvedValue({ ...real, violations: [], summary: { errors: 0, warnings: 0, infos: 0 },
+        evidence: { ...real.evidence!, ignoredRuleClasses: ["clearance"], ignoredRuleCodes: ["DRC_RULE_INEFFECTIVE"] } });
+      const ignored = ((await call(session, "designer_run_drc")).data.toolResult as { summary: string }).summary;
+      expect(ignored).toContain("INCOMPLETE");
+      expect(ignored).toContain("rule classes clearance");
+      expect(ignored).toContain("rule codes DRC_RULE_INEFFECTIVE");
+    } finally { run.mockRestore(); }
+  });
+
+  test("oversized data is cut to valid JSON that keeps the verdict, warnings and whole surrogate pairs", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const real = (await domain.designer.runErc(designId))!;
+    const bomBase = (await domain.designer.getBomProjection(designId))!;
+    const textOf = async (name: string) => {
+      const result = (await rpc("tools/call", { name, arguments: {} }, session)).value.result as { content: Array<{ text: string }> };
+      return result.content.at(-1)!.text;
+    };
+    const erc = spyOn(domain.designer, "runErc");
+    const bom = spyOn(domain.designer, "getBomProjection");
+    try {
+      erc.mockResolvedValue({ ...real, violations: Array.from({ length: 900 }, (_, index) => ({ code: "PIN_UNCONNECTED",
+        severity: index === 899 ? "error" : "warning", message: `Pin ${index} of a part is not connected.` })) as unknown as typeof real.violations });
+      const many = await textOf("designer_run_erc");
+      expect(many.length).toBeLessThanOrEqual(24_000);
+      expect(many.length).toBeGreaterThan(22_000);
+      const cut = JSON.parse(many) as { violations: Array<{ message: string }>; omittedItems: { violations: number } } & Record<string, unknown>;
+      expect(cut).toMatchObject({ ok: true, status: "ok", truncated: true, toolResult: { summary: "ERC: 900 violation(s)." } });
+      expect(cut.violations[0]!.message).toBe("Pin 899 of a part is not connected.");
+      expect(cut.violations.length + cut.omittedItems.violations).toBe(900);
+      expect(String(cut.truncationNotice)).toContain("Cut to fit 24000 characters");
+      expect(String(cut.truncationNotice)).toContain("openpcb://design/");
+
+      const warnings = Array.from({ length: 40 }, (_, index) => `Row ${index} has no MPN.`);
+      for (const offset of ["", "x"]) {
+        bom.mockResolvedValue({ ...bomBase, warnings, rows: [{ value: `${offset}${"\u{1F600}".repeat(30_000)}` }] as unknown as typeof bomBase.rows });
+        const emoji = await textOf("designer_get_bom");
+        expect(emoji.length).toBeLessThanOrEqual(24_000);
+        expect(emoji).not.toMatch(/\\ud[89a-f]/i);
+        const parsed = JSON.parse(emoji) as { rows: Array<{ value: string }>; warnings: string[] };
+        expect(parsed.rows[0]!.value.isWellFormed()).toBe(true);
+        expect(parsed.warnings).toEqual(warnings);
+      }
+      bom.mockResolvedValue({ ...bomBase, ...Object.fromEntries(Array.from({ length: 5_000 }, (_, index) => [`net-${index}`, `value ${index}`])) });
+      const wide = await textOf("designer_get_bom");
+      expect(wide.length).toBeLessThanOrEqual(24_000);
+      expect(wide.length).toBeGreaterThan(22_000);
+      expect(JSON.parse(wide)).toMatchObject({ ok: true, revision: bomBase.revision, omittedFieldCount: expect.any(Number) });
+    } finally { erc.mockRestore(); bom.mockRestore(); }
+  });
+
+  test("a cut connectivity read names the routes that return every part with its pins", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const placed = await call(session, "designer_place_components", placement("routes", 1));
+    const partId = (placed.data.results as Array<{ createdEntityId: string }>)[0]!.createdEntityId;
+    const real = await snapshot();
+    const parts = Array.from({ length: 260 }, (_, index) => index === 259 ? real.parts[0]! : ({ ...real.parts[0]!, id: `p${index}`,
+      reference: `X${index}`, pins: real.parts[0]!.pins.map((pin) => ({ ...pin, id: `p${index}:${pin.id}` })) }));
+    const large = { ...parts[0]!, id: "mcu", reference: "U1", pins: Array.from({ length: 400 }, (_, index) => ({ ...parts[0]!.pins[0]!, id: `pin-${index}`, name: `PIN_${index}` })) };
+    const read = spyOn(domain.designer, "getSchematicProjection").mockResolvedValue({ ...real, parts: [...parts, large] });
+    try {
+      for (const args of [{}, { includePins: false, includeNets: false, includeWires: false }]) {
+        const cut = await call(session, "designer_get_schematic_connectivity", args);
+        expect((cut.data.parts as unknown[]).length).toBeLessThan(200);
+        const notice = String(cut.data.truncationNotice);
+        expect(notice).toContain("openpcb://design/{designId}/schematic");
+        expect(notice).toContain("designer_get_part_detail");
+      }
+      const detail = await call(session, "designer_get_part_detail", { referenceOrPartId: partId });
+      expect(detail.data).toMatchObject({ truncated: false, status: "resolved" });
+      expect((detail.data.part as { pins: unknown[] }).pins).toHaveLength(real.parts[0]!.pins.length);
+      const mcu = await call(session, "designer_get_part_detail", { referenceOrPartId: "U1" });
+      const shown = (mcu.data.part as { pins: unknown[] }).pins.length;
+      expect(shown).toBeLessThan(400);
+      expect(mcu.data.omittedItems).toEqual({ "part.pins": 400 - shown });
+      expect(String(mcu.data.truncationNotice)).toContain("openpcb://design/{designId}/schematic");
+      expect(String(mcu.data.truncationNotice)).not.toContain("designer_get_part_detail");
+      const resource = await rpc("resources/read", { uri: `openpcb://design/${designId}/schematic` }, session);
+      const complete = JSON.parse((resource.value.result as { contents: Array<{ text: string }> }).contents[0]!.text) as { parts: typeof parts };
+      expect(complete.parts).toHaveLength(261);
+      expect(complete.parts.at(-1)!.pins).toHaveLength(400);
+    } finally { read.mockRestore(); }
+  });
+
+  test("cuts inside rows are counted by path, and a long list of them stays bounded", () => {
+    const definition = domain.registry.get("designer_get_schematic_connectivity")!.definition;
+    const pins = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `pin-${index}`, name: "x".repeat(120) }));
+    const cut = (data: unknown) => {
+      const modelData = mcpToolResult(definition, { ok: true, data, warnings: [], sources: [], truncated: false } as unknown as AiToolResult)
+        .modelData as Record<string, unknown>;
+      expect(JSON.stringify(modelData).length).toBeLessThanOrEqual(24_000);
+      return modelData as { parts: Array<{ pins: unknown[] }>; omittedItems: Record<string, number>; otherShortenedLists?: number };
+    };
+    const one = cut({ parts: [{ id: "u1", pins: pins(200) }, ...Array.from({ length: 30 }, (_, index) => ({ id: `r${index}`, pins: pins(2) }))] });
+    expect(one.parts).toHaveLength(31);
+    expect(one.omittedItems).toEqual({ "parts[0].pins": 200 - one.parts[0]!.pins.length });
+    expect(one).not.toHaveProperty("otherShortenedLists");
+    const many = cut({ rows: [Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`net${index}`, Array(300).fill("pin")]))], tail: Array(300).fill("pin") });
+    expect(Object.keys(many.omittedItems)).toHaveLength(20);
+    expect(many.omittedItems.tail).toBeGreaterThan(0);
+    expect(many.otherShortenedLists).toBeGreaterThan(0);
+  });
+
+  test("a component id in a failure message is no error code, and a refused write is not a partial one", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const unknown = await call(session, "designer_place_components", { action_id: `unknown_${designId}`, components: [{ componentId: "NE555", quantity: 1 }] });
+    expect(unknown.isError).toBe(true);
+    expect(String(unknown.data.errorMessage)).toContain("NE555: ");
+    expect(unknown.data.errorCode).toBe("tool_failed");
+    const unresolved = await call(session, "compile_circuit", { version: 1, blocks: [{ id: "led0", recipe: "led_indicator" }],
+      nets: [{ name: "VCC", ports: ["led0.IN"] }, { name: "GND", ports: ["led0.GND"] }], power: { vcc: "VCC", gnd: "GND" } });
+    expect(unresolved.data).toMatchObject({ ok: false, status: "unresolved", errorCode: "tool_failed", toolResult: { status: "error" } });
+    expect((await snapshot()).parts).toHaveLength(0);
+    await call(session, "designer_place_components", placement("identity", 1));
+    expect((await call(session, "designer_place_components", placement("identity", 2))).data.errorCode).toBe("OPERATION_IDENTITY_CONFLICT");
   });
 
   test("absent, changed and deleted design targets are refused with candidates; explicit id and pin still work", async () => {
@@ -333,7 +719,7 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     const explicit = await call(session, "designer_place_components", { ...placement("explicit", 1), designId: otherId });
     expect(explicit.data).toMatchObject({ status: "ok", appliedCount: 1, designId: otherId });
     setActiveDesignId(designId);
-    expect((await call(session, "designer_use_design", { designId: otherId })).data).toEqual({ pinnedDesignId: otherId });
+    expect((await call(session, "designer_use_design", { designId: otherId })).data).toMatchObject({ ok: true, pinnedDesignId: otherId });
     expect((await call(session, "designer_get_design_summary")).isError).not.toBe(true);
     await deleteDesign(otherId);
     const stale = await call(session, "designer_get_design_summary");
@@ -353,6 +739,142 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     const summary = await call(session, "designer_get_design_summary");
     expect(summary.isError).not.toBe(true);
     expect((await snapshot()).parts).toHaveLength(0);
+  });
+
+  const sessionChat = () => actors.sessions()[0]!.chatId;
+  const primaries = (chatId = sessionChat()) => domain.contextStore.listBindings(chatId)
+    .filter((item) => item.kind === "design" && item.role === "primary" && item.status === "active").map((item) => item.refId);
+
+  test("switching a session's design leaves exactly the last one bound, and resolving moves an existing pin", async () => {
+    const other = (await domain.designer.createDesign({ name: "Switch target" })).id;
+    const third = (await domain.designer.createDesign({ name: "Third board" })).id;
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    expect((await call(session, "designer_resolve_design", { query: "Switch target" })).data).toMatchObject({ status: "already-bound-to-other-design" });
+    expect(primaries()).toEqual([designId]);
+    const switched = await call(session, "designer_resolve_design", { query: "Switch target", allowAlreadyBound: true });
+    expect(switched.data).toMatchObject({ status: "resolved", resolvedDesign: { id: other },
+      session: { boundDesignId: other, pinnedDesignId: other, message: expect.stringContaining("calls without designId act on it") } });
+    expect(primaries()).toEqual([other]);
+    const placed = await call(session, "designer_place_components", placement("after_switch", 1));
+    expect(placed.data).toMatchObject({ status: "ok", appliedCount: 1, designId: other });
+    expect((await snapshot()).parts).toHaveLength(0);
+    await call(session, "designer_resolve_design", { query: "Third board", allowAlreadyBound: true });
+    expect(primaries()).toEqual([third]);
+    await call(session, "designer_get_design_summary", { designId: other });
+    expect(primaries()).toEqual([other]);
+  });
+
+  test("looking up the design read last does not move the pin", async () => {
+    const reference = (await domain.designer.createDesign({ name: "Reference board" })).id;
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    await call(session, "designer_get_design_summary", { designId: reference });
+    const lookup = await call(session, "designer_resolve_design", { query: "Reference board" });
+    expect(lookup.data).toMatchObject({ status: "resolved", message: "Already bound to Reference board." });
+    expect(lookup.data.session).toBeUndefined();
+    expect((await call(session, "designer_place_components", placement("after_lookup", 1))).data).toMatchObject({ designId, appliedCount: 1 });
+    expect((await snapshot(reference)).parts).toHaveLength(0);
+  });
+
+  test("replaying a creation moves no pin, and says so when the design was deleted", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const input = { name: "Short lived", action_id: "create_ShortLived_1" };
+    const newId = String((await call(session, "designer_create_design", input)).data.designId);
+    await call(session, "designer_use_design", { designId });
+    await call(session, "designer_get_design_summary", { designId: newId });
+    const replayed = await call(session, "designer_create_design", input);
+    expect(replayed.data).toMatchObject({ status: "already_applied", session: { boundDesignId: newId, pinnedDesignId: designId,
+      message: expect.stringContaining(`calls without designId act on '${designId}'`) } });
+    await deleteDesign(newId);
+    const gone = await call(session, "designer_create_design", input);
+    expect(gone.data).toMatchObject({ status: "already_applied", session: { pinnedDesignId: designId } });
+    const { message } = gone.data.session as { message: string };
+    expect(message).toContain("no longer exists");
+    expect(message).toContain("new action_id");
+    expect((await domain.designer.listDesigns()).map((item) => item.id)).toEqual([designId]);
+    expect((await call(session, "designer_place_components", placement("after_replay", 1))).data).toMatchObject({ designId, appliedCount: 1 });
+  });
+
+  test("the action_id of a creation is only promised to work within one session", async () => {
+    const session = await initialize();
+    const tools = ((await rpc("tools/list", undefined, session)).value.result as { tools: Array<{ name: string; description: string }> }).tools;
+    const description = tools.find((item) => item.name === "designer_create_design")!.description;
+    expect(description).toContain("within this MCP session");
+    expect(description).toContain("after a reconnect, call designer_list_designs before retrying");
+  });
+
+  test("a session that already holds several primaries ends with one, or none when unpinned without a UI design", async () => {
+    const other = (await domain.designer.createDesign({ name: "Second primary" })).id;
+    const third = (await domain.designer.createDesign({ name: "Third primary" })).id;
+    const session = await initialize();
+    await call(session, "designer_list_designs");
+    const corrupt = () => { for (const refId of [designId, other, third]) domain.contextStore.createBinding(sessionChat(),
+      { id: crypto.randomUUID(), kind: "design", refId, label: refId, role: "primary", status: "active" }); };
+    for (const target of [designId, other, third]) {
+      corrupt();
+      await call(session, "designer_use_design", { designId: target });
+      expect(primaries()).toEqual([target]);
+    }
+    corrupt();
+    await call(session, "designer_use_design", { designId: null });
+    expect(primaries()).toEqual([]);
+  });
+
+  test("creating a design from a bound session rebinds it; the pin follows and replaying the action_id creates nothing", async () => {
+    const session = await initialize();
+    await call(session, "designer_use_design", { designId });
+    const input = { name: "Created over MCP", action_id: "create_OverMcp_1" };
+    const created = await call(session, "designer_create_design", input);
+    expect(created.isError).not.toBe(true);
+    const newId = String(created.data.designId);
+    expect(created.data).toMatchObject({ status: "ok", appliedCount: 1, session: { boundDesignId: newId, pinnedDesignId: newId } });
+    expect(newId).not.toBe(designId);
+    expect(primaries()).toEqual([newId]);
+    // With a designId the Designer would list, and by default open, the session's chat as one of its own.
+    expect((await store.conversations.getChat(sessionChat()))?.metadata).toEqual({ source: "mcp-server" });
+    const placed = await call(session, "designer_place_components", placement("into_created", 1));
+    expect(placed.data).toMatchObject({ status: "ok", appliedCount: 1, designId: newId });
+    expect((await snapshot()).parts).toHaveLength(0);
+
+    const count = async () => (await domain.designer.listDesigns()).length;
+    const before = await count();
+    expect((await call(session, "designer_create_design", input)).data).toMatchObject({ status: "already_applied", designId: newId });
+    const proposalId = String(created.data.proposalId);
+    expect(await applier.getOutcome(`native:${proposalId}`)).toMatchObject({ status: "applied", appliedOps: 1 });
+    expect(await proposals.apply({ proposalId, operationId: `native:${proposalId}` })).toMatchObject({ status: "applied", appliedOps: 1 });
+    const renamed = await call(session, "designer_create_design", { ...input, name: "Different" });
+    expect(renamed.isError).toBe(true);
+    expect(JSON.stringify(renamed.value)).toContain("OPERATION_IDENTITY_CONFLICT");
+    expect((await call(session, "designer_create_design", { name: "Bad key", action_id: "nope" })).isError).toBe(true);
+    expect(await count()).toBe(before);
+
+    await call(session, "designer_use_design", { designId });
+    const late = await call(session, "designer_create_design", input);
+    expect(late.data).toMatchObject({ status: "already_applied", session: { boundDesignId: designId, pinnedDesignId: designId } });
+    expect(String((late.data.session as { message: string }).message)).toContain(`calls without designId act on '${designId}'`);
+    expect(primaries()).toEqual([designId]);
+    expect(await count()).toBe(before);
+  });
+
+  test("without a pin, a call after creation is refused rather than sent to the design used before", async () => {
+    setActiveDesignId(designId);
+    const session = await initialize();
+    expect((await call(session, "designer_get_design_summary")).isError).not.toBe(true);
+    const created = await call(session, "designer_create_design", { name: "Unpinned creation" });
+    const newId = String(created.data.designId);
+    expect(created.data).toMatchObject({ status: "ok", session: { boundDesignId: newId, pinnedDesignId: null } });
+    const refused = await call(session, "designer_place_components", placement("unpinned", 1));
+    expect(refused.data).toMatchObject({ errorCode: "DESIGN_TARGET_AMBIGUOUS",
+      candidates: [{ designId: newId, source: "session" }, { designId, source: "ui-active" }] });
+    expect((await snapshot()).parts).toHaveLength(0);
+    setActiveDesignId(newId);
+    expect((await call(session, "designer_place_components", placement("focused", 1))).data).toMatchObject({ designId: newId, appliedCount: 1 });
+    const second = await call(session, "designer_create_design", { name: "Unpinned creation" });
+    expect(second.data).toMatchObject({ status: "ok" });
+    expect(primaries()).toEqual([String(second.data.designId)]);
+    expect(second.data.designId).not.toBe(newId);
   });
 
   test("malformed JSON-RPC fails at the protocol layer without mutation and the session survives", async () => {
@@ -488,5 +1010,170 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
       expect(factory).toHaveBeenCalledTimes(1);
       expect(actors.sessions()).toHaveLength(0);
     } finally { release(); factory.mockRestore(); }
+  });
+
+  describe("following a proposal", () => {
+    async function stageDeletion(session: string, key: string) {
+      await call(session, "designer_use_design", { designId });
+      if (!(await snapshot()).parts.length) await call(session, "designer_place_components", placement(`for_${key}`));
+      const staged = await call(session, "designer_propose_schematic_deletions", { action_id: `delete_${key}_${designId}`, title: "Delete C1",
+        summary: "Remove C1", entities: [{ entityId: "C1", entityKind: "part" }] });
+      expect(staged.data).toMatchObject({ status: "pending", nextStep: expect.stringContaining("assistant_await_proposal") });
+      return String(staged.data.proposalId);
+    }
+    const apply = async (proposalId: string) => {
+      await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+      return proposals.apply({ proposalId, operationId: `native:${proposalId}` });
+    };
+
+    test("await answers as soon as the user has applied it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "await");
+      expect((await call(session, "assistant_get_proposal", { proposalId })).data)
+        .toMatchObject({ ok: true, proposalStatus: "pending", designId, summary: expect.stringContaining("Waiting for the user") });
+      expect((await call(session, "assistant_list_pending_proposals")).data)
+        .toMatchObject({ total: 1, proposals: [{ proposalId, kind: "designer_schematic_deletions", risk: "destructive" }] });
+      let settled = false;
+      const waiting = call(session, "assistant_await_proposal", { proposalId }).finally(() => { settled = true; });
+      await Bun.sleep(700);
+      expect(settled).toBe(false);
+      await apply(proposalId);
+      const answer = await waiting;
+      expect(answer.isError).not.toBe(true);
+      expect(answer.data).toMatchObject({ ok: true, proposalStatus: "applied", decidedBy: "user", appliedCount: 1, summary: "Applied." });
+      expect((await call(session, "assistant_list_pending_proposals")).data).toMatchObject({ total: 0, proposals: [] });
+    });
+
+    test("a rejection reaches the agent with the user's reason, and is no failed call", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "reject");
+      const waiting = call(session, "assistant_await_proposal", { proposalId });
+      await proposals.reject({ proposalId, actor: "user", decidedBy: "desktop", reason: "Keep C1" });
+      const answer = await waiting;
+      expect(answer.isError).not.toBe(true);
+      expect(answer.data).toMatchObject({ proposalStatus: "rejected", reason: "Keep C1", summary: expect.stringContaining("rejected it") });
+    });
+
+    test("the wait ends after its time, still pending", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "timeout");
+      const started = performance.now();
+      const answer = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 1 });
+      expect(performance.now() - started).toBeGreaterThan(950);
+      expect(answer.data).toMatchObject({ ok: true, proposalStatus: "pending" });
+      const tooLong = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 46 });
+      expect(tooLong.isError).toBe(true);
+    });
+
+    test("a proposal that can no longer be applied says so at once instead of waiting", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "outdated");
+      await call(session, "designer_place_components", placement("meanwhile", 1));
+      const started = performance.now();
+      const answer = await call(session, "assistant_await_proposal", { proposalId });
+      expect(performance.now() - started).toBeLessThan(3_000);
+      expect(answer.data).toMatchObject({ proposalStatus: "pending", outdated: true, baseRevision: 2, summary: expect.stringContaining("revision 2, now 3") });
+      const outcome = await apply(proposalId).catch((error: unknown) => error);
+      expect(outcome).not.toMatchObject({ status: "applied" });
+    });
+
+    test("the session's next call does not queue behind a wait, also when the client has given the wait up", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "abandoned");
+      const abandoned = new AbortController();
+      const waiting = fetch(url, { method: "POST", signal: abandoned.signal, headers: { authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": session,
+        "mcp-protocol-version": "2025-06-18" }, body: JSON.stringify({ jsonrpc: "2.0", id: 9_001, method: "tools/call",
+        params: { name: "assistant_await_proposal", arguments: { proposalId } } }) }).then((response) => response.text(), () => "gone");
+      await Bun.sleep(300);
+      await rpc("tools/list", undefined, session);
+      abandoned.abort();
+      await waiting;
+      const started = performance.now();
+      expect((await call(session, "designer_get_design_summary")).isError).not.toBe(true);
+      expect(performance.now() - started).toBeLessThan(3_000);
+
+      const first = call(session, "assistant_await_proposal", { proposalId });
+      await Bun.sleep(300);
+      const listed = await rpc("tools/list", undefined, session);
+      expect(listed.response.status).toBe(200);
+      expect(await Promise.race([first, Bun.sleep(1_200).then(() => "still waiting")])).toBe("still waiting");
+      const second = call(session, "designer_get_design_summary");
+      expect((await first).data).toMatchObject({ ok: true, proposalStatus: "pending" });
+      expect((await second).isError).not.toBe(true);
+    });
+
+    test("an approved proposal that was not applied says whether the user can still apply it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "approved");
+      await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
+      const open = await call(session, "assistant_await_proposal", { proposalId, timeoutSeconds: 1 });
+      expect(open.data).toMatchObject({ proposalStatus: "approved", summary: expect.stringContaining("The user can apply it") });
+      expect(open.data).not.toHaveProperty("settled");
+      await call(session, "designer_place_components", placement("after_approval", 1));
+      const started = performance.now();
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "approved", outdated: true, summary: expect.stringContaining("can no longer be applied") });
+      expect(performance.now() - started).toBeLessThan(3_000);
+    });
+
+    test("a write that OpenPCB approved but never applied is not left to the user, who cannot see it", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "policy");
+      await proposals.approve({ proposalId, actor: "policy", policyId: "auto-non-destructive", decidedBy: "policy" });
+      const started = performance.now();
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "approved", summary: expect.stringContaining("not completed. Read the design first") });
+      expect(performance.now() - started).toBeLessThan(3_000);
+    });
+
+    test("an edit that waited only because of its action_id was applied in full", async () => {
+      const session = await initialize();
+      await call(session, "designer_use_design", { designId });
+      const staged = await call(session, "designer_place_components", { ...placement("unused", 1), action_id: "malformed" });
+      expect(staged.data).toMatchObject({ status: "pending" });
+      const proposalId = String(staged.data.proposalId);
+      expect(await apply(proposalId)).toMatchObject({ status: "applied", appliedOps: 1, failedOps: [] });
+      expect((await call(session, "assistant_get_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "applied", appliedCount: 1, failedCount: 0, summary: "Applied." });
+    });
+
+    test("a pending proposal whose design was deleted says that it cannot be applied", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "gone");
+      await deleteDesign(designId);
+      expect((await call(session, "assistant_await_proposal", { proposalId })).data)
+        .toMatchObject({ proposalStatus: "pending", outdated: true, summary: expect.stringContaining("design was deleted") });
+    });
+
+    test("another session's proposal is unknown, also when it names the id", async () => {
+      const owner = await initialize();
+      const other = await initialize();
+      const proposalId = await stageDeletion(owner, "foreign");
+      for (const name of ["assistant_get_proposal", "assistant_await_proposal"]) {
+        const answer = await call(other, name, { proposalId });
+        expect(answer.isError).toBe(true);
+        expect(answer.data).toMatchObject({ errorCode: "PROPOSAL_NOT_FOUND" });
+        expect(JSON.stringify(answer.data)).not.toContain("designer_schematic_deletions");
+      }
+      expect((await call(other, "assistant_list_pending_proposals")).data).toMatchObject({ total: 0 });
+    });
+
+    test("ending the session ends its wait", async () => {
+      const session = await initialize();
+      const proposalId = await stageDeletion(session, "ended");
+      const chatId = (await store.proposals.get(proposalId))!.chatId;
+      const waiting = call(session, "assistant_await_proposal", { proposalId }).catch((error: unknown) => error);
+      await Bun.sleep(300);
+      const started = performance.now();
+      await endpoint.closeChat(chatId);
+      await waiting;
+      expect(performance.now() - started).toBeLessThan(3_000);
+      const reads = spyOn(store.proposals, "get");
+      await Bun.sleep(1_200);
+      expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
+      reads.mockRestore();
+      expect((await store.proposals.get(proposalId))!.status).toBe("pending");
+    });
   });
 });

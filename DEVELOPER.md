@@ -349,6 +349,7 @@ Run from the repo root unless noted.
 | `npm run corelib:fetch`        | Fetch + verify the bundled `.opclib` (SHA-256, Ed25519, manifest id, count)  |
 | `npm run typecheck`            | Composite `tsc -b` over backend, frontend and modules — **excludes `electron/`** |
 | `npm run typecheck:frontend`   | `tsc --noEmit` in `src/core/frontend` only                                    |
+| `npm run typecheck:electron`   | `tsc --noEmit` over `electron/src` (not `electron/tests`)                     |
 | `npm run test:backend`         | Bun test suite                                                               |
 | `npm run test:agentkit-host`   | Node canonical host/native-store tests; explicit Electron profile available   |
 | `npm run test:assistant-parity` | Node real HTTP/domain retirement parity without paid inference              |
@@ -504,7 +505,7 @@ Vite mirrors these aliases — when you add one, add it in both `tsconfig.base.j
 - **CI fails on codegen.** Run `npm run gen`, `npm run gen:check` and
   `npm run gen:contracts -- --check` locally and commit whatever changed.
 - **Typecheck is green but Electron is broken.** `npm run typecheck` excludes the `electron/`
-  workspace; build it explicitly.
+  workspace; run `npm run typecheck:electron`.
 - **Edits to `src/shared/rendering/` do nothing.** Those files are re-export shims over
   `@openpcb/rendering-core`. Change the sibling `shared/` repo, publish a tag, re-pin.
 - **STEP/3D conversion appears stuck.** The import commits first and conversion runs in the

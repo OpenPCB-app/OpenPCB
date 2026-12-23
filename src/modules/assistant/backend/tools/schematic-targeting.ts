@@ -239,6 +239,73 @@ export function resolvePartTarget(
   };
 }
 
+/** Pin or primitive at a wire end, as the user reads it on the sheet. */
+function describeWireEnd(
+  projection: DesignerSchematicProjection,
+  pinId: string,
+): string {
+  for (const part of projection.parts) {
+    const pin = part.pins.find((item) => item.id === pinId);
+    if (pin) return `${part.reference}.${pin.number ?? pin.name}`;
+  }
+  const primitive = projection.primitives.find(
+    (item) => `primitive:${item.id}` === pinId,
+  );
+  return primitive ? describePrimitive(primitive) : "an open end";
+}
+
+function describePrimitive(
+  primitive: DesignerSchematicProjection["primitives"][number],
+): string {
+  switch (primitive.kind) {
+    case "gnd":
+      return "GND port";
+    case "pwr":
+      return `power port "${primitive.railText}"`;
+    case "net_portal":
+      return `net portal "${primitive.portalText}"`;
+    case "junction":
+      return "wire junction";
+  }
+}
+
+/** Names an existing schematic entity from the design itself, never from what a caller says it is. */
+export function describeSchematicEntity(
+  projection: DesignerSchematicProjection,
+  kind: "part" | "wire" | "label" | "primitive",
+  id: string,
+): string {
+  if (kind === "part") {
+    const part = projection.parts.find((item) => item.id === id);
+    const detail = part && (part.value || part.symbol.name);
+    if (part) return `part ${part.reference}${detail ? ` (${detail})` : ""}`;
+  }
+  if (kind === "label") {
+    const label = projection.labels.find((item) => item.id === id);
+    if (label) return `label "${label.text}"`;
+  }
+  if (kind === "wire") {
+    const wire = projection.wires.find((item) => item.id === id);
+    const net = projection.nets.find((item) => item.wireIds.includes(id));
+    if (wire)
+      return `wire ${describeWireEnd(projection, wire.sourcePinId)} to ${describeWireEnd(projection, wire.targetPinId)}${net ? ` on net ${net.name}` : ""}`;
+  }
+  if (kind === "primitive") {
+    const primitive = projection.primitives.find((item) => item.id === id);
+    const pinId = `primitive:${id}`;
+    const ends = projection.wires.flatMap((wire) =>
+      wire.sourcePinId === pinId
+        ? [wire.targetPinId]
+        : wire.targetPinId === pinId
+          ? [wire.sourcePinId]
+          : [],
+    );
+    if (primitive)
+      return `${describePrimitive(primitive)}${ends.length ? ` wired to ${ends.map((end) => describeWireEnd(projection, end)).join(", ")}` : ""}`;
+  }
+  return `${kind} ${id}`;
+}
+
 // Choose the primitive used to tie a pin to a named net. Values mirror
 // designer/backend/pcb/net-class-resolver.ts (kept local — assistant must not
 // import designer-backend internals).

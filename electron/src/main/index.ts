@@ -26,6 +26,8 @@ import { registerDraftJournalIpc } from "./draft-journal-ipc.js";
 import { getTelemetryOptIn, setTelemetryOptIn } from "./preferences.js";
 import { registerCredentialIpc } from "./credential-ipc.js";
 import { registerLocalApiIpc } from "./local-api-ipc.js";
+import { registerMcpSetupIpc } from "./mcp-setup-ipc.js";
+import { claudeCodeSetup, mcpSetupConfig } from "./mcp-setup.js";
 import { getProviderCredentials } from "./credential-runtime.js";
 import { createGracefulQuitHandler } from "./graceful-quit.js";
 
@@ -311,6 +313,12 @@ const rendererTrust = {
     rendererOrigin: () => app.isPackaged ? getBackendPayload()?.url ?? null : "http://127.0.0.1:1420",
 };
 registerLocalApiIpc(ipcMain, rendererTrust, getLocalApiBootstrap);
+registerMcpSetupIpc(
+  ipcMain,
+  rendererTrust,
+  () => mcpSetupConfig(getBackendPayload()?.url ?? null),
+  claudeCodeSetup,
+);
 registerCredentialIpc(
   ipcMain,
   rendererTrust,

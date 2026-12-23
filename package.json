@@ -28,6 +28,7 @@
     "typecheck": "npx --no-install tsc -b",
     "typecheck:modules": "npx --no-install tsc -p tsconfig.modules.json",
     "typecheck:frontend": "npm run lint --workspace src/core/frontend",
+    "typecheck:electron": "npx --no-install tsc -p electron/tsconfig.json --noEmit",
     "module": "bun scripts/module-cli.ts",
     "module:create": "bun scripts/module-cli.ts --create",
     "module:validate": "bun scripts/module-cli.ts --validate",
@@ -83,8 +84,6 @@
   "version": "0.1.1-beta",
   "packageManager": "npm@10.9.2",
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.0.0",
-    "@modelcontextprotocol/server": "^2.0.0",
     "@openpcb/command-pattern": "github:OpenPCB-app/shared#command-pattern-v0.1.0",
     "@openpcb/contracts": "file:vendor/contracts/openpcb-contracts-1.0.0-candidate.0-pending-publication.tgz",
     "@openpcb/kicad-import": "github:OpenPCB-app/shared#kicad-import-v0.1.2",
@@ -97,6 +96,7 @@
     "better-sqlite3": "13.0.3",
     "drizzle-orm": "^0.45.1",
     "dxf-parser": "^1.1.2",
+    "eventsource-parser": "^3.1.0",
     "zod": "^4.1.13"
   },
   "overrides": {

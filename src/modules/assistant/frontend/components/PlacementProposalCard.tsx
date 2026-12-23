@@ -9,7 +9,7 @@ import type {
 import { Pill } from "../../../../shared/frontend/ui/pill";
 import type { PresentedProposal } from "../agentkit-projections";
 import { useProposalActions } from "./ProposalActions";
-import { ProposalOutcome, RecoveringOutcome } from "./ProposalOutcome";
+import { ProposalNotice, ProposalOutcome, RecoveringOutcome } from "./ProposalOutcome";
 import { classifyComponentType } from "./component-type";
 import { useSymbolThumbnails } from "./useSymbolThumbnails";
 
@@ -87,6 +87,7 @@ export function PlacementProposalCard({
     ? statusRecord.status : statusRecord?.canonicalStatus ?? "pending";
   const isActionable =
     ["pending", "approved", "applying"].includes(status) && Boolean(actions);
+  const canApply = isActionable && !statusRecord?.blocked;
 
   async function perform(action: () => Promise<void>): Promise<void> {
     setBusy(true); setActionMessage(null);
@@ -106,7 +107,7 @@ export function PlacementProposalCard({
       <Pill tone="accent">Applied</Pill>
     ) : status === "rejected" ? (
       <Pill tone="neutral">Rejected</Pill>
-    ) : isActionable ? (
+    ) : canApply ? (
       <Pill tone="success">Ready</Pill>
     ) : status === "recovering" ? (
       <Pill tone="warning">Outcome unknown</Pill>
@@ -190,12 +191,14 @@ export function PlacementProposalCard({
         the Wire tool.
       </p>
 
+      {statusRecord ? <div className="px-3 pb-2 empty:hidden"><ProposalNotice proposal={statusRecord} /></div> : null}
+
       {/* Action hierarchy: primary Add · Reject link; session-permission below */}
       <div className="flex items-center justify-end gap-3 border-t border-violet-200/60 px-3 py-2.5 dark:border-violet-800/40">
         {proposal.requiresPartialConfirmation ? (
           <button
             type="button"
-            disabled={busy || actions?.busy || !isActionable}
+            disabled={busy || actions?.busy || !canApply}
             onClick={() => void applyPlacement(true)}
             className="text-[11px] text-slate-500 underline-offset-2 hover:underline disabled:opacity-50"
           >
@@ -204,7 +207,7 @@ export function PlacementProposalCard({
         ) : null}
         <button
           type="button"
-          disabled={busy || actions?.busy || !isActionable}
+          disabled={busy || actions?.busy || !isActionable || status !== "pending"}
           onClick={() => void rejectPlacement()}
           className="text-[11px] text-slate-500 underline-offset-2 hover:underline disabled:opacity-50"
         >
@@ -212,7 +215,7 @@ export function PlacementProposalCard({
         </button>
         <button
           type="button"
-          disabled={busy || actions?.busy || !isActionable}
+          disabled={busy || actions?.busy || !canApply}
           onClick={() => void applyPlacement(false)}
           className="rounded-control bg-violet-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-violet-500 disabled:opacity-50"
         >

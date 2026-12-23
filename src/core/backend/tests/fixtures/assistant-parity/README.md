@@ -32,7 +32,7 @@ remain present but their old runtime tables receive no active engine writes.
 
 `catalog.current.json` captures the reviewed canonical composition, SHA-256
 `1a7bc96f6d6a96893d6f3b0014f93acf5630e995a2988eeada306e77dccf1aa2`.
-It includes 15 native tools, 14 read-only and 22 write-enabled MCP tools, four prompts, five concrete
+It includes 15 native tools, 17 read-only and 25 write-enabled MCP tools, four prompts, five concrete
 resource types and the current migrated SQLite DDL. The tests compare the complete current snapshot
 and independently require every historical native name/input schema to remain unchanged.
 

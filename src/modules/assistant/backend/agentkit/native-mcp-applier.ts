@@ -1,20 +1,23 @@
-import type { AssistantStore, ProposalApplier } from "agentkit/host";
+import type { AssistantStore, ProposalApplier, ProposalRecord } from "agentkit/host";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
 import type { ContextResolver } from "../context-resolver";
 import { createNativeProposalApplier } from "./native-applier";
-import { nativeIdentity } from "./native-identity";
+import { isUserDecided, nativeIdentity } from "./native-identity";
 import type { NativeMcpActors } from "./native-mcp-actors";
 
 export function createNativeMcpProposalApplier(options: {
   context: CoreBackendModuleContext; store: AssistantStore; contextResolver: ContextResolver;
   actors: NativeMcpActors; readOnly?: boolean;
 }): ProposalApplier {
+  // A user decision carries the user's own authority; any other one lives only as long as its actor's.
+  const mayApply = (scope: string, proposal: ProposalRecord) => scope === "desktop" || isUserDecided(proposal) ||
+    options.actors.canWrite(scope, proposal.chatId);
   const applierOf = (actorScope: string) => createNativeProposalApplier({ ...options, actorScope,
-    authorize: (proposal) => !options.readOnly && (actorScope === "desktop" || options.actors.canWrite(actorScope, proposal.chatId)) });
+    authorize: (proposal) => !options.readOnly && mayApply(actorScope, proposal) });
   return {
     async apply(input) {
       const scope = nativeIdentity(input.proposal).actorScope;
-      if (scope !== "desktop" && !options.actors.canWrite(scope, input.proposal.chatId)) {
+      if (!mayApply(scope, input.proposal)) {
         return { status: "failed", appliedOps: 0, failedOps: [{ opIndex: 0, error: "MCP_ACTOR_DENIED" }] };
       }
       return applierOf(scope).apply(input);

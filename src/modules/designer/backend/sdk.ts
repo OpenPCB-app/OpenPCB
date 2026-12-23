@@ -51,6 +51,7 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
     listDesigns: () => store.listDesigns(),
     getActiveDesignId: () => getActiveDesignId(),
     getDesign: (designId) => store.getDesign(designId),
+    getDesignHead: (designId) => store.getDesignHead(designId),
     updateDesign: (designId, input) => store.updateDesign(designId, input),
     getSchematicProjection: (designId) =>
       store.getSchematicProjection(designId),

@@ -6,7 +6,7 @@ import type { ContextResolver } from "../context-resolver";
 import type { PlacementProposalEnvelope, SchematicProposalEnvelope } from "../tools/designer-tools";
 import { buildOpenpcbToolRegistry } from "../tools/openpcb-tool-registry";
 import { isValidActionId } from "../tools/action-id";
-import { deterministicDesignId, argumentFingerprint } from "./native-identity";
+import { deterministicDesignId, argumentFingerprint, isMcpScope } from "./native-identity";
 import { findNativeDuplicate, nativeScope, nativeToolFailure, stageNativeProposal, type NativeStageDeps } from "./native-stage";
 import type { makeDesignerCompileCircuitTool } from "../compiler/compile-circuit-tool";
 import { requiredNetsForItem } from "../verification/required-nets";
@@ -49,14 +49,15 @@ async function executeNativeTool(
   if (tool.definition.effect === "write" && options.readOnly) return nativeToolFailure("READ_ONLY: native writes are disabled.", context);
   context.signal?.throwIfAborted();
   if (!context.chatId) return nativeToolFailure("Chat context missing.", context);
-  if (tool.definition.name === "designer_create_design") {
-    const target = deterministicDesignId(`${options.actorScope}:${context.chatId}:${context.runId}:${argumentFingerprint(input)}`);
-    const implicitAction = `native_${argumentFingerprint([options.actorScope, context.chatId, context.runId, tool.definition.name, argumentFingerprint(input)])}`;
-    const previous = await findNativeDuplicate(options, context, tool.definition.name, input, nativeScope(options.actorScope, target, context.chatId), implicitAction);
+  const creation = tool.definition.name === "designer_create_design" ? creationIdentity(options, context, input) : undefined;
+  if (creation === null) return nativeToolFailure("Malformed action_id, so nothing was created. Expected <verb>_<key>_<suffix>, e.g. create_PowerSupply_1.", context);
+  if (creation) {
+    const previous = await findNativeDuplicate(options, context, tool.definition.name, input,
+      nativeScope(options.actorScope, creation.designId, context.chatId), creation.actionId);
     if (previous) return previous;
   }
   const args = input && typeof input === "object" ? input as Record<string, unknown> : {};
-  const designId = typeof args.designId === "string" ? args.designId :
+  const designId = creation ? creation.designId : typeof args.designId === "string" ? args.designId :
     context.chatId ? options.contextResolver.getPrimaryDesign(context.chatId)?.refId : undefined;
   const actionId = typeof args.action_id === "string" && isValidActionId(args.action_id.trim()) ? args.action_id.trim() : undefined;
   if (actionId && context.chatId) {
@@ -74,7 +75,8 @@ async function executeNativeTool(
     allowRawToolData: false,
     designerTools: {
       stageProposal: (envelope) => stageEnvelope(options, context, input, envelope),
-      stageCreateDesign: (name) => stageCreation(options, context, input, name),
+      createDesignRebinds: isMcpScope(options.actorScope),
+      stageCreateDesign: (name) => stageCreation(options, context, input, name, creation!),
     },
     stageCompilation: (compiled) => stageCompilation(options, context, input, compiled),
   });
@@ -85,12 +87,30 @@ async function executeNativeTool(
   return result;
 }
 
-function stageCreation(options: NativeToolContributorOptions, context: AiToolExecutionContext, input: unknown, name: string): Promise<AiToolResult> {
+/**
+ * Every MCP call gets a fresh run id, so only the client's action_id can identify a retry there.
+ * Null when that action_id is malformed.
+ */
+function creationIdentity(
+  options: NativeToolContributorOptions, context: AiToolExecutionContext, input: unknown,
+): { designId: string; actionId: string } | null {
+  const scope = `${options.actorScope}:${context.chatId}`;
+  const requested = isMcpScope(options.actorScope) ? (input as { action_id?: unknown } | null)?.action_id : undefined;
+  if (requested !== undefined) {
+    const actionId = typeof requested === "string" ? requested.trim() : "";
+    return isValidActionId(actionId) ? { actionId, designId: deterministicDesignId(`${scope}:${actionId}`) } : null;
+  }
+  const fingerprint = argumentFingerprint(input);
+  return { designId: deterministicDesignId(`${scope}:${context.runId}:${fingerprint}`),
+    actionId: `native_${argumentFingerprint([options.actorScope, context.chatId, context.runId, "designer_create_design", fingerprint])}` };
+}
+
+function stageCreation(options: NativeToolContributorOptions, context: AiToolExecutionContext, input: unknown, name: string, creation: { designId: string; actionId: string }): Promise<AiToolResult> {
   const id = crypto.randomUUID();
-  const createdId = deterministicDesignId(`${options.actorScope}:${context.chatId}:${context.runId}:${argumentFingerprint(input)}`);
+  const createdId = creation.designId;
   return stageNativeProposal(options, context, input, {
     id, toolName: "designer_create_design", kind: "designer_create_design", designId: createdId,
-    baseRevision: null, operations: [{ type: "create_design", name }], warnings: [], expectedUnits: 1,
+    baseRevision: null, operations: [{ type: "create_design", name }], warnings: [], expectedUnits: 1, actionId: creation.actionId,
     envelope: { id, kind: "designer_create_design", toolName: "designer_create_design", designId: createdId, name },
   });
 }

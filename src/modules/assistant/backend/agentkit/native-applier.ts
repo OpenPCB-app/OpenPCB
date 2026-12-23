@@ -7,8 +7,8 @@ import { applyDesignerPlaceComponentsProposal, applySchematicProposalOperations,
   type SchematicProposalEnvelope } from "../tools/designer-tools";
 import { applyCompiledPlan } from "../compiler/apply";
 import type { CompiledPlan } from "../compiler/lowering";
-import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, nativeIdentity } from "./native-identity";
-import { nativeScope } from "./native-stage";
+import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, isMcpScope, nativeIdentity } from "./native-identity";
+import { isMalformedActionWarning, nativeScope } from "./native-stage";
 
 export interface NativeProposalApplierOptions {
   context: CoreBackendModuleContext;
@@ -108,11 +108,8 @@ class NativeProposalApplier implements ProposalApplier {
     if (proposal.kind === "designer_create_design") {
       const result = await this.designer.createDesignOperation({ name: String(envelope.name) }, identity);
       if (!result.ok) throw new Error(result.code);
-      await this.options.contextResolver?.maybeAutoBindDesign(proposal.chatId, result.design.id);
-      const chat = await this.options.store.conversations.getChat(proposal.chatId);
-      if (chat) await this.options.store.conversations.updateChat(proposal.chatId, {
-        metadata: { ...chat.metadata, designId: result.design.id, designName: result.design.name },
-      });
+      if (isMcpScope(this.options.actorScope)) await this.options.contextResolver?.bindDesign(proposal.chatId, result.design);
+      else await this.options.contextResolver?.maybeAutoBindDesign(proposal.chatId, result.design.id);
       return;
     }
     if (proposal.kind === "designer_compile_circuit") {
@@ -152,7 +149,9 @@ class NativeProposalApplier implements ProposalApplier {
         error: errors.find((item) => item.opIndex === opIndex)?.error ?? "INTERRUPTED: unit has no committed receipt." });
     }
     for (const error of errors) if (!failedOps.some((item) => item.opIndex === error.opIndex)) failedOps.push(error);
-    failedOps.push(...proposal.warnings.map((error, index) => ({ opIndex: expected + index, error })));
+    // The other warnings name parts of the request that were left out. This one costs nothing but the approval it causes.
+    const leftOut = proposal.warnings.filter((warning) => !isMalformedActionWarning(warning));
+    failedOps.push(...leftOut.map((error, index) => ({ opIndex: expected + index, error })));
     const successes = receipts.filter((receipt) => receipt.result.ok);
     const appliedOps = successes.length + creations.length;
     const revision = Math.max(...successes.map((receipt) => receipt.result.ok ? receipt.result.revision : 0),

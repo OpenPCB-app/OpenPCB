@@ -1,14 +1,17 @@
-import { AiToolRegistry, type AiTool, type AiToolExecutionContext } from "agentkit/core";
+import { AiToolRegistry, ExecutionBudgetError, type AiTool, type AiToolExecutionContext } from "agentkit/core";
 import type { AiToolResult } from "agentkit/contracts";
-import type { ToolSetContributor } from "agentkit/host";
+import { AgentKitHostError, type ToolSetContributor } from "agentkit/host";
+import { AppError } from "../../../../core/contracts/errors";
 import { MODULE_SDK_TOKENS, type DesignerSDK } from "../../../../sdks";
 import { createNativeToolContributor, type NativeToolContributorOptions } from "./native-tools";
 import { registerExtendedReadTools } from "../tools/read-tools";
 import type { NativeMcpActors } from "./native-mcp-actors";
 import type { NativeContextStore } from "./native-context-store";
+import { mcpToolResult } from "./native-mcp-result";
+import { proposalTools, type ProposalWaits } from "./native-mcp-proposals";
 
 export function createNativeMcpContributor(options: Omit<NativeToolContributorOptions, "actorScope"> & {
-  actors: NativeMcpActors; contextStore: NativeContextStore;
+  actors: NativeMcpActors; contextStore: NativeContextStore; waits: ProposalWaits;
 }): ToolSetContributor {
   return {
     namespace: "openpcb",
@@ -18,16 +21,45 @@ export function createNativeMcpContributor(options: Omit<NativeToolContributorOp
       const native = await createNativeToolContributor({ ...options, actorScope }).contribute(contribution);
       const extended = new AiToolRegistry();
       registerExtendedReadTools(extended, options.context);
-      return [...native, ...extended.list()].map((tool): AiTool => ({ definition: tool.definition,
-        execute: (context, input) => executeSessionTool(options, actorScope, tool, context, input) }))
-        .concat(pinTool(options, actorScope));
+      return [...native, ...extended.list()].map((tool): AiTool => ({ definition: sessionDefinition(tool.definition),
+        execute: (context, input) => runSessionTool(options, actorScope, tool, context, input) }))
+        .concat(pinTool(options, actorScope), proposalTools(options, actorScope))
+        .map((tool): AiTool => ({ definition: tool.definition, execute: (context, input) => executeSessionTool(options, tool, context, input) }));
     },
   };
 }
 
 type McpOptions = Parameters<typeof createNativeMcpContributor>[0];
 
-async function executeSessionTool(
+/** The one exit for every MCP tool: what leaves here is all the client learns about the call. */
+async function executeSessionTool(options: McpOptions, tool: AiTool, context: AiToolExecutionContext, input: unknown): Promise<AiToolResult> {
+  try {
+    return mcpToolResult(tool.definition, await tool.execute(context, input));
+  } catch (error) {
+    if (context.signal?.aborted || isControlFlow(error)) throw error;
+    options.context.logger.error("mcp tool failed", { id: context.runId, tool: tool.definition.name,
+      errorMessage: error instanceof Error ? error.message : String(error) });
+    return mcpToolResult(tool.definition, unexpectedFailure(tool, context, error));
+  }
+}
+
+function isControlFlow(error: unknown): boolean {
+  return error instanceof AgentKitHostError || error instanceof ExecutionBudgetError ||
+    (error instanceof Error && (error.name === "AbortError" || error.message === "MCP_ACTOR_DENIED"));
+}
+
+/** Only an AppError message is written for callers; any other text may carry host internals and stays in the log. */
+function unexpectedFailure(tool: AiTool, context: AiToolExecutionContext, error: unknown): AiToolResult {
+  const cause = error instanceof AppError ? error.message : "OpenPCB hit an internal error";
+  const advice = tool.definition.effect === "write"
+    ? "The change may have been applied in part: read the design before you try again."
+    : "The design was not changed. Check the arguments and try once more; if it fails again, tell the user.";
+  const errorMessage = `${tool.definition.name} failed: ${cause.replace(/\.$/, "")} (ref: ${context.runId}, in the OpenPCB log). ${advice}`;
+  return { ok: false, data: { errorCode: "exec_failed", errorMessage, phase: "execution", retryable: tool.definition.effect !== "write" },
+    summary: errorMessage, warnings: [], sources: [], truncated: false, limits: context.limits };
+}
+
+async function runSessionTool(
   options: McpOptions, actorScope: string, tool: AiTool, context: AiToolExecutionContext, input: unknown,
 ): Promise<AiToolResult> {
   if (!context.chatId || !options.actors.has(actorScope, context.chatId)) throw new Error("MCP_ACTOR_DENIED");
@@ -40,11 +72,77 @@ async function executeSessionTool(
     await bindSession(options, context.chatId, target.designId);
     args.designId = target.designId;
   }
-  const result = await tool.execute(context, acceptsDesign ? args : input);
+  const result = await followChosenDesign(options, actorScope, context.chatId, tool.definition.name, args,
+    await tool.execute(context, acceptsDesign ? args : input));
+  return withProposalReference(result);
+}
+
+/** The staged envelope can be large and is for the app's proposal card; the client gets identity, verdict and counts. */
+function withProposalReference(result: AiToolResult): AiToolResult {
   if (!result.data || typeof result.data !== "object" || !("proposalId" in result.data)) return result;
-  const data = result.data as Record<string, unknown>;
-  return { ...result, modelData: { ...(result.modelData && typeof result.modelData === "object" ? result.modelData : {}),
-    proposalId: data.proposalId, proposalStatus: data.status, envelope: data.envelope, outcome: data.outcome } };
+  const data = result.data as { proposalId: string; status: string; kind: string; risk: string;
+    envelope?: { designId?: string; baseRevision?: number | null };
+    outcome?: { appliedOps: number; failedOps: Array<{ error: string }> } | null };
+  const failed = data.outcome?.failedOps ?? [];
+  const model = result.modelData && typeof result.modelData === "object" ? result.modelData as Record<string, unknown> : {};
+  const waits = model.status === "pending" && data.status === "pending";
+  // The app reads "partial" as "not fully applied"; a client must not take it for "something was applied".
+  const nothingApplied = model.status === "partial" && !data.outcome?.appliedOps;
+  const message = result.summary?.replace(/^partial: /, "");
+  // An apply that threw can leave the proposal open: whether it changed the design is then unknown.
+  const verdict = !nothingApplied ? {} : ["failed", "rejected", "invalidated"].includes(data.status)
+    ? { status: data.status, summary: `${data.status}: ${message}` }
+    : { status: "error", summary: message, errorMessage: `${message} The edit may have been applied: read the design before you try again.` };
+  return { ...result, ...(verdict.summary ? { summary: verdict.summary } : {}), modelData: { proposalId: data.proposalId, proposalStatus: data.status, kind: data.kind, risk: data.risk,
+    designId: data.envelope?.designId, baseRevision: data.envelope?.baseRevision, failedCount: failed.length,
+    ...(!result.ok && failed.length ? { errorMessage: `${data.outcome!.appliedOps} applied, ${failed.length} failed: ${failed[0]!.error}` } : {}),
+    ...(waits ? { nextStep: "The user decides this in OpenPCB. Tell them, then call assistant_await_proposal with this proposalId. " +
+      "Any other edit of this design makes the proposal impossible to apply." } : {}),
+    ...model, ...(verdict.status ? { status: verdict.status } : {}), ...("errorMessage" in verdict ? { errorMessage: verdict.errorMessage } : {}) } };
+}
+
+const PIN_FOLLOWS = "an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do.";
+const SESSION_NOTES: Record<string, string> = {
+  designer_create_design: `In an MCP session this also works while another design is bound: the session moves to the new design, and ${PIN_FOLLOWS} ` +
+    "To make a retry safe, also pass action_id, e.g. create_PowerSupply_1: within this MCP session, repeating it with the same arguments " +
+    "creates nothing new. A new session does not know the key: after a reconnect, call designer_list_designs before retrying.",
+  designer_resolve_design: `In an MCP session, allowAlreadyBound: true moves an already bound session to the match, and ${PIN_FOLLOWS} ` +
+    "Without it, a bound session and its pin stay as they are.",
+};
+
+function sessionDefinition(definition: AiTool["definition"]): AiTool["definition"] {
+  const note = SESSION_NOTES[definition.name];
+  return note ? { ...definition, description: `${definition.description} ${note}` } : definition;
+}
+
+/**
+ * A design the agent asked to switch to outranks an earlier pin; a pin left behind would silently
+ * send the next call without designId to the old design. A lookup or a replay switches nothing, so
+ * it must not move the pin. No pin is created where none was.
+ */
+async function followChosenDesign(
+  options: McpOptions, actorScope: string, chatId: string, toolName: string, args: Record<string, unknown>, result: AiToolResult,
+): Promise<AiToolResult> {
+  const data = result.data as { resolvedDesign?: { id: string }; envelope?: { designId: string } } | null;
+  const model = (result.modelData ?? data) as { status?: string; appliedCount?: number } | null;
+  const resolved = toolName === "designer_resolve_design" && args.allowAlreadyBound === true ? data?.resolvedDesign?.id : undefined;
+  const created = toolName === "designer_create_design" && model?.appliedCount ? data?.envelope?.designId : undefined;
+  const chosen = resolved ?? created;
+  if (!chosen) return result;
+  const bound = options.contextResolver.getPrimaryDesign(chatId)?.refId ?? null;
+  const switched = bound === chosen && (resolved !== undefined || model?.status === "ok");
+  if (switched && options.actors.pinnedDesign(actorScope)) options.actors.pin(actorScope, chosen);
+  const pinned = options.actors.pinnedDesign(actorScope);
+  const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+  const message = !await designer?.getDesign(chosen)
+    ? `Design '${chosen}' no longer exists. This call created nothing and left the session as it was; ` +
+      `use a new action_id to create another design. ${TARGET_HINT}`
+    : pinned === chosen ? `This session is pinned to '${chosen}'; calls without designId act on it.`
+    : pinned ? `This session is pinned to '${pinned}', not to '${chosen}'; calls without designId act on '${pinned}'. ${TARGET_HINT}`
+    : bound === chosen ? `This session is bound to '${chosen}' but has no pin: calls without designId act on it only while the OpenPCB UI ` +
+      `shows it and are refused otherwise. ${TARGET_HINT}`
+    : `This session is not bound to '${chosen}'. ${TARGET_HINT}`;
+  return { ...result, modelData: { ...model, session: { boundDesignId: bound, pinnedDesignId: pinned, message } } };
 }
 
 interface TargetCandidate { designId: string; name: string | null; source: "explicit" | "pinned" | "session" | "ui-active" | "available" }
@@ -112,9 +210,6 @@ async function bindSession(options: McpOptions, chatId: string, designId: string
   const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
   const design = await designer?.getDesign(designId);
   if (!design) throw new Error(`Design '${designId}' not found.`);
-  const prior = options.contextResolver.getPrimaryDesign(chatId);
-  if (prior?.refId === designId) return;
-  if (prior) options.contextStore.deleteBinding(chatId, prior.id);
   await options.contextResolver.bindDesign(chatId, { id: design.head.id, name: design.head.name });
 }
 
@@ -141,12 +236,13 @@ function pinTool(options: McpOptions, actorScope: string): AiTool {
         const active = designer?.getActiveDesignId();
         if (active) await bindSession(options, context.chatId, active);
         else {
-          const prior = options.contextResolver.getPrimaryDesign(context.chatId);
-          if (prior) options.contextStore.deleteBinding(context.chatId, prior.id);
+          let prior;
+          while ((prior = options.contextResolver.getPrimaryDesign(context.chatId))) options.contextStore.deleteBinding(context.chatId, prior.id);
         }
       }
       options.actors.pin(actorScope, requested);
       return { ok: true, data: { pinnedDesignId: requested }, modelData: { pinnedDesignId: requested },
+        summary: requested ? `Session pinned to design '${requested}'.` : "Session pin cleared.",
         sources: [], warnings: [], truncated: false, limits: context.limits };
     },
   };

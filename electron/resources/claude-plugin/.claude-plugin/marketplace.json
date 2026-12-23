@@ -1,0 +1,12 @@
+{
+  "name": "openpcb-desktop",
+  "description": "Skills for Claude Code that come with the OpenPCB desktop app.",
+  "owner": { "name": "OpenPCB" },
+  "plugins": [
+    {
+      "name": "openpcb",
+      "source": "./openpcb",
+      "description": "Build a circuit, review a schematic, check a BOM and fix the connection to OpenPCB."
+    }
+  ]
+}
