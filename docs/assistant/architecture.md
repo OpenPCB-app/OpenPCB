@@ -71,6 +71,18 @@ unresolved components stays pending; explicit partial approval can commit the va
 records failures. Applied effects remain visible when a provider later fails. Stop never implicitly
 undoes a committed action; Designer Undo uses its persisted inverse patches.
 
+Authority follows who decided. The desktop user may reject any pending native proposal, and may
+approve and apply it whatever happened since: the agent's session disconnected, expired or restarted,
+MCP or writes were switched off, or the chat or session moved to another design. That needs a stored
+user decision, an existing chat and design, a matching revision and a backend that is not read-only; a
+read-only backend refuses every decision. An approved proposal whose design was deleted settles as
+failed when applied. A proposal still reaches only the design its chat worked on when it was staged:
+the tools refuse any other target; approval and apply refuse an envelope that differs from its scope.
+An MCP policy or grant decision needs the live, write-enabled actor, checked before every command
+unit. No MCP tool records a user decision or applies one: replaying an `action_id` only reports the
+proposal's state. Session grants need the live actor on the same design; listing and revoking them
+does not.
+
 [`run-dod.ts`](../../src/modules/assistant/backend/verification/run-dod.ts) checks `bom_placed`,
 `nets_wired`, `no_dangling_power` and `erc_clean` against real domain state. The app returns deficiencies;
 AgentKit owns the bounded correction loop and stops stalled correction. There is no second app loop.
@@ -93,8 +105,10 @@ types are captured by the current catalog fixture.
 
 Each live transport session receives a generated actor scope and separate backing conversation.
 Equal client display names do not share bindings or grants. Reconnection starts a fresh session;
-the removed legacy stable-header session authority is not retained. MCP has no provider/key/model
-editing, task submission, inference, paid traffic or SIWC identity authority.
+the removed legacy stable-header session authority is not retained. Deleting the backing chat, even
+before the first tool call, ends the session, its grants and its proposals; the client's next call
+finds no session. MCP has no provider/key/model editing, task submission, inference, paid traffic or
+SIWC identity authority.
 
 The accepted AgentKit 0.6.0 public resource extension has no `resources/templates/list` hook.
 Concrete URIs remain available, but historical template advertisement is an explicit compatibility

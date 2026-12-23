@@ -98,6 +98,11 @@ export function dispatchedRisk(kind: string, envelope: Record<string, unknown>):
   return commandRisk(content);
 }
 
+/** Only the desktop decision route records a user decision; every tool path decides as policy. */
+export function isUserDecided(proposal: ProposalRecord): boolean {
+  return proposal.decision?.actor === "user";
+}
+
 export function authorizeNativeProposal(proposal: ProposalRecord, actorScope: string, readOnly = false): boolean {
   if (readOnly) return false;
   try { return nativeIdentity(proposal).actorScope === actorScope; }

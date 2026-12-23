@@ -14,7 +14,9 @@ interface NativeSessionGrantOptions {
 
 /** Consent is stored by AgentKit; its scope is derived from trusted native proposal identity. */
 export function allowNativeSession(options: NativeSessionGrantOptions, proposal: ProposalRecord): WriteAllowance {
-  if (!options.authorize(proposal)) throw new ValidationError("Proposal is outside the writable native scope");
+  if (!options.authorize(proposal)) throw new ValidationError(proposal.scopeKey.startsWith("mcp:")
+    ? "Session allowance needs the agent session that staged this proposal to be connected, with writes on and still on this design"
+    : "Proposal is outside the writable native scope");
   const actor = nativeIdentity(proposal).actorScope;
   const designId = proposal.envelope.designId;
   if (typeof designId !== "string" || proposal.scopeKey !== nativeScope(actor, designId, proposal.chatId) ||
@@ -59,10 +61,8 @@ export function registerNativeSessionGrantRoutes(router: ModuleRouterHandle, opt
 async function visibleGrants(options: NativeSessionGrantOptions, chatId: string): Promise<WriteAllowance[]> {
   if (!await options.store.conversations.getChat(chatId)) throw new NotFoundError("Chat not found");
   const proposals = await options.store.proposals.listByChat(chatId);
-  return options.policy.list(chatId).filter((grant) => proposals.some((proposal) => {
-    if (!options.authorize(proposal)) return false;
-    const actor = nativeIdentity(proposal).actorScope;
-    return grant.scopeKey === nativeScope(actor, String(proposal.envelope.designId), chatId) &&
-      (grant.actorId === undefined || grant.actorId === actor) && grant.toolName === proposal.toolName && grant.proposalKind === proposal.kind;
-  }));
+  // Withdrawing consent never depends on the authority that giving it needs.
+  return options.policy.list(chatId).filter((grant) => proposals.some((proposal) => grant.scopeKey === proposal.scopeKey &&
+    (grant.actorId === undefined || proposal.scopeKey.startsWith(`${grant.actorId}:chat:`)) &&
+    grant.toolName === proposal.toolName && grant.proposalKind === proposal.kind));
 }

@@ -8,11 +8,12 @@ import {
   ForkChatRequestSchema,
   type RestOperation,
 } from "agentkit/contracts";
-import { assertScopeIdle } from "agentkit/host";
+import { assertScopeIdle, type ProposalRecord } from "agentkit/host";
 import {
   createRestHandler,
   deriveIdempotentTaskId,
   deriveRegenerateTaskId,
+  problemResponse,
 } from "agentkit/transport-http";
 import type { ModuleRouterHandle } from "../../../core/contracts/modules/backend-module";
 import { isFeatureEnabled } from "../../../core/contracts/feature-flags/backend";
@@ -23,7 +24,12 @@ import type { NativeContextStore } from "./agentkit/native-context-store";
 import type { PromptService } from "./prompt-service";
 import type { TasksSDK } from "../../../sdks/tasks";
 import type { NativeMcpActors } from "./agentkit/native-mcp-actors";
-import { authorizeNativeProposal } from "./agentkit/native-identity";
+import {
+  authorizeNativeProposal,
+  isUserDecided,
+  nativeIdentity,
+} from "./agentkit/native-identity";
+import { nativeScope } from "./agentkit/native-stage";
 import { json, readInput, safeRoute } from "./agentkit-http-input";
 import { registerNativeSessionGrantRoutes } from "./agentkit/native-session-grants";
 import { registerAgentKitPreferenceRoutes } from "./agentkit-preference-routes";
@@ -37,7 +43,10 @@ export interface AgentKitHttpService {
   readOnly: boolean;
   actors: NativeMcpActors;
   runMonitor: TasksSDK;
-  mcp: { fetch(request: Request): Promise<Response> };
+  mcp: {
+    fetch(request: Request): Promise<Response>;
+    closeChat(chatId: string): Promise<void>;
+  };
 }
 
 // New framework routes require explicit review before they become desktop capabilities.
@@ -69,7 +78,7 @@ export function registerAgentKitRoutes(
   router: ModuleRouterHandle,
   service: AgentKitHttpService,
 ): void {
-  registerGenericRoutes(router, genericHandler(service));
+  registerGenericRoutes(router, service, genericHandler(service));
   registerMonitorRoutes(router, service);
   registerTurnRoutes(router, service);
   registerContextRoutes(router, service);
@@ -98,6 +107,7 @@ function genericHandler(
     conversations: {
       deleteChat: async (id) => {
         await host.conversations.deleteChat(id);
+        await service.mcp.closeChat(id);
         service.contextStore.deleteChatContext(id);
       },
     },
@@ -113,22 +123,11 @@ function genericHandler(
       apply: (input) =>
         host.proposals.apply({
           ...input,
-          authorize: (proposal) => isWritableProposal(service, proposal),
+          authorize: (proposal) => isApplicableProposal(service, proposal),
         }),
     },
     basePath: "/api/modules/assistant",
     authenticate: async () => ({ userId: service.actorScope }),
-    authorize: {
-      async authorize({ resource, action }) {
-        if (resource.kind !== "proposal" || action === "read" || !resource.id)
-          return { allowed: true };
-        const proposal = await host.store.proposals.get(resource.id);
-        return {
-          allowed: proposal === null || isWritableProposal(service, proposal),
-          reason: "Proposal is outside the writable desktop scope",
-        };
-      },
-    },
   });
 }
 
@@ -169,10 +168,7 @@ function registerPresentationRoutes(
         params.getOrThrow("proposalId"),
       );
       if (!proposal) throw new NotFoundError("Proposal not found");
-      if (
-        !authorizeNativeProposal(proposal, service.actorScope) &&
-        !service.actors.canApprove(proposal)
-      )
+      if (!isNativeProposal(service, proposal))
         throw new ValidationError("Proposal is outside desktop scope");
       const outcome = proposal.operationId
         ? await host.store.proposals.getOutcome(proposal.operationId)
@@ -181,6 +177,15 @@ function registerPresentationRoutes(
         proposalId: proposal.id,
         envelope: proposal.envelope,
         outcome,
+        status: proposal.status,
+        reason: proposal.reason ?? proposal.decision?.reason ?? null,
+        baseRevision:
+          proposal.revisionAtCreate === undefined
+            ? null
+            : Number(proposal.revisionAtCreate),
+        currentRevision: await service.contextResolver.designRevision(
+          String(proposal.envelope.designId),
+        ),
       });
     }),
   );
@@ -200,6 +205,7 @@ function registerMcpRoutes(
 
 function registerGenericRoutes(
   router: ModuleRouterHandle,
+  service: AgentKitHttpService,
   handler: ReturnType<typeof createRestHandler>,
 ): void {
   for (const operation of GENERIC_AGENTKIT_OPERATIONS) {
@@ -239,6 +245,18 @@ function registerGenericRoutes(
             );
           }
         }
+        const refusal = await decisionRefusal(
+          service,
+          operation,
+          context.params.get("proposalId"),
+        );
+        if (refusal)
+          return problemResponse({
+            status: 403,
+            code: "forbidden",
+            detail: refusal,
+            instance: new URL(context.req.url).pathname,
+          });
         return handler(context.req);
       }),
     );
@@ -252,9 +270,80 @@ const ApplyInput = Type.Object({
   operationId: Type.String({ minLength: 1, maxLength: 200 }),
 });
 
+function isNativeProposal(
+  service: AgentKitHttpService,
+  proposal: ProposalRecord,
+): boolean {
+  return (
+    authorizeNativeProposal(proposal, service.actorScope) ||
+    isAgentProposal(proposal)
+  );
+}
+
+function isAgentProposal(proposal: ProposalRecord): boolean {
+  try {
+    return nativeIdentity(proposal).actorScope.startsWith("mcp:");
+  } catch {
+    return false;
+  }
+}
+
+/** Why the desktop user may not take this decision now, or null when they may. */
+async function decisionRefusal(
+  service: AgentKitHttpService,
+  operation: RestOperation,
+  proposalId: string | undefined,
+): Promise<string | null> {
+  if (
+    !proposalId ||
+    !["approveProposal", "rejectProposal", "applyProposal"].includes(operation)
+  )
+    return null;
+  const { store } = service.host;
+  const proposal = await store.proposals.get(proposalId);
+  if (!proposal) return null;
+  if (service.readOnly) return "The assistant is read-only";
+  const outside = "Proposal is outside the writable desktop scope";
+  if (!isNativeProposal(service, proposal)) return outside;
+  if (operation === "rejectProposal") return null;
+  if (operation === "applyProposal" && !isApplicableProposal(service, proposal))
+    return isAgentProposal(proposal)
+      ? "Only a proposal the user approved can be applied without its live agent session"
+      : outside;
+  // A claimed proposal only replays its recorded outcome.
+  if (proposal.operationId) return null;
+  if (!(await store.conversations.getChat(proposal.chatId)))
+    return "The chat this proposal belongs to was deleted";
+  // Approved proposals cannot be rejected any more, so apply has to settle the rest as failed.
+  if (operation === "applyProposal") return null;
+  const designId = String(proposal.envelope.designId);
+  if (
+    proposal.scopeKey !==
+    nativeScope(nativeIdentity(proposal).actorScope, designId, proposal.chatId)
+  )
+    return outside;
+  if (
+    proposal.kind !== "designer_create_design" &&
+    (await service.contextResolver.designRevision(designId)) === null
+  )
+    return "The design this proposal changes no longer exists";
+  return null;
+}
+
+/** The user's own decision outlives the agent's session, its settings and the chat's current design. */
+function isApplicableProposal(
+  service: AgentKitHttpService,
+  proposal: ProposalRecord,
+): boolean {
+  return isUserDecided(proposal)
+    ? !service.readOnly
+    : isWritableProposal(service, proposal);
+}
+
+/** The authority of the agent (or in-app chat) behind a proposal, not of the user deciding it. */
 function isWritableProposal(
   service: AgentKitHttpService,
-  proposal: Parameters<typeof authorizeNativeProposal>[0],
+  proposal: ProposalRecord,
 ): boolean {
   if (
     service.readOnly ||

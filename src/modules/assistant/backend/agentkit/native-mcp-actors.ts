@@ -50,6 +50,14 @@ export class NativeMcpActors {
     return chatId ?? null;
   }
 
+  /** Also drops an admitted chat whose session has not registered an actor yet. */
+  closeChat(chatId: string): string[] {
+    const scopes = this.sessions().filter((session) => session.chatId === chatId).map((session) => session.actorScope);
+    for (const scope of scopes) this.actors.delete(scope);
+    this.sessionChats.delete(chatId);
+    return scopes;
+  }
+
   clear(): void { this.actors.clear(); this.sessionChats.clear(); }
   sessions(): Array<{ actorScope: string; chatId: string }> {
     return [...this.actors].map(([actorScope, actor]) => ({ actorScope, chatId: actor.chatId }));

@@ -27,8 +27,11 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
   let handler: McpServerHandler | undefined;
   let retiring: McpServerHandler | undefined;
   let key: string | undefined;
+  let bearer: string | undefined;
   let closed = false;
   let refresh: Promise<void> = Promise.resolve();
+  // The framework mints the session id after it resolves the scope; the request's headers link the two.
+  const openedChats = new WeakMap<Headers, string>();
   const dispose = async () => {
     retiring ??= handler;
     handler = undefined;
@@ -37,6 +40,8 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
     await retiring?.dispose();
     retiring = undefined;
   };
+  const endSession = (sessionId: string) => handler?.fetch(new Request("http://127.0.0.1/mcp", { method: "DELETE",
+    headers: { host: "127.0.0.1", authorization: `Bearer ${bearer}`, "mcp-session-id": sessionId } }));
   return {
     async fetch(request: Request): Promise<Response> {
       if (closed) return unavailable("OpenPCB MCP server is closed.");
@@ -48,14 +53,29 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
         if (nextKey === key || closed) return;
         await dispose();
         if (closed) return;
-        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings);
+        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings, openedChats);
+        bearer = token;
         key = nextKey;
       });
       await refresh;
       if (closed) return unavailable("OpenPCB MCP server is closed.");
       if (!settings.mcpEnabled) return unavailable("OpenPCB's MCP server is disabled. Enable it in Settings → Assistant → MCP.");
       if (!token) return unavailable("MCP server has no token configured (OPENPCB_MCP_TOKEN is unset). Restart OpenPCB.");
-      return handler!.fetch(request);
+      const response = await handler!.fetch(request);
+      const chatId = openedChats.get(request.headers);
+      const sessionId = response.headers.get("mcp-session-id");
+      if (chatId && sessionId) {
+        // Registered from the start, so that closing the chat also finds a session that has not used a tool yet.
+        try { options.actors.register(sessionId, chatId); }
+        catch { await endSession(sessionId); }
+      }
+      return response;
+    },
+    /** Authority ends before the first await; ending the session makes the client's next call a 404. */
+    async closeChat(chatId: string): Promise<void> {
+      const scopes = options.actors.closeChat(chatId);
+      for (const grant of options.host.policy.list(chatId)) options.host.policy.revoke(chatId, grant.key);
+      for (const scope of scopes) await endSession(scope.slice("mcp:".length));
     },
     async close(): Promise<void> {
       closed = true;
@@ -76,7 +96,8 @@ function revokeEndpointActors(options: NativeMcpEndpointOptions): void {
   options.actors.clear();
 }
 
-function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: ReturnType<NativeMcpEndpointOptions["getSettings"]>): McpServerHandler {
+function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: ReturnType<NativeMcpEndpointOptions["getSettings"]>,
+  openedChats: WeakMap<Headers, string>): McpServerHandler {
   const writesEnabled = settings.mcpAllowWrites && !options.readOnly;
   const guard: ToolGuard = {
     isVisible: ({ tool }) => tool.effect === "read" || writesEnabled,
@@ -109,6 +130,7 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
       const display = headers.get("x-openpcb-mcp-client")?.slice(0, 120) || "External client";
       const chat = await options.host.store.conversations.createChat({ title: `MCP · ${display}`, metadata: { source: "mcp-server" } });
       options.actors.admitSessionChat(chat.id);
+      openedChats.set(headers, chat.id);
       return { chatId: chat.id, principal: "openpcb-mcp" };
     },
   });

@@ -69,8 +69,9 @@ Boot uses manual recovery. Queued work becomes interrupted; crashed running work
 lease to expire. A serialized 10-second app lifecycle sweep calls the framework's manual recovery
 method so a lease that was fresh at boot is eventually interrupted. It never redispatches inference
 or reapplies domain writes. Proposal reconciliation runs only at boot and asks the native receipt
-adapter what already landed. Credential migration may separately persist verified vault references;
-it does not invoke a model. Resume requires explicit intent.
+adapter what already landed. A proposal that was approved but never claimed stays approved: only the
+user's apply runs it, against the revision check of that moment. Credential migration may separately
+persist verified vault references; it does not invoke a model. Resume requires explicit intent.
 
 Shutdown aborts pending admission, stops claiming, cancels running execution, waits for execution and
 recovery to settle, disposes contributors, and closes the native handle. Repeated close is

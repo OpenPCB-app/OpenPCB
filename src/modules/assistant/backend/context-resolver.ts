@@ -197,6 +197,11 @@ export class ContextResolver {
     });
   }
 
+  async designRevision(designId: string): Promise<number | null> {
+    const design = await this.getDesignerSdk()?.getDesign(designId);
+    return design?.head.revision ?? null;
+  }
+
   /**
    * Verify all bindings still resolve. Mark missing bindings as 'missing'.
    */

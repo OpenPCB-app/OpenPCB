@@ -284,10 +284,14 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     expect((await snapshot(other)).parts).toHaveLength(0);
     const proposal = (await store.proposals.get(proposalId))!;
     const foreign = { ...proposal, envelope: { ...proposal.envelope, nativeIdentity: { ...nativeIdentity(proposal), actorScope: `mcp:${crypto.randomUUID()}` } } };
-    expect(await applier.apply({ proposal: foreign, operationId: "foreign" })).toMatchObject({ status: "failed", appliedOps: 0 });
+    const operationId = `native:${proposalId}`;
+    expect(await applier.apply({ proposal: foreign, operationId })).toMatchObject({ status: "failed", appliedOps: 0,
+      failedOps: [{ error: "OPERATION_IDENTITY_CONFLICT" }] });
     settings.mcpAllowWrites = false;
     expect(actors.canApprove(proposal)).toBe(false);
-    expect(await applier.apply({ proposal, operationId: "revoked" })).toMatchObject({ status: "failed", appliedOps: 0 });
+    const policyDecided = { ...proposal, decision: { actor: "policy" as const, policyId: "test", decidedAt: proposal.createdAt } };
+    expect(await applier.apply({ proposal: policyDecided, operationId })).toMatchObject({ status: "failed", appliedOps: 0,
+      failedOps: [{ error: "MCP_ACTOR_DENIED" }] });
     expect((await snapshot()).parts).toHaveLength(2);
   });
 
