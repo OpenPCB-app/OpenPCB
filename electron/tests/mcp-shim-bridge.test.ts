@@ -448,6 +448,7 @@ describe("design safety", () => {
     const second = await restarted;
     expect(result.isError).toBe(true);
     expect(result.text).toContain("may or may not have been applied");
+    expect(result.text).toContain("the same action_id does not prevent a second change");
     await client.toolNames();
     expect(app.calls).toHaveLength(1);
     expect(second.calls).toHaveLength(0);

@@ -82,7 +82,7 @@ interface RequestOptions {
 }
 
 const INTERRUPTED_CALL =
-  "The connection to OpenPCB broke during this call. It may or may not have been applied, and it was not sent again. Read the design before you repeat it.";
+  "The connection to OpenPCB broke during this call. It may or may not have been applied, and it was not sent again. Read the design before you repeat it: if OpenPCB restarted, the same action_id does not prevent a second change.";
 const SESSION_RESET =
   "The OpenPCB session was reset, and with it the choice of design. Choose the design again with designer_use_design, or pass designId.";
 
