@@ -7,9 +7,9 @@
  * is a weighted integer (path length + a small fixed penalty per bend, so it
  * prefers fewer corners), with a deterministic tie-break in the frontier.
  *
- * Pin-escape is handled by the caller: it omits the obstacle rectangles of the
- * two parts that own the endpoints, so an endpoint is never trapped inside its
- * own (inflated) body.
+ * The caller chooses the obstacle rectangles so that neither endpoint lies
+ * strictly inside one (touching an edge is allowed), and escalates to fewer
+ * obstacles when no route exists — see `routeWireAvoidingNets`.
  */
 
 import { simplifyCollinearPath, type Point } from "./manhattan";
@@ -53,13 +53,48 @@ function segmentHitsRect(a: Point, b: Point, rect: Rect): boolean {
   return false;
 }
 
-function pathHitsAny(path: Point[], rects: Rect[]): boolean {
+/** An axis-aligned segment a route may cross but never run along. */
+export interface OverlapWall {
+  a: Point;
+  b: Point;
+}
+
+/** Do two orthogonal segments share more than a single point? */
+function segmentsOverlap(a: Point, b: Point, wall: OverlapWall): boolean {
+  const { a: c, b: d } = wall;
+  if (a.y === b.y && c.y === d.y && a.y === c.y) {
+    return (
+      Math.max(Math.min(a.x, b.x), Math.min(c.x, d.x)) <
+      Math.min(Math.max(a.x, b.x), Math.max(c.x, d.x))
+    );
+  }
+  if (a.x === b.x && c.x === d.x && a.x === c.x) {
+    return (
+      Math.max(Math.min(a.y, b.y), Math.min(c.y, d.y)) <
+      Math.min(Math.max(a.y, b.y), Math.max(c.y, d.y))
+    );
+  }
+  return false;
+}
+
+function segmentBlocked(
+  a: Point,
+  b: Point,
+  rects: Rect[],
+  walls: OverlapWall[],
+): boolean {
+  for (const rect of rects) if (segmentHitsRect(a, b, rect)) return true;
+  for (const wall of walls) if (segmentsOverlap(a, b, wall)) return true;
+  return false;
+}
+
+function pathBlocked(
+  path: Point[],
+  rects: Rect[],
+  walls: OverlapWall[],
+): boolean {
   for (let i = 1; i < path.length; i += 1) {
-    const a = path[i - 1]!;
-    const b = path[i]!;
-    for (const rect of rects) {
-      if (segmentHitsRect(a, b, rect)) return true;
-    }
+    if (segmentBlocked(path[i - 1]!, path[i]!, rects, walls)) return true;
   }
   return false;
 }
@@ -72,6 +107,65 @@ function sortedUnique(values: number[]): number[] {
   return [...new Set(values)].sort((a, b) => a - b);
 }
 
+interface OpenState {
+  ix: number;
+  iy: number;
+  dir: number;
+  g: number;
+  f: number;
+  /** Insertion order — the last tie-break, so the search is deterministic. */
+  seq: number;
+}
+
+/** Lower f, then lower g, then row, then column, then first inserted. */
+function comesBefore(a: OpenState, b: OpenState): boolean {
+  if (a.f !== b.f) return a.f < b.f;
+  if (a.g !== b.g) return a.g < b.g;
+  if (a.iy !== b.iy) return a.iy < b.iy;
+  if (a.ix !== b.ix) return a.ix < b.ix;
+  return a.seq < b.seq;
+}
+
+/** Binary min-heap frontier: an unroutable target makes the search visit the
+ *  whole lattice, on every pointer move of a live preview. */
+class Frontier {
+  private readonly items: OpenState[] = [];
+
+  push(item: OpenState): void {
+    const { items } = this;
+    items.push(item);
+    let index = items.length - 1;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (!comesBefore(items[index]!, items[parent]!)) break;
+      [items[index], items[parent]] = [items[parent]!, items[index]!];
+      index = parent;
+    }
+  }
+
+  pop(): OpenState | undefined {
+    const { items } = this;
+    const top = items[0];
+    const last = items.pop();
+    if (top === undefined || last === undefined || items.length === 0)
+      return top;
+    items[0] = last;
+    let index = 0;
+    for (;;) {
+      const left = 2 * index + 1;
+      const right = left + 1;
+      let best = index;
+      if (left < items.length && comesBefore(items[left]!, items[best]!))
+        best = left;
+      if (right < items.length && comesBefore(items[right]!, items[best]!))
+        best = right;
+      if (best === index) return top;
+      [items[index], items[best]] = [items[best]!, items[index]!];
+      index = best;
+    }
+  }
+}
+
 /**
  * A* over the Hanan (escape-point) lattice: candidate lines are the endpoint
  * coordinates plus every obstacle edge. This lattice provably contains an
@@ -82,17 +176,29 @@ function hananRoute(
   source: Point,
   target: Point,
   rects: Rect[],
+  walls: OverlapWall[],
+  wallPitchNm: number,
+  bounds: Rect | undefined,
 ): Point[] | null {
+  // A wall is walked beside, one pitch off, never along.
+  const wallXs = walls.flatMap(({ a, b }) =>
+    a.x === b.x ? [a.x - wallPitchNm, a.x + wallPitchNm] : [],
+  );
+  const wallYs = walls.flatMap(({ a, b }) =>
+    a.y === b.y ? [a.y - wallPitchNm, a.y + wallPitchNm] : [],
+  );
   const xs = sortedUnique([
     source.x,
     target.x,
     ...rects.flatMap((r) => [r.minX, r.maxX]),
-  ]);
+    ...wallXs,
+  ]).filter((x) => !bounds || (x >= bounds.minX && x <= bounds.maxX));
   const ys = sortedUnique([
     source.y,
     target.y,
     ...rects.flatMap((r) => [r.minY, r.maxY]),
-  ]);
+    ...wallYs,
+  ]).filter((y) => !bounds || (y >= bounds.minY && y <= bounds.maxY));
   if (xs.length > MAX_LATTICE_LINES || ys.length > MAX_LATTICE_LINES)
     return null;
 
@@ -111,40 +217,24 @@ function hananRoute(
   const heuristic = (ix: number, iy: number) =>
     Math.abs(xs[ix]! - target.x) + Math.abs(ys[iy]! - target.y);
 
-  interface Open {
-    ix: number;
-    iy: number;
-    dir: number;
-    g: number;
-    f: number;
-  }
   const startState = stateKey(nodeId(startIx, startIy), 0);
   const gScore = new Map<number, number>([[startState, 0]]);
   const cameFrom = new Map<number, { state: number; ix: number; iy: number }>();
-  // Small graphs → array frontier with linear extract-min is fine and stable.
-  const open: Open[] = [
-    { ix: startIx, iy: startIy, dir: 0, g: 0, f: heuristic(startIx, startIy) },
-  ];
+  const open = new Frontier();
+  let seq = 0;
+  open.push({
+    ix: startIx,
+    iy: startIy,
+    dir: 0,
+    g: 0,
+    f: heuristic(startIx, startIy),
+    seq: seq++,
+  });
   let expansions = 0;
   const MAX_EXPANSIONS = 120_000;
 
-  while (open.length > 0) {
+  for (let cur = open.pop(); cur !== undefined; cur = open.pop()) {
     if (expansions++ > MAX_EXPANSIONS) return null;
-    let bestIdx = 0;
-    for (let i = 1; i < open.length; i += 1) {
-      const o = open[i]!;
-      const best = open[bestIdx]!;
-      // Deterministic tie-break: lower f, then lower g, then row, then col.
-      if (
-        o.f < best.f ||
-        (o.f === best.f && o.g < best.g) ||
-        (o.f === best.f && o.g === best.g && o.iy < best.iy) ||
-        (o.f === best.f && o.g === best.g && o.iy === best.iy && o.ix < best.ix)
-      ) {
-        bestIdx = i;
-      }
-    }
-    const cur = open.splice(bestIdx, 1)[0]!;
     const curState = stateKey(nodeId(cur.ix, cur.iy), cur.dir);
     if (cur.ix === goalIx && cur.iy === goalIy) {
       // Reconstruct.
@@ -176,14 +266,7 @@ function hananRoute(
     const from: Point = { x: xs[cur.ix]!, y: ys[cur.iy]! };
     for (const nb of neighbors) {
       const to: Point = { x: xs[nb.ix]!, y: ys[nb.iy]! };
-      let blocked = false;
-      for (const rect of rects) {
-        if (segmentHitsRect(from, to, rect)) {
-          blocked = true;
-          break;
-        }
-      }
-      if (blocked) continue;
+      if (segmentBlocked(from, to, rects, walls)) continue;
       const stepLen = Math.abs(to.x - from.x) + Math.abs(to.y - from.y);
       const bend = cur.dir !== 0 && cur.dir !== nb.dir ? BEND_PENALTY_NM : 0;
       const ng = cur.g + stepLen + bend;
@@ -197,6 +280,7 @@ function hananRoute(
           dir: nb.dir,
           g: ng,
           f: ng + heuristic(nb.ix, nb.iy),
+          seq: seq++,
         });
       }
     }
@@ -209,6 +293,9 @@ export interface SchematicRouteResult {
   /** False when every escalation failed and the returned HV L-bend is a
    *  known-colliding fallback (audit §4.4) — surface it, don't hide it. */
   clean: boolean;
+  /** True when the returned path touches a connection point of a net that
+   *  neither endpoint is on. Committing it would short the nets: refuse it. */
+  joinsForeignNet?: boolean;
 }
 
 /**
@@ -221,15 +308,23 @@ export function routeSchematicWireDetailed(input: {
   source: Point;
   target: Point;
   obstacles: Rect[];
+  /** Segments the route may cross but not run along. */
+  overlapWalls?: OverlapWall[];
+  /** How far beside an overlap wall the route may run. */
+  wallPitchNm?: number;
+  /** Region the route may use. Pass the one `obstacles` was collected in:
+   *  outside it the router would run over things nobody told it about. */
+  bounds?: Rect;
 }): SchematicRouteResult {
   const { source, target, obstacles } = input;
+  const walls = input.overlapWalls ?? [];
   if (source.x === target.x && source.y === target.y) {
     return { points: [source, target], clean: true };
   }
 
   if (source.x === target.x || source.y === target.y) {
     const straight = [source, target];
-    if (!pathHitsAny(straight, obstacles)) {
+    if (!pathBlocked(straight, obstacles, walls)) {
       return { points: straight, clean: true };
     }
   }
@@ -239,16 +334,23 @@ export function routeSchematicWireDetailed(input: {
     { x: target.x, y: source.y },
     target,
   ]);
-  if (!pathHitsAny(hv, obstacles)) return { points: hv, clean: true };
+  if (!pathBlocked(hv, obstacles, walls)) return { points: hv, clean: true };
 
   const vh = simplifyCollinearPath([
     source,
     { x: source.x, y: target.y },
     target,
   ]);
-  if (!pathHitsAny(vh, obstacles)) return { points: vh, clean: true };
+  if (!pathBlocked(vh, obstacles, walls)) return { points: vh, clean: true };
 
-  const routed = hananRoute(source, target, obstacles);
+  const routed = hananRoute(
+    source,
+    target,
+    obstacles,
+    walls,
+    input.wallPitchNm ?? 0,
+    input.bounds,
+  );
   if (routed && routed.length >= 2) return { points: routed, clean: true };
 
   return { points: hv, clean: false };

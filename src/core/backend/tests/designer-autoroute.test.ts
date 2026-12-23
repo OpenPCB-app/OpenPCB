@@ -252,7 +252,7 @@ describe("wire + primitive obstacles", () => {
     expect(path.length).toBeGreaterThan(2);
   });
 
-  test("collectWireObstacles excludes same-net wires, keeps others", () => {
+  test("a same-net wire is no wall, but its far end stays a keepout", () => {
     const base = {
       source: { x: 0, y: 0 },
       target: { x: 20 * MM, y: 0 },
@@ -266,8 +266,13 @@ describe("wire + primitive obstacles", () => {
       collectWireObstacles(
         proj({ wires: [{ ...blocker, sourcePinId: "U1:1" }] }),
         base,
-      ).length,
-    ).toBe(0);
+      ),
+    ).toEqual([
+      inflateRect(
+        { minX: 10 * MM, minY: 10 * MM, maxX: 10 * MM, maxY: 10 * MM },
+        1_270_000,
+      ),
+    ]);
   });
 
   test("deterministic under shuffled mixed obstacles", () => {

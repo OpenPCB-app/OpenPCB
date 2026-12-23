@@ -1452,6 +1452,8 @@ describe("designer commands hardening", () => {
         type: "create_wire",
         sourcePinId: sourceA.id,
         targetPinId: targetB.id,
+        // Drawn by hand: the router would go around part A's second pin.
+        pointsNm: [sourceA.worldPositionNm, targetB.worldPositionNm],
       },
     });
     expect(createWire.ok).toBe(true);

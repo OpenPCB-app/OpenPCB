@@ -1,43 +1,55 @@
 /**
- * Obstacle collection for the schematic auto-router.
+ * Obstacle collection and route planning for the schematic auto-router.
  *
- * Builds the rectangle set the Manhattan A* must avoid when routing a pin→pin
- * wire: other component bodies, existing wires (thin per-segment rects), and
- * power/ground/portal primitives. Endpoints escape their own owners:
- *  - the two parts that own the endpoint pins are excluded (pin-escape),
- *  - a primitive that owns an endpoint is excluded,
- *  - a wire sharing BOTH endpoint pins (the wire being re-routed itself) is
- *    excluded entirely; a wire sharing ONE endpoint pin (same net) is a wall
- *    except at its shared end, so the route can join it at the pin but can
- *    never run collinearly on top of it.
+ * Two kinds of thing are in the way of a wire, and they are not equal:
+ *  - CONNECTION HAZARDS (`connection-hazards.ts`): pins, ports, junctions, wire
+ *    ends and labels. Touching one of another net shorts the nets, so no route
+ *    may ever do it — not even as a fallback.
+ *  - COSMETIC obstacles: component bodies, port symbols, existing wires.
+ *    Crossing one is ugly or hard to read but electrically harmless.
  *
- * Everything is corridor-culled around the source→target bbox so far-away
- * geometry can't bloat the lattice. Deterministic: pure integer-nm, and the
+ * `routeWireAvoidingNets` gives up cosmetic obstacles step by step and never
+ * gives up a hazard. The parts that own the endpoints are obstacles as well:
+ * their body is a wall whose edge passes through the pin tips, so a wire leaves
+ * a pin outwards and cannot run over the part's other pins.
+ *
+ * Everything is culled to a corridor around the source→target bbox so far-away
+ * geometry can't bloat the lattice, and the route may not leave that corridor.
+ * Deterministic: pure integer-nm, and the
  * output Rect order does not affect the router (its A* tie-break is
- * order-independent).
+ * order-independent). Obstacle edges are pushed out to the schematic grid, so
+ * a detour between on-grid pins stays on-grid.
  */
 import type {
   DesignerPin,
   DesignerPrimitive,
   DesignerSchematicProjection,
 } from "../../sdks/designer/types";
+import { SCHEMATIC_GRID_NM } from "../domain/editor-grid";
+import {
+  chebyshevDistance,
+  collectConnectionHazards,
+  pathJoinsForeignNet,
+  type ConnectionHazard,
+} from "./connection-hazards";
 import {
   inflateRect,
   routeSchematicWireDetailed,
+  type OverlapWall,
   type Rect,
   type SchematicRouteResult,
 } from "./schematic-autoroute";
 import type { Point } from "./manhattan";
 
 /** Inflation around each part's pin bounding box. */
-export const WIRE_OBSTACLE_MARGIN_NM = 1_270_000;
+export const WIRE_OBSTACLE_MARGIN_NM = SCHEMATIC_GRID_NM;
 /** Margin around the source→target bbox within which geometry counts. */
 export const WIRE_OBSTACLE_CORRIDOR_NM = 25_000_000;
-/** Inflation around each existing wire segment — small so parallel buses can
- *  pack one grid apart rather than detour wildly. */
-export const WIRE_WIRE_MARGIN_NM = 2_000_000;
+/** Inflation around each existing wire segment — one grid step, so parallel
+ *  wires pack one grid apart and stay on the grid. */
+export const WIRE_WIRE_MARGIN_NM = SCHEMATIC_GRID_NM;
 /** Inflation around each power/ground/portal primitive body. */
-export const PRIMITIVE_OBSTACLE_MARGIN_NM = 1_270_000;
+export const PRIMITIVE_OBSTACLE_MARGIN_NM = SCHEMATIC_GRID_NM;
 
 const PRIMITIVE_PIN_PREFIX = "primitive:";
 
@@ -67,22 +79,49 @@ function primitiveIdFromPinId(pinId: string): string | null {
     : null;
 }
 
+function pinBounds(
+  part: DesignerSchematicProjection["parts"][number],
+): Rect | null {
+  if (part.pins.length === 0) return null;
+  const rect: Rect = {
+    minX: Infinity,
+    minY: Infinity,
+    maxX: -Infinity,
+    maxY: -Infinity,
+  };
+  for (const { worldPositionNm: tip } of part.pins) {
+    rect.minX = Math.min(rect.minX, tip.x);
+    rect.minY = Math.min(rect.minY, tip.y);
+    rect.maxX = Math.max(rect.maxX, tip.x);
+    rect.maxY = Math.max(rect.maxY, tip.y);
+  }
+  return rect;
+}
+
+/** Box through a part's pin tips, one grid step wide each side on an axis where
+ *  all pins are in line (a resistor's body has a width). */
+function partBodyRect(
+  part: DesignerSchematicProjection["parts"][number],
+): Rect | null {
+  const rect = pinBounds(part);
+  if (!rect || part.pins.length < 2) return null;
+  if (rect.minX === rect.maxX) {
+    rect.minX -= SCHEMATIC_GRID_NM;
+    rect.maxX += SCHEMATIC_GRID_NM;
+  }
+  if (rect.minY === rect.maxY) {
+    rect.minY -= SCHEMATIC_GRID_NM;
+    rect.maxY += SCHEMATIC_GRID_NM;
+  }
+  return rect;
+}
+
 /** Approx body half-extent + clearance inflated around a part's pin bbox. */
 export function partObstacleRect(
   part: DesignerSchematicProjection["parts"][number],
 ): Rect | null {
-  if (part.pins.length === 0) return null;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const pin of part.pins) {
-    minX = Math.min(minX, pin.worldPositionNm.x);
-    minY = Math.min(minY, pin.worldPositionNm.y);
-    maxX = Math.max(maxX, pin.worldPositionNm.x);
-    maxY = Math.max(maxY, pin.worldPositionNm.y);
-  }
-  return inflateRect({ minX, minY, maxX, maxY }, WIRE_OBSTACLE_MARGIN_NM);
+  const rect = pinBounds(part);
+  return rect && inflateRect(rect, WIRE_OBSTACLE_MARGIN_NM);
 }
 
 function rotatePointNm(x: number, y: number, deg: number): Point {
@@ -93,8 +132,9 @@ function rotatePointNm(x: number, y: number, deg: number): Point {
   return { x, y };
 }
 
-/** Rotated, translated, inflated obstacle box for a primitive body. */
-function primitiveObstacleRect(prim: DesignerPrimitive): Rect {
+/** Rotated, translated body box of a primitive. Its connection point lies on
+ *  the box edge. */
+function primitiveBodyRect(prim: DesignerPrimitive): Rect {
   const b = PRIMITIVE_BOUNDS_NM[prim.kind];
   const corners = [
     rotatePointNm(b.minX, b.minY, prim.rotationDeg),
@@ -102,34 +142,12 @@ function primitiveObstacleRect(prim: DesignerPrimitive): Rect {
     rotatePointNm(b.minX, b.maxY, prim.rotationDeg),
     rotatePointNm(b.maxX, b.maxY, prim.rotationDeg),
   ];
-  const rect: Rect = {
+  return {
     minX: Math.min(...corners.map((c) => c.x)) + prim.positionNm.x,
     minY: Math.min(...corners.map((c) => c.y)) + prim.positionNm.y,
     maxX: Math.max(...corners.map((c) => c.x)) + prim.positionNm.x,
     maxY: Math.max(...corners.map((c) => c.y)) + prim.positionNm.y,
   };
-  return inflateRect(rect, PRIMITIVE_OBSTACLE_MARGIN_NM);
-}
-
-/** Thin axis-aligned obstacle rect per wire segment. */
-function wireSegmentRects(points: Point[]): Rect[] {
-  const rects: Rect[] = [];
-  for (let i = 1; i < points.length; i += 1) {
-    const a = points[i - 1]!;
-    const b = points[i]!;
-    rects.push(
-      inflateRect(
-        {
-          minX: Math.min(a.x, b.x),
-          minY: Math.min(a.y, b.y),
-          maxX: Math.max(a.x, b.x),
-          maxY: Math.max(a.y, b.y),
-        },
-        WIRE_WIRE_MARGIN_NM,
-      ),
-    );
-  }
-  return rects;
 }
 
 function intersectsCorridor(rect: Rect, corridor: Rect): boolean {
@@ -141,35 +159,56 @@ function intersectsCorridor(rect: Rect, corridor: Rect): boolean {
   );
 }
 
-/**
- * Collect every obstacle rect for routing source→target. `wires` defaults to
- * the projection's wires but can be overridden (e.g. by the arrange pass, which
- * re-routes against in-progress geometry).
- */
-export function collectWireObstacles(
-  projection: DesignerSchematicProjection,
-  opts: {
-    source: Point;
-    target: Point;
-    sourcePinId: string;
-    targetPinId: string;
-    wires?: DesignerSchematicProjection["wires"];
-  },
-): Rect[] {
-  const { source, target, sourcePinId, targetPinId } = opts;
-  const ownerIds = new Set(
-    [pinOwnerPartId(sourcePinId), pinOwnerPartId(targetPinId)].filter(
-      (id): id is string => id !== null,
-    ),
+function strictlyContains(rect: Rect, point: Point): boolean {
+  return (
+    rect.minX < point.x &&
+    point.x < rect.maxX &&
+    rect.minY < point.y &&
+    point.y < rect.maxY
   );
-  const ownerPrimitiveIds = new Set(
-    [
-      primitiveIdFromPinId(sourcePinId),
-      primitiveIdFromPinId(targetPinId),
-    ].filter((id): id is string => id !== null),
-  );
-  const endpointPinIds = new Set([sourcePinId, targetPinId]);
-  const corridor = inflateRect(
+}
+
+/** Push every edge out to the schematic grid, so detours along it stay on it. */
+function snapRectOutward(rect: Rect): Rect {
+  const down = (v: number) =>
+    Math.floor(v / SCHEMATIC_GRID_NM) * SCHEMATIC_GRID_NM;
+  const up = (v: number) =>
+    Math.ceil(v / SCHEMATIC_GRID_NM) * SCHEMATIC_GRID_NM;
+  return {
+    minX: down(rect.minX),
+    minY: down(rect.minY),
+    maxX: up(rect.maxX),
+    maxY: up(rect.maxY),
+  };
+}
+
+/** The first (roomiest) candidate that leaves both endpoints able to escape. */
+function firstEscapable(
+  candidates: readonly Rect[],
+  source: Point,
+  target: Point,
+): Rect | null {
+  for (const candidate of candidates) {
+    for (const rect of [snapRectOutward(candidate), candidate]) {
+      if (!strictlyContains(rect, source) && !strictlyContains(rect, target))
+        return rect;
+    }
+  }
+  return null;
+}
+
+interface WireRouteOptions {
+  source: Point;
+  target: Point;
+  sourcePinId: string;
+  targetPinId: string;
+  /** Set when `target` is a tap on this wire rather than a pin. */
+  targetWireId?: string;
+  wires?: DesignerSchematicProjection["wires"];
+}
+
+function corridorFor(source: Point, target: Point): Rect {
+  return inflateRect(
     {
       minX: Math.min(source.x, target.x),
       minY: Math.min(source.y, target.y),
@@ -178,62 +217,255 @@ export function collectWireObstacles(
     },
     WIRE_OBSTACLE_CORRIDOR_NM,
   );
+}
 
+/** Component bodies and port symbols. `clearance` keeps wires one step off
+ *  bodies the route has no business with; endpoint owners are always tight. */
+function bodyObstacles(
+  projection: DesignerSchematicProjection,
+  opts: WireRouteOptions,
+  clearance: boolean,
+): Rect[] {
+  const { source, target, sourcePinId, targetPinId } = opts;
+  const corridor = corridorFor(source, target);
+  const ownerParts = new Set([
+    pinOwnerPartId(sourcePinId),
+    pinOwnerPartId(targetPinId),
+  ]);
+  const ownerPrimitives = new Set([
+    primitiveIdFromPinId(sourcePinId),
+    primitiveIdFromPinId(targetPinId),
+  ]);
   const obstacles: Rect[] = [];
-  for (const part of projection.parts) {
-    if (ownerIds.has(part.id)) continue;
-    const rect = partObstacleRect(part);
+  const add = (candidates: Array<Rect | null>) => {
+    const rect = firstEscapable(
+      candidates.filter((r): r is Rect => r !== null),
+      source,
+      target,
+    );
     if (rect && intersectsCorridor(rect, corridor)) obstacles.push(rect);
+  };
+  for (const part of projection.parts) {
+    const roomy = clearance && !ownerParts.has(part.id);
+    add([roomy ? partObstacleRect(part) : null, partBodyRect(part)]);
   }
   for (const prim of projection.primitives) {
     if (prim.kind === "junction") continue;
-    if (ownerPrimitiveIds.has(prim.id)) continue;
-    const rect = primitiveObstacleRect(prim);
-    if (intersectsCorridor(rect, corridor)) obstacles.push(rect);
-  }
-  const wires = opts.wires ?? projection.wires;
-  for (const wire of wires) {
-    const sharesSource = endpointPinIds.has(wire.sourcePinId);
-    const sharesTarget = endpointPinIds.has(wire.targetPinId);
-    // Sharing BOTH endpoint pins = the wire being re-routed itself (duplicate
-    // pin pairs are rejected at create) — fully transparent.
-    if (sharesSource && sharesTarget) continue;
-    const pts = wire.pointsNm;
-    const rects = wireSegmentRects(pts);
-    // Same-net wires must stay reachable AT the shared pin, but their body is
-    // still a wall — treating the whole wire as transparent lets the router
-    // run collinearly ON TOP of it (overlapping duplicate geometry). Skip only
-    // the segment(s) attached to the shared endpoint, plus any segment whose
-    // inflated rect covers the shared point (short pin stubs).
-    const sharedPoints: Point[] = [];
-    if (sharesSource && pts[0]) sharedPoints.push(pts[0]);
-    if (sharesTarget && pts[pts.length - 1])
-      sharedPoints.push(pts[pts.length - 1]!);
-    for (let index = 0; index < rects.length; index += 1) {
-      const rect = rects[index]!;
-      if (sharesSource && index === 0) continue;
-      if (sharesTarget && index === rects.length - 1) continue;
-      if (
-        sharedPoints.some(
-          (p) =>
-            rect.minX <= p.x &&
-            p.x <= rect.maxX &&
-            rect.minY <= p.y &&
-            p.y <= rect.maxY,
-        )
-      ) {
-        continue;
-      }
-      if (intersectsCorridor(rect, corridor)) obstacles.push(rect);
-    }
+    const body = primitiveBodyRect(prim);
+    const roomy = clearance && !ownerPrimitives.has(prim.id);
+    add([
+      roomy ? inflateRect(body, PRIMITIVE_OBSTACLE_MARGIN_NM) : null,
+      body,
+    ]);
   }
   return obstacles;
 }
 
+type WireSegment = OverlapWall & { wireId: string };
+
 /**
- * Auto-route a pin→pin wire avoiding parts, primitives and other wires. Pass an
- * explicit `wires` set to route against in-progress geometry (arrange pass).
- * `clean: false` flags the known-colliding HV fallback (audit §4.4).
+ * Segments of existing wires that a new route must keep off. A wire sharing
+ * BOTH endpoint pins is the wire being re-routed itself and never counts. Of a
+ * wire sharing ONE endpoint pin (same net) the segment at the shared end — and
+ * any that `reaches` the shared point — is free, so the route can leave the pin
+ * but never rides the rest of that wire.
+ */
+function blockingWireSegments(
+  projection: DesignerSchematicProjection,
+  opts: WireRouteOptions,
+  reaches: (segment: OverlapWall, sharedPoint: Point) => boolean,
+): WireSegment[] {
+  const endpointPinIds = new Set([opts.sourcePinId, opts.targetPinId]);
+  const segments: WireSegment[] = [];
+  for (const wire of opts.wires ?? projection.wires) {
+    const sharesSource = endpointPinIds.has(wire.sourcePinId);
+    const sharesTarget = endpointPinIds.has(wire.targetPinId);
+    if (sharesSource && sharesTarget) continue;
+    const pts = wire.pointsNm;
+    const sharedPoints: Point[] = [];
+    if (sharesSource && pts[0]) sharedPoints.push(pts[0]);
+    if (sharesTarget && pts.length > 0) sharedPoints.push(pts.at(-1)!);
+    const lastSegment = pts.length - 1;
+    for (let index = 1; index < pts.length; index += 1) {
+      if (sharesSource && index === 1) continue;
+      if (sharesTarget && index === lastSegment) continue;
+      const segment = {
+        wireId: wire.id,
+        a: pts[index - 1]!,
+        b: pts[index]!,
+      };
+      if (sharedPoints.some((point) => reaches(segment, point))) continue;
+      segments.push(segment);
+    }
+  }
+  return segments;
+}
+
+function wireSegmentRect({ a, b }: OverlapWall): Rect {
+  return inflateRect(
+    {
+      minX: Math.min(a.x, b.x),
+      minY: Math.min(a.y, b.y),
+      maxX: Math.max(a.x, b.x),
+      maxY: Math.max(a.y, b.y),
+    },
+    WIRE_WIRE_MARGIN_NM,
+  );
+}
+
+/**
+ * Square keepout around a connection hazard: a route may pass along its edge,
+ * half a pin pitch away, never through it. Shrunk where an endpoint is closer
+ * than that. Null when an endpoint already touches the hazard — that contact is
+ * where the user put the pin, not something a route can avoid.
+ */
+function hazardKeepout(
+  hazard: ConnectionHazard,
+  source: Point,
+  target: Point,
+  sizeNm: number,
+): Rect | null {
+  const half = Math.min(
+    sizeNm,
+    chebyshevDistance(hazard.point, source),
+    chebyshevDistance(hazard.point, target),
+  );
+  if (half <= hazard.reachNm) return null;
+  const { x, y } = hazard.point;
+  return inflateRect({ minX: x, minY: y, maxX: x, maxY: y }, half);
+}
+
+function hazardKeepouts(
+  hazards: readonly ConnectionHazard[],
+  opts: WireRouteOptions,
+  sizeNm: number,
+): Rect[] {
+  const corridor = corridorFor(opts.source, opts.target);
+  const rects: Rect[] = [];
+  for (const hazard of hazards) {
+    const rect = hazardKeepout(hazard, opts.source, opts.target, sizeNm);
+    if (rect && intersectsCorridor(rect, corridor)) rects.push(rect);
+  }
+  return rects;
+}
+
+/** Drop keepouts another obstacle already covers — they only grow the lattice. */
+function withoutCovered(keepouts: Rect[], obstacles: readonly Rect[]): Rect[] {
+  return keepouts.filter(
+    (keepout) =>
+      !obstacles.some(
+        (rect) =>
+          rect.minX <= keepout.minX &&
+          rect.minY <= keepout.minY &&
+          rect.maxX >= keepout.maxX &&
+          rect.maxY >= keepout.maxY,
+      ),
+  );
+}
+
+/**
+ * Every obstacle rect a first-choice source→target route keeps clear of:
+ * bodies, other wires, and every connection hazard. `wires` defaults to the
+ * projection's wires but can be overridden (e.g. by the arrange pass, which
+ * re-routes against in-progress geometry).
+ */
+export function collectWireObstacles(
+  projection: DesignerSchematicProjection,
+  opts: WireRouteOptions,
+): Rect[] {
+  const { source, target } = opts;
+  const corridor = corridorFor(source, target);
+  const obstacles = bodyObstacles(projection, opts, true);
+  const segments = blockingWireSegments(projection, opts, (segment, point) => {
+    const rect = wireSegmentRect(segment);
+    return (
+      rect.minX <= point.x &&
+      point.x <= rect.maxX &&
+      rect.minY <= point.y &&
+      point.y <= rect.maxY
+    );
+  });
+  for (const segment of segments) {
+    if (segment.wireId === opts.targetWireId) continue;
+    const rect = wireSegmentRect(segment);
+    if (intersectsCorridor(rect, corridor)) obstacles.push(rect);
+  }
+  const hazards = collectConnectionHazards(projection, opts);
+  const keepouts = hazardKeepouts(hazards, opts, SCHEMATIC_GRID_NM);
+  return [...obstacles, ...withoutCovered(keepouts, obstacles)];
+}
+
+/**
+ * Route source→target without ever joining a third net.
+ *
+ *  1. Clear of bodies, wires and every connection point.
+ *  2. Crossing other wires at right angles (ordinary schematic practice), still
+ *     clear of bodies and never running along a wire.
+ *  3. Clear of other nets' connection points only — `clean: false`.
+ *  4. Nothing works: the plain L-bend with `clean: false`, and
+ *     `joinsForeignNet: true` when it would short nets. Never commit that one.
+ */
+export function routeWireAvoidingNets(
+  projection: DesignerSchematicProjection,
+  opts: WireRouteOptions,
+): SchematicRouteResult {
+  const { source, target } = opts;
+  const corridor = corridorFor(source, target);
+  const overlapWalls = blockingWireSegments(
+    projection,
+    opts,
+    () => false,
+  ).filter((segment) => intersectsCorridor(wireSegmentRect(segment), corridor));
+  const first = routeSchematicWireDetailed({
+    source,
+    target,
+    obstacles: collectWireObstacles(projection, opts),
+    // A tapped wire has to be reached, so it is no wall, but not ridden.
+    overlapWalls: overlapWalls.filter(
+      ({ wireId }) => wireId === opts.targetWireId,
+    ),
+    wallPitchNm: SCHEMATIC_GRID_NM,
+    bounds: corridor,
+  });
+  if (first.clean) return first;
+
+  const foreign = collectConnectionHazards(projection, opts).filter(
+    (hazard) => hazard.foreign,
+  );
+  const bodies = bodyObstacles(projection, opts, false);
+  const crossing = routeSchematicWireDetailed({
+    source,
+    target,
+    obstacles: [
+      ...bodies,
+      ...withoutCovered(
+        hazardKeepouts(foreign, opts, SCHEMATIC_GRID_NM),
+        bodies,
+      ),
+    ],
+    overlapWalls,
+    wallPitchNm: SCHEMATIC_GRID_NM,
+    bounds: corridor,
+  });
+  if (crossing.clean) return crossing;
+
+  const lastResort = routeSchematicWireDetailed({
+    source,
+    target,
+    obstacles: hazardKeepouts(foreign, opts, SCHEMATIC_GRID_NM / 2),
+    bounds: corridor,
+  });
+  return {
+    points: lastResort.points,
+    clean: false,
+    joinsForeignNet: pathJoinsForeignNet(lastResort.points, foreign),
+  };
+}
+
+/**
+ * Auto-route a pin→pin wire. Pass an explicit `wires` set to route against
+ * in-progress geometry (arrange pass). See `routeWireAvoidingNets` for what
+ * `clean` and `joinsForeignNet` mean.
  */
 export function autoRouteWirePointsDetailed(
   projection: DesignerSchematicProjection,
@@ -241,16 +473,13 @@ export function autoRouteWirePointsDetailed(
   targetPin: DesignerPin,
   wires?: DesignerSchematicProjection["wires"],
 ): SchematicRouteResult {
-  const source = sourcePin.worldPositionNm;
-  const target = targetPin.worldPositionNm;
-  const obstacles = collectWireObstacles(projection, {
-    source,
-    target,
+  return routeWireAvoidingNets(projection, {
+    source: sourcePin.worldPositionNm,
+    target: targetPin.worldPositionNm,
     sourcePinId: sourcePin.id,
     targetPinId: targetPin.id,
     wires,
   });
-  return routeSchematicWireDetailed({ source, target, obstacles });
 }
 
 /** Points-only convenience wrapper over {@link autoRouteWirePointsDetailed}. */

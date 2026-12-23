@@ -7,6 +7,11 @@
  * freshly-routed geometry). Mutations happen on the passed transaction; the
  * store captures the before/after projection diff as a single undo step.
  *
+ * Arranging redraws a circuit and must never change it. Things that connected
+ * by touching (a pin on a wire, a flag on a pin) get a wire once they are pulled
+ * apart, labels follow the wire or pin they name, and the nets are compared at
+ * the end: any difference throws, which rolls the whole command back.
+ *
  * Power-net classification is duplicated here (small regexes) rather than
  * imported from the assistant module — the designer backend must not depend on
  * assistant internals.
@@ -22,7 +27,19 @@ import {
   recomputePinWorldPositions,
 } from "../commands/place-part";
 import { loadSchematicProjection } from "../projection-read";
+import { deriveNetsAndJunctions } from "../projection-world";
+import {
+  chebyshevDistance,
+  primitivePinIdOf,
+} from "../../../../shared/schematic-routing/connection-hazards";
+import {
+  followLabels,
+  labelAttachments,
+} from "../../../../shared/schematic-routing/label-anchors";
+import { SCHEMATIC_GRID_NM, snapPointNm } from "../../../../shared/domain/editor-grid";
+import { CircuitChangeRefusal, netPartitionChanged } from "../net-merge-guard";
 import { autoRouteWirePointsDetailed } from "../routing/wire-obstacles";
+import { moveLabelsTo } from "../wire-geometry";
 import {
   schematicParts,
   schematicPins,
@@ -168,64 +185,292 @@ export function applyAutoArrange(params: {
     });
   }
 
-  // Slide each flag primitive by its connected pin's delta so per-pin GND/power
-  // flags stay glued to the part they annotate (arrange moves parts, not flags).
-  const primToPin = new Map<string, string>();
-  for (const wire of projection.wires) {
-    const ends = [wire.sourcePinId, wire.targetPinId];
-    const primEnd = ends.find((e) => e.startsWith("primitive:"));
-    const pinEnd = ends.find(
-      (e) => !e.startsWith("primitive:") && !e.startsWith("junction:"),
-    );
-    if (primEnd && pinEnd && !primToPin.has(primEnd))
-      primToPin.set(primEnd, pinEnd);
-  }
-  for (const prim of projection.primitives) {
-    // Junction nodes are wire topology, not per-pin flags — never slide them;
-    // the re-route pass below routes their wires to the junction's position.
-    if (prim.kind === "junction") continue;
-    const pinId = primToPin.get(`primitive:${prim.id}`);
-    if (!pinId) continue;
-    const oldP = oldPinWorld.get(pinId);
-    const newP = newPinWorld.get(pinId);
-    if (!oldP || !newP) continue; // pin did not move
-    const dx = newP.x - oldP.x;
-    const dy = newP.y - oldP.y;
-    if (dx === 0 && dy === 0) continue;
+  const primitiveMoves = planPrimitiveMoves(projection, oldPinWorld, newPinWorld);
+  for (const [primitiveId, point] of primitiveMoves) {
     tx.update(schematicPrimitives)
       .set({
-        positionXNm: prim.positionNm.x + dx,
-        positionYNm: prim.positionNm.y + dy,
+        positionXNm: point.x,
+        positionYNm: point.y,
         updatedAt: timestamp,
       })
-      .where(eq(schematicPrimitives.id, prim.id))
+      .where(eq(schematicPrimitives.id, primitiveId))
       .run();
   }
 
-  // Re-route every wire against the post-move projection. Sequential so each
-  // wire avoids the others' freshly-routed geometry (deterministic by wire id).
   const post = loadSchematicProjection(tx, designId);
   if (!post) return moved;
-  const pinIndex = buildPinIndex(post);
-  const wires = [...post.wires].sort((a, b) => a.id.localeCompare(b.id));
-  const routed = new Map<string, Point[]>();
-  for (const wire of wires) {
-    const src = pinIndex.get(wire.sourcePinId);
-    const tgt = pinIndex.get(wire.targetPinId);
-    if (!src || !tgt) continue;
-    const others = wires
-      .filter((w) => w.id !== wire.id)
-      .map((w) => ({ ...w, pointsNm: routed.get(w.id) ?? w.pointsNm }));
-    const result = autoRouteWirePointsDetailed(post, src, tgt, others);
-    routed.set(wire.id, result.points);
+  const attachments = labelAttachments(projection);
+  const following = new Set(attachments.map(({ labelId }) => labelId));
+  // Wires still lie where they were, so nets derived now would be fiction: the
+  // circuit is the one from before the move. Labels that will follow their wire
+  // are not in the way of it.
+  const scene: DesignerSchematicProjection = {
+    ...post,
+    nets: projection.nets,
+    labels: post.labels.filter((label) => !following.has(label.id)),
+  };
+  const pinIndex = buildPinIndex(scene);
+  const routed = routeAllWires(scene, pinIndex);
+  for (const wire of routed) {
     tx.update(schematicWires)
       .set({
-        pointsJson: JSON.stringify(result.points),
-        routeStatus: result.clean ? null : "colliding",
+        pointsJson: JSON.stringify(wire.pointsNm),
+        routeStatus: wire.routeStatus ?? null,
         updatedAt: timestamp,
       })
       .where(eq(schematicWires.id, wire.id))
       .run();
   }
+
+  const labelMoves = followLabels({
+    attachments,
+    wiresBefore: projection.wires,
+    after: { ...scene, wires: routed },
+  });
+  moveLabelsTo(tx, labelMoves, timestamp);
+  const drawn: DesignerSchematicProjection = {
+    ...scene,
+    wires: routed,
+    labels: post.labels.map((label) => ({
+      ...label,
+      positionNm: labelMoves.get(label.id) ?? label.positionNm,
+    })),
+  };
+  const wires = [...routed];
+  for (const { from, to } of brokenContacts(drawn, pinIndex)) {
+    const result = autoRouteWirePointsDetailed(drawn, from, to, wires);
+    const wire: RoutedWire = {
+      id: crypto.randomUUID(),
+      sourcePinId: from.id,
+      targetPinId: to.id,
+      pointsNm: result.points,
+      ...(result.clean ? {} : { routeStatus: "colliding" as const }),
+    };
+    wires.push(wire);
+    tx.insert(schematicWires)
+      .values({
+        id: wire.id,
+        designId,
+        sourcePinId: wire.sourcePinId,
+        targetPinId: wire.targetPinId,
+        pointsJson: JSON.stringify(wire.pointsNm),
+        routeStatus: wire.routeStatus ?? null,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      })
+      .run();
+  }
+
+  const after = loadSchematicProjection(tx, designId);
+  if (!after || netPartitionChanged(projection.nets, after.nets))
+    throw new CircuitChangeRefusal();
   return moved;
+}
+
+type RoutedWire = DesignerSchematicProjection["wires"][number];
+
+/** Route every wire from scratch, short ones first (they have the least choice);
+ *  each avoids the ones already drawn, and no wire's old path is in the way. */
+function routeAllWires(
+  scene: DesignerSchematicProjection,
+  pinIndex: ReadonlyMap<string, DesignerPin>,
+): RoutedWire[] {
+  const jobs = scene.wires
+    .flatMap((wire) => {
+      const from = pinIndex.get(wire.sourcePinId);
+      const to = pinIndex.get(wire.targetPinId);
+      return from && to
+        ? [{ wire, from, to, length: manhattanBetween(from, to) }]
+        : [];
+    })
+    .sort((a, b) => a.length - b.length || a.wire.id.localeCompare(b.wire.id));
+  const routed: RoutedWire[] = [];
+  for (const { wire, from, to } of jobs) {
+    const result = autoRouteWirePointsDetailed(scene, from, to, routed);
+    const { routeStatus: _stale, ...rest } = wire;
+    routed.push({
+      ...rest,
+      pointsNm: result.points,
+      ...(result.clean ? {} : { routeStatus: "colliding" as const }),
+    });
+  }
+  return routed;
+}
+
+function manhattanBetween(a: DesignerPin, b: DesignerPin): number {
+  return (
+    Math.abs(a.worldPositionNm.x - b.worldPositionNm.x) +
+    Math.abs(a.worldPositionNm.y - b.worldPositionNm.y)
+  );
+}
+
+/**
+ * Pairs to wire up because a net fell apart: its members touched before the
+ * move (pin on pin, pin or flag on a wire) and no longer do.
+ */
+function brokenContacts(
+  /** The new drawing, with `nets` still describing the circuit it must be. */
+  drawn: DesignerSchematicProjection,
+  pinIndex: ReadonlyMap<string, DesignerPin>,
+): Array<{ from: DesignerPin; to: DesignerPin }> {
+  const now = deriveNetsAndJunctions(
+    drawn.parts,
+    drawn.wires,
+    drawn.labels,
+    drawn.primitives,
+  );
+  const endpointsOf = (net: DesignerSchematicProjection["nets"][number]) => [
+    ...net.pinIds,
+    ...net.primitiveIds.map(primitivePinIdOf),
+  ];
+  const netNow = new Map<string, string>();
+  for (const net of now.nets)
+    for (const id of endpointsOf(net)) netNow.set(id, net.id);
+  const pairs: Array<{ from: DesignerPin; to: DesignerPin }> = [];
+  for (const net of drawn.nets) {
+    const pieces = new Map<string, DesignerPin[]>();
+    for (const id of endpointsOf(net)) {
+      const pin = pinIndex.get(id);
+      const piece = netNow.get(id);
+      if (!pin || piece === undefined) continue;
+      pieces.set(piece, [...(pieces.get(piece) ?? []), pin]);
+    }
+    const [first, ...rest] = pieces.values();
+    if (!first) continue;
+    const joined = [...first];
+    for (const piece of rest) {
+      let best: { from: DesignerPin; to: DesignerPin; length: number } | null =
+        null;
+      for (const from of joined)
+        for (const to of piece) {
+          const length = manhattanBetween(from, to);
+          if (length > 0 && (!best || length < best.length))
+            best = { from, to, length };
+        }
+      if (best) pairs.push({ from: best.from, to: best.to });
+      joined.push(...piece);
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Where ports, flags and junction nodes go. A flag wired to a pin, or sitting on
+ * one, keeps its offset from that pin. A junction node has no home of its own:
+ * it goes to the middle of what it joins, off every pin and body.
+ */
+function planPrimitiveMoves(
+  projection: DesignerSchematicProjection,
+  oldPinWorld: ReadonlyMap<string, Point>,
+  newPinWorld: ReadonlyMap<string, Point>,
+): Map<string, Point> {
+  const moves = new Map<string, Point>();
+  const pinAt = (id: string) => newPinWorld.get(id) ?? oldPinWorld.get(id);
+  const neighbours = new Map<string, string[]>();
+  for (const { sourcePinId, targetPinId } of projection.wires) {
+    neighbours.set(sourcePinId, [
+      ...(neighbours.get(sourcePinId) ?? []),
+      targetPinId,
+    ]);
+    neighbours.set(targetPinId, [
+      ...(neighbours.get(targetPinId) ?? []),
+      sourcePinId,
+    ]);
+  }
+  for (const prim of projection.primitives) {
+    if (prim.kind === "junction") continue;
+    const pinId =
+      neighbours
+        .get(primitivePinIdOf(prim.id))
+        ?.find((id) => oldPinWorld.has(id)) ??
+      [...oldPinWorld].find(
+        ([, at]) => at.x === prim.positionNm.x && at.y === prim.positionNm.y,
+      )?.[0];
+    if (!pinId) continue;
+    const from = oldPinWorld.get(pinId);
+    const to = newPinWorld.get(pinId);
+    if (!from || !to || (from.x === to.x && from.y === to.y)) continue;
+    moves.set(prim.id, {
+      x: prim.positionNm.x + to.x - from.x,
+      y: prim.positionNm.y + to.y - from.y,
+    });
+  }
+  if (newPinWorld.size === 0) return moves;
+
+  const primitiveById = new Map(
+    projection.primitives.map((prim) => [primitivePinIdOf(prim.id), prim]),
+  );
+  const pointOf = (id: string): Point | undefined => {
+    const prim = primitiveById.get(id);
+    return prim ? (moves.get(prim.id) ?? prim.positionNm) : pinAt(id);
+  };
+  const taken: Point[] = [
+    ...[...oldPinWorld.keys()].flatMap((id) => pinAt(id) ?? []),
+    ...projection.primitives
+      .filter((prim) => prim.kind !== "junction")
+      .map((prim) => moves.get(prim.id) ?? prim.positionNm),
+  ];
+  const bodies = projection.parts.flatMap((part) => {
+    const tips = part.pins.flatMap((pin) => pinAt(pin.id) ?? []);
+    if (tips.length === 0) return [];
+    const xs = tips.map((tip) => tip.x);
+    const ys = tips.map((tip) => tip.y);
+    return [
+      {
+        minX: Math.min(...xs) - SCHEMATIC_GRID_NM,
+        maxX: Math.max(...xs) + SCHEMATIC_GRID_NM,
+        minY: Math.min(...ys) - SCHEMATIC_GRID_NM,
+        maxY: Math.max(...ys) + SCHEMATIC_GRID_NM,
+      },
+    ];
+  });
+  const isFree = (point: Point) =>
+    taken.every((at) => chebyshevDistance(at, point) >= SCHEMATIC_GRID_NM) &&
+    bodies.every(
+      (box) =>
+        point.x <= box.minX ||
+        point.x >= box.maxX ||
+        point.y <= box.minY ||
+        point.y >= box.maxY,
+    );
+  for (const prim of projection.primitives) {
+    if (prim.kind !== "junction") continue;
+    const ends = (neighbours.get(primitivePinIdOf(prim.id)) ?? []).flatMap(
+      (id) => pointOf(id) ?? [],
+    );
+    if (ends.length === 0) continue;
+    const spot = nearestFree(
+      snapPointNm(
+        { x: median(ends.map((p) => p.x)), y: median(ends.map((p) => p.y)) },
+        SCHEMATIC_GRID_NM,
+      ),
+      isFree,
+    );
+    moves.set(prim.id, spot);
+    taken.push(spot);
+  }
+  return moves;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)]!;
+}
+
+/** Closest free grid point to `wanted`, searched in growing square rings. */
+function nearestFree(wanted: Point, isFree: (point: Point) => boolean): Point {
+  const MAX_RINGS = 40;
+  for (let ring = 0; ring <= MAX_RINGS; ring += 1) {
+    for (let dx = -ring; dx <= ring; dx += 1) {
+      for (let dy = -ring; dy <= ring; dy += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        const point = {
+          x: wanted.x + dx * SCHEMATIC_GRID_NM,
+          y: wanted.y + dy * SCHEMATIC_GRID_NM,
+        };
+        if (isFree(point)) return point;
+      }
+    }
+  }
+  return wanted;
 }

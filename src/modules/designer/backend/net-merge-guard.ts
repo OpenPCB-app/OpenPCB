@@ -88,6 +88,35 @@ export function detectNetMerge(
   return null;
 }
 
+/**
+ * Did the grouping of pins, ports and labels into nets change? Wires do not
+ * count: they are how nets are drawn. Ids may differ between two derivations of
+ * the same circuit, so the groups themselves are compared.
+ */
+export function netPartitionChanged(
+  before: readonly DesignerDerivedNet[],
+  after: readonly DesignerDerivedNet[],
+): boolean {
+  const groups = (nets: readonly DesignerDerivedNet[]) =>
+    new Set(
+      nets
+        .map((net) =>
+          [...net.pinIds, ...net.labelIds, ...net.primitiveIds].sort().join(" "),
+        )
+        .filter((group) => group.length > 0),
+    );
+  const was = groups(before);
+  const is = groups(after);
+  return was.size !== is.size || [...was].some((group) => !is.has(group));
+}
+
+/** Thrown inside the dispatch transaction so that a refusal leaves no trace. */
+export class CircuitChangeRefusal extends Error {
+  constructor() {
+    super("The schematic could not be rearranged without changing a net");
+  }
+}
+
 export class NetMergeRefusal extends Error {
   constructor(readonly nets: NetMergeSummary[]) {
     super("NET_MERGE_REQUIRES_CONFIRM");

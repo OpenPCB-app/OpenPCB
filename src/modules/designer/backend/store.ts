@@ -44,6 +44,7 @@ import { resolveCaptureRuntime } from "./capture";
 import type { DispatchCaptureMeta } from "./capture/types";
 import { executeDesignerCommand } from "./command-executor";
 import {
+  CircuitChangeRefusal,
   detectNetMerge,
   getNetMergePolicy,
   NetMergeRefusal,
@@ -127,6 +128,7 @@ import {
 import {
   conflict,
   inspectLoggedResult,
+  invalidWirePath,
   parseDispatchResultJson,
   replayLoggedResult,
 } from "./results";
@@ -1377,6 +1379,8 @@ export function createDesignerStore(
         return result;
       } catch (error) {
         if (!committed) history.restore(previousHistory);
+        if (error instanceof CircuitChangeRefusal)
+          return invalidWirePath(`${error.message}; nothing was changed`);
         if (error instanceof NetMergeRefusal) {
           return {
             ok: false,

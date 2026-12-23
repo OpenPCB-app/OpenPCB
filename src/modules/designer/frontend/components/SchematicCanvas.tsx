@@ -114,8 +114,8 @@ import {
   pointOnOrthogonalSegment,
   simplifyCollinearPath,
 } from "../../../../shared/schematic-routing/manhattan";
-import { routeSchematicWire } from "../../../../shared/schematic-routing/schematic-autoroute";
-import { collectWireObstacles } from "../../../../shared/schematic-routing/wire-obstacles";
+import { planPinMove } from "../../../../shared/schematic-routing/move-plan";
+import { routeWireAvoidingNets } from "../../../../shared/schematic-routing/wire-obstacles";
 import { computeWireCrossingGaps } from "../../../../shared/schematic-routing/crossing-gaps";
 import {
   dragWireSegment,
@@ -352,13 +352,10 @@ function capturePointerForDrag(event: InteractionEvent): () => void {
 
 /**
  * Commit-parity wire geometry for a move: wires attached to the moved parts/
- * primitives get the exact polyline the backend will persist on drop (≤2
- * points → obstacle-aware router; user waypoints kept verbatim + re-
- * Manhattaned to the moved endpoints). Used both for the live drag preview
- * (per pointer step) and to seed the optimistic overlay at drop — the drop
- * path recomputes from the FINAL delta so it can never lag the render memo.
- * Co-moving wires are excluded from each other's obstacle sets (their stale
- * pre-move paths are phantom walls), matching the backend's move re-route.
+ * primitives get the exact polyline the backend will persist on drop, from the
+ * same `planPinMove`. Used both for the live drag preview (per pointer step) and
+ * to seed the optimistic overlay at drop — the drop path recomputes from the
+ * FINAL delta so it can never lag the render memo.
  */
 function computeDragWireOverrides(
   projection: DesignerSchematicProjection,
@@ -385,52 +382,8 @@ function computeDragWireOverrides(
       y: primitive.positionNm.y + deltaNm.y,
     });
   }
-  if (nextByPinId.size === 0) return overrides;
-  const movedWireIds = new Set(
-    projection.wires
-      .filter(
-        (w) => nextByPinId.has(w.sourcePinId) || nextByPinId.has(w.targetPinId),
-      )
-      .map((w) => w.id),
-  );
-  const staticWires = projection.wires.filter((w) => !movedWireIds.has(w.id));
-  for (const wire of projection.wires) {
-    const movedSource = nextByPinId.get(wire.sourcePinId);
-    const movedTarget = nextByPinId.get(wire.targetPinId);
-    if (!movedSource && !movedTarget) continue;
-    const source = movedSource ?? wire.pointsNm[0];
-    const target = movedTarget ?? wire.pointsNm[wire.pointsNm.length - 1];
-    if (!source || !target) continue;
-    if (wire.pointsNm.length <= 2) {
-      overrides.set(
-        wire.id,
-        simplifyCollinearPath(
-          routeSchematicWire({
-            source,
-            target,
-            obstacles: collectWireObstacles(projection, {
-              source,
-              target,
-              sourcePinId: wire.sourcePinId,
-              targetPinId: wire.targetPinId,
-              wires: staticWires,
-            }),
-          }),
-        ),
-      );
-    } else {
-      overrides.set(
-        wire.id,
-        simplifyCollinearPath(
-          buildManhattanPathThroughAnchors([
-            source,
-            ...wire.pointsNm.slice(1, -1),
-            target,
-          ]),
-        ),
-      );
-    }
-  }
+  for (const [wireId, wire] of planPinMove(projection, nextByPinId).wires)
+    overrides.set(wireId, wire.pointsNm);
   return overrides;
 }
 
@@ -1901,14 +1854,21 @@ export const SchematicCanvas = forwardRef<
       junctionNm: PointNm,
       waypointsNm: PointNm[],
     ) => {
-      const anchors = [sourcePin.worldPositionNm, ...waypointsNm, junctionNm];
-      const pointsNm = buildManhattanPathThroughAnchors(anchors);
+      // As for a pin: without corners of the user's own, the router draws it.
+      const pointsNm =
+        waypointsNm.length > 0
+          ? buildManhattanPathThroughAnchors([
+              sourcePin.worldPositionNm,
+              ...waypointsNm,
+              junctionNm,
+            ])
+          : undefined;
       await actions.dispatchCommand({
         type: "create_wire_junction",
         sourcePinId: sourcePin.id,
         wireId: wire.id,
         targetPointNm: junctionNm,
-        pointsNm,
+        ...(pointsNm ? { pointsNm } : {}),
       });
     },
     [actions],
@@ -3363,9 +3323,11 @@ export const SchematicCanvas = forwardRef<
     if (!sourcePin) {
       return null;
     }
+    const pinHit = hitPin(cursorNm);
+    const wireHit = pinHit ? null : hitWire(cursorNm);
     const target =
-      hitPin(cursorNm)?.worldPositionNm ??
-      hitWire(cursorNm)?.projectedNm ??
+      pinHit?.worldPositionNm ??
+      wireHit?.projectedNm ??
       snapWireWaypointNm(
         cursorNm,
         wireSession.waypointsNm.at(-1) ?? sourcePin.worldPositionNm,
@@ -3378,16 +3340,13 @@ export const SchematicCanvas = forwardRef<
     // that will be committed verbatim.
     const pointsNm =
       wireSession.waypointsNm.length === 0
-        ? routeSchematicWire({
+        ? routeWireAvoidingNets(effectiveProjection, {
             source: sourcePin.worldPositionNm,
             target,
-            obstacles: collectWireObstacles(effectiveProjection, {
-              source: sourcePin.worldPositionNm,
-              target,
-              sourcePinId: sourcePin.id,
-              targetPinId: "preview:cursor",
-            }),
-          })
+            sourcePinId: sourcePin.id,
+            targetPinId: pinHit?.id ?? "preview:cursor",
+            targetWireId: wireHit?.wire.id,
+          }).points
         : buildManhattanPathThroughAnchors([
             sourcePin.worldPositionNm,
             ...wireSession.waypointsNm,

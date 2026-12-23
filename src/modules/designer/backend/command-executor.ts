@@ -43,7 +43,7 @@ import {
   validateWirePath,
 } from "./commands/create-wire";
 import { isFeatureEnabled } from "../../../core/contracts/feature-flags/backend";
-import { autoRouteWirePointsDetailed } from "./routing/wire-obstacles";
+import { routeWireAvoidingNets } from "../../../shared/schematic-routing/wire-obstacles";
 import { applyAutoArrange } from "./layout/arrange-schematic";
 import { executeBatchCommands } from "./commands/batch";
 import { applyRefreshPartFootprint } from "./commands/refresh-footprint";
@@ -824,6 +824,40 @@ export function insertPart(
   }
 }
 
+/**
+ * A new wire: the caller's own path taken as drawn, or — when there is none — a
+ * routed one that keeps clear of every other net. A routed wire that could only
+ * be drawn across another net is refused; nobody asked for that connection.
+ */
+function buildRoutedWire(
+  projection: DesignerSchematicProjection,
+  sourcePin: DesignerPin,
+  targetPin: DesignerPin,
+  path: {
+    pointsNm: Array<{ x: number; y: number }> | undefined;
+    targetWireId?: string;
+  },
+): ReturnType<typeof buildCreateWirePayload> {
+  if (path.pointsNm && path.pointsNm.length > 0)
+    return buildCreateWirePayload(sourcePin, targetPin, path.pointsNm);
+  const routed = routeWireAvoidingNets(projection, {
+    source: sourcePin.worldPositionNm,
+    target: targetPin.worldPositionNm,
+    sourcePinId: sourcePin.id,
+    targetPinId: targetPin.id,
+    targetWireId: path.targetWireId,
+  });
+  if (routed.joinsForeignNet)
+    return {
+      payload: null,
+      invalidReason:
+        "every path here runs over a pin, port or label of another net; move the parts apart or draw the wire by hand",
+    };
+  const built = buildCreateWirePayload(sourcePin, targetPin, routed.points);
+  if (built.payload && !routed.clean) built.payload.routeStatus = "colliding";
+  return built;
+}
+
 export function insertWire(
   tx: DbClient,
   designId: string,
@@ -888,14 +922,7 @@ function updatePartPinsAndConnectedWires(params: {
       .where(eq(schematicPins.id, pin.id))
       .run();
   }
-  updateConnectedWireGeometry({
-    tx,
-    designId,
-    movedPinIds: [...nextByPinId.keys()],
-    nextByPinId,
-    timestamp,
-    projection,
-  });
+  updateConnectedWireGeometry({ tx, nextByPinId, timestamp, projection });
 }
 
 /** `refuse` is the default for every gated command (contract 07 §6). */
@@ -2376,14 +2403,7 @@ export function executeDesignerCommand(
     const synthPinId = primitivePinId(command.primitiveId);
     const nextByPinId = new Map<string, { x: number; y: number }>();
     nextByPinId.set(synthPinId, { ...command.positionNm });
-    updateConnectedWireGeometry({
-      tx,
-      designId,
-      movedPinIds: [synthPinId],
-      nextByPinId,
-      timestamp,
-      projection,
-    });
+    updateConnectedWireGeometry({ tx, nextByPinId, timestamp, projection });
     return okResult(
       bumpRevision(tx, designId, revision, timestamp),
       command.primitiveId,
@@ -2466,22 +2486,11 @@ export function executeDesignerCommand(
     if (duplicate) {
       return invalidWirePath("a wire already connects these two pins");
     }
-    // No explicit geometry (undefined or empty) → obstacle-aware auto-route.
-    const explicitPoints =
-      command.pointsNm && command.pointsNm.length > 0 ? command.pointsNm : null;
-    const routed = explicitPoints
-      ? null
-      : autoRouteWirePointsDetailed(projection, sourcePin, targetPin);
-    const built = buildCreateWirePayload(
-      sourcePin,
-      targetPin,
-      explicitPoints ?? routed?.points,
-    );
+    const built = buildRoutedWire(projection, sourcePin, targetPin, {
+      pointsNm: command.pointsNm,
+    });
     if (!built.payload)
       return invalidWirePath(built.invalidReason ?? "wire path is invalid");
-    if (routed && !routed.clean) {
-      built.payload.routeStatus = "colliding";
-    }
     insertWire(tx, designId, built.payload, timestamp);
     return okResult(
       bumpRevision(tx, designId, revision, timestamp),
@@ -2521,11 +2530,9 @@ export function executeDesignerCommand(
         insertion.insertIndex === 0 ? wireRow.sourcePinId : wireRow.targetPinId;
       const endpointPin = resolvePinAny(tx, designId, endpointPinId);
       if (!endpointPin) return pinNotFound(endpointPinId);
-      const endpointBuild = buildCreateWirePayload(
-        sourcePin,
-        endpointPin,
-        command.pointsNm,
-      );
+      const endpointBuild = buildRoutedWire(projection, sourcePin, endpointPin, {
+        pointsNm: command.pointsNm,
+      });
       if (!endpointBuild.payload)
         return invalidWirePath(
           endpointBuild.invalidReason ?? "wire path is invalid",
@@ -2551,11 +2558,10 @@ export function executeDesignerCommand(
     // Build + validate every payload BEFORE mutating: an invalid result must
     // not leave a half-split wire behind (the dispatch transaction commits
     // even for ok:false results).
-    const branchBuild = buildCreateWirePayload(
-      sourcePin,
-      junctionPin,
-      command.pointsNm,
-    );
+    const branchBuild = buildRoutedWire(projection, sourcePin, junctionPin, {
+      pointsNm: command.pointsNm,
+      targetWireId: wireRow.id,
+    });
     if (!branchBuild.payload)
       return invalidWirePath(
         branchBuild.invalidReason ?? "wire path is invalid",
