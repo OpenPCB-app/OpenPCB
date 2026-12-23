@@ -6,9 +6,6 @@
       "palette": 32,
       "whiteBlack": 4
     },
-    "src/core/frontend/src/components/AppContextMenu.tsx": {
-      "heavyShadow": 1
-    },
     "src/core/frontend/src/screens/HomeScreen.tsx": {
       "whiteBlack": 1,
       "heavyShadow": 1
@@ -42,17 +39,13 @@
       "palette": 4
     },
     "src/modules/assistant/frontend/DesignerChatDock.tsx": {
-      "nativeDialog": 2,
-      "palette": 77,
+      "palette": 65,
       "whiteBlack": 3,
       "heavyShadow": 1
     },
     "src/modules/assistant/frontend/Space.tsx": {
-      "nativeSelect": 1,
-      "nativeDialog": 3,
-      "palette": 214,
-      "whiteBlack": 11,
-      "tinyText": 1,
+      "palette": 80,
+      "whiteBlack": 2,
       "heavyShadow": 3
     },
     "src/modules/assistant/frontend/components/AssistantRunStatusCard.tsx": {
@@ -74,12 +67,8 @@
       "whiteBlack": 2,
       "tinyText": 1
     },
-    "src/modules/assistant/frontend/components/CopilotPlanCard.tsx": {
-      "palette": 63,
-      "whiteBlack": 4
-    },
     "src/modules/assistant/frontend/components/GenericProposalCard.tsx": {
-      "palette": 67,
+      "palette": 62,
       "whiteBlack": 3
     },
     "src/modules/assistant/frontend/components/MentionAutocomplete.tsx": {
@@ -101,7 +90,7 @@
       "nativeSelect": 3
     },
     "src/modules/assistant/frontend/components/PlacementProposalCard.tsx": {
-      "palette": 48,
+      "palette": 46,
       "whiteBlack": 2
     },
     "src/modules/assistant/frontend/components/PromptPresetPicker.tsx": {
@@ -167,14 +156,7 @@
     "src/modules/designer/frontend/components/comments/comment-markdown.tsx": {
       "palette": 7
     },
-    "src/modules/designer/frontend/hooks/use-toast.tsx": {
-      "backdropBlur": 1,
-      "palette": 27,
-      "whiteBlack": 1
-    },
     "src/modules/designer/frontend/pcb/AreaToolOptionsBar.tsx": {
-      "backdropBlur": 1,
-      "heavyShadow": 1,
       "nativeSelect": 2
     },
     "src/modules/designer/frontend/pcb/CornerOpModal.tsx": {
@@ -192,9 +174,8 @@
       "heavyShadow": 1
     },
     "src/modules/designer/frontend/pcb/PcbCanvas.tsx": {
-      "nativeDialog": 1,
-      "backdropBlur": 6,
-      "heavyShadow": 8
+      "backdropBlur": 5,
+      "heavyShadow": 7
     },
     "src/modules/designer/frontend/pcb/PcbDisambiguationPopup.tsx": {
       "heavyShadow": 1
@@ -217,8 +198,7 @@
     },
     "src/modules/designer/frontend/pcb/PcbTopToolbar.tsx": {
       "heavyShadow": 1,
-      "nativeSelect": 1,
-      "nativeDialog": 2
+      "nativeSelect": 1
     },
     "src/modules/designer/frontend/pcb/SketchDimEntry.tsx": {
       "backdropBlur": 1,
@@ -269,8 +249,7 @@
       "palette": 4
     },
     "src/modules/library/frontend/Space.tsx": {
-      "heavyShadow": 1,
-      "nativeDialog": 1
+      "heavyShadow": 1
     },
     "src/modules/library/frontend/components/LibraryPreviewPane.tsx": {
       "tinyText": 1
@@ -285,16 +264,11 @@
       "heavyShadow": 1
     },
     "src/modules/library/frontend/import-wizard/ImportWizardPage.tsx": {
-      "nativeDialog": 1,
       "palette": 48,
       "whiteBlack": 4
     },
     "src/modules/library/frontend/import-wizard/WizardProgressBar.tsx": {
       "palette": 8
-    },
-    "src/modules/library/frontend/import-wizard/components/FootprintPresetPicker.tsx": {
-      "palette": 58,
-      "whiteBlack": 6
     },
     "src/modules/library/frontend/import-wizard/components/WarningsPanel.tsx": {
       "palette": 12
@@ -361,10 +335,6 @@
     },
     "src/modules/library/frontend/three-d/ThreeDComponentPreview.tsx": {
       "palette": 5,
-      "whiteBlack": 1
-    },
-    "src/modules/tasks/frontend/Space.tsx": {
-      "palette": 15,
       "whiteBlack": 1
     },
     "src/shared/frontend/markdown/MarkdownContent.tsx": {

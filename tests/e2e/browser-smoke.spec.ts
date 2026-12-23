@@ -20,7 +20,8 @@ test("boots browser app, loads modules, and opens designer", async ({ page, requ
   await expect(page.getByRole("button", { name: "Library" })).toBeVisible();
 
   await page.getByRole("button", { name: "Designer" }).click();
-  await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible();
+  // The dev server compiles the designer when it is first opened, and this is the first test to do so.
+  await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByRole("tab", { name: "PCB" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "No design open" })).toBeVisible();
   await expect(page.getByText("New design", { exact: true }).last()).toBeVisible();
