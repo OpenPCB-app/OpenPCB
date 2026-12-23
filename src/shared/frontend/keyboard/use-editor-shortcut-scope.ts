@@ -1,16 +1,22 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { useContextMenuStore } from "../context-menu";
 
-const NO_CONTROLS: readonly HTMLElement[] = [];
+/**
+ * Marks toolbars and panels that act on the open canvas. Moving focus into one
+ * keeps the gesture in progress, and clicking one of its buttons hands the
+ * keyboard back to the canvas, so Escape and undo work right after the click.
+ */
+const CANVAS_CONTROLS_SELECTOR = "[data-canvas-controls]";
 
 function ownsFocus(
-  surfaces: readonly HTMLElement[],
+  root: HTMLElement,
   target: EventTarget | null,
   ownerId?: string,
 ): boolean {
-  if (surfaces.some((surface) => surface.contains(target as Node | null)))
-    return true;
-  if (!ownerId || !(target instanceof Element)) return false;
+  if (root.contains(target as Node | null)) return true;
+  if (!(target instanceof Element)) return false;
+  if (target.closest(CANVAS_CONTROLS_SELECTOR)) return true;
+  if (!ownerId) return false;
   return (
     target
       .closest('[role="menu"][data-shortcut-owner]')
@@ -26,27 +32,44 @@ function focusCanvasRoot(root: HTMLElement, event: PointerEvent): void {
   root.focus({ preventScroll: true });
 }
 
+/** The canvas control button a mouse click landed on, if it opens nothing. */
+function clickedControl(event: MouseEvent): Element | null {
+  // detail 0 is a keyboard activation: that user is still in the toolbar.
+  if (event.detail === 0 || !(event.target instanceof Element)) return null;
+  const button = event.target.closest("button");
+  if (!button?.closest(CANVAS_CONTROLS_SELECTOR)) return null;
+  return button.hasAttribute("aria-haspopup") ? null : button;
+}
+
 function subscribeScope(
   root: HTMLElement,
-  controls: readonly HTMLElement[],
   ownerId: string | undefined,
   abandon: () => void,
   releaseHeldKeys: () => void,
 ): () => void {
-  const surfaces = [root, ...controls];
   let active = true;
   const focusCanvas = (event: PointerEvent) => focusCanvasRoot(root, event);
   const focusOut = (event: FocusEvent) => {
-    if (!ownsFocus(surfaces, event.target, ownerId)) return;
+    if (!ownsFocus(root, event.target, ownerId)) return;
     releaseHeldKeys();
     if (event.relatedTarget) {
-      if (!ownsFocus(surfaces, event.relatedTarget, ownerId)) abandon();
+      if (!ownsFocus(root, event.relatedTarget, ownerId)) abandon();
       return;
     }
     // Portal removal restores focus during layout cleanup after a null focusout.
     queueMicrotask(() => {
-      if (active && !ownsFocus(surfaces, document.activeElement, ownerId))
+      if (active && !ownsFocus(root, document.activeElement, ownerId))
         abandon();
+    });
+  };
+  const returnFocus = (event: MouseEvent) => {
+    const button = clickedControl(event);
+    if (!button) return;
+    // After the click handler: a dialog or field it opened keeps the focus.
+    queueMicrotask(() => {
+      const focused = document.activeElement;
+      if (active && (focused === button || focused === document.body))
+        root.focus({ preventScroll: true });
     });
   };
   const visibility = () => {
@@ -54,12 +77,14 @@ function subscribeScope(
   };
   root.addEventListener("pointerdown", focusCanvas, true);
   document.addEventListener("focusout", focusOut);
+  document.addEventListener("click", returnFocus);
   window.addEventListener("blur", abandon);
   document.addEventListener("visibilitychange", visibility);
   return () => {
     active = false;
     root.removeEventListener("pointerdown", focusCanvas, true);
     document.removeEventListener("focusout", focusOut);
+    document.removeEventListener("click", returnFocus);
     window.removeEventListener("blur", abandon);
     document.removeEventListener("visibilitychange", visibility);
   };
@@ -68,19 +93,18 @@ function subscribeScope(
 interface EditorScopeOptions {
   identity?: string | null;
   ownerId?: string;
-  ownedControls?: readonly HTMLElement[];
   onDeactivate(): void;
   releaseHeldKeys?(): void;
 }
 
-/** Owned controls/menus retain gestures but never acquire canvas command permission. */
+/** Canvas controls and menus retain gestures but never acquire canvas command permission. */
 export function useEditorShortcutScope(
   rootRef: RefObject<HTMLElement | null>,
   options: EditorScopeOptions,
 ): void {
   const optionsRef = useRef(options);
   optionsRef.current = options;
-  const { identity, ownerId, ownedControls = NO_CONTROLS } = options;
+  const { identity, ownerId } = options;
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -91,16 +115,10 @@ export function useEditorShortcutScope(
       if (ownerId && menu.ownerId === ownerId) menu.closeMenu();
       optionsRef.current.onDeactivate();
     };
-    const unsubscribe = subscribeScope(
-      root,
-      ownedControls,
-      ownerId,
-      abandon,
-      release,
-    );
+    const unsubscribe = subscribeScope(root, ownerId, abandon, release);
     return () => {
       unsubscribe();
       abandon();
     };
-  }, [rootRef, identity, ownedControls, ownerId]);
+  }, [rootRef, identity, ownerId]);
 }

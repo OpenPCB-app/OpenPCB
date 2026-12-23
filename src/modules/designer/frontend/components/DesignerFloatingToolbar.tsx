@@ -66,7 +66,7 @@ export function SchematicToolbar({
   ercPanelOpen = false,
 }: SchematicToolbarProps): ReactElement {
   return (
-    <Toolbar aria-label="Schematic tools">
+    <Toolbar aria-label="Schematic tools" data-canvas-controls>
       <ToolbarButton
         label="Undo"
         title={`Undo (${formatShortcut("Mod+Z")})`}

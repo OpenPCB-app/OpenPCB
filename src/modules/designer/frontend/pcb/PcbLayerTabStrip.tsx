@@ -70,6 +70,7 @@ export function PcbLayerTabStrip({
     <div
       role="tablist"
       aria-label="PCB layers"
+      data-canvas-controls
       className="flex h-[22px] shrink-0 items-stretch overflow-x-auto border-t border-border bg-surface-panel text-2xs"
       style={{ scrollbarWidth: "none" }}
     >

@@ -352,7 +352,7 @@ export function PcbLayersPanel({
       : null;
 
   return (
-    <div className="flex flex-col">
+    <div data-canvas-controls className="flex flex-col">
       {presetMenu}
       <div className="flex-1 overflow-y-auto">
         {filteredNodes.map((node) => {

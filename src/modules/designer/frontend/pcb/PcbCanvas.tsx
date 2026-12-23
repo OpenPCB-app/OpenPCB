@@ -4492,13 +4492,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     workspace,
   ]);
 
-  const keyboardControls = useMemo(
-    () =>
-      [props.toolbarTarget, props.paramRowTarget].filter(
-        (target): target is HTMLElement => Boolean(target),
-      ),
-    [props.toolbarTarget, props.paramRowTarget],
-  );
   const cancelPointerSession = (): void => {
     setDragSession(null);
     setFreePrimitiveDragSession(null);
@@ -4538,7 +4531,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   useEditorShortcutScope(wrapperRef, {
     ownerId: menuOwnerId,
     identity: props.designId,
-    ownedControls: keyboardControls,
     onDeactivate: () => {
       cancelPointerSession();
       dispatchRoute({ kind: "cancel" });

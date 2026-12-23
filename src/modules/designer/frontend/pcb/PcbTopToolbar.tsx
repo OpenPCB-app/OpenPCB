@@ -696,7 +696,7 @@ export function PcbTopToolbar({
   onToggleKeepoutMode,
 }: PcbTopToolbarProps): ReactElement {
   return (
-    <Toolbar aria-label="PCB tools">
+    <Toolbar aria-label="PCB tools" data-canvas-controls>
       <ToolbarButton
         label="Undo"
         title={`Undo (${formatShortcut("Mod+Z")})`}
@@ -812,6 +812,7 @@ export function PcbParamRow({
 }): ReactElement {
   return (
     <div
+      data-canvas-controls
       className={`flex h-[28px] shrink-0 items-center gap-2.5 border-b border-border bg-surface-panel-head px-2.5 font-mono text-xs text-text-secondary ${className ?? ""}`}
     >
       {children}
