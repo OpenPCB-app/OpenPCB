@@ -440,6 +440,7 @@ export function createDesignerApi(params: {
       designId: string,
       refdes: string,
       patch: BomOverridePatch,
+      partId: string | null,
     ): Promise<{ override: BomOverride; bom: BomProjection | null }> {
       return fetchData<{ override: BomOverride; bom: BomProjection | null }>(
         buildModuleUrl(
@@ -450,7 +451,7 @@ export function createDesignerApi(params: {
         {
           method: "PATCH",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(patch),
+          body: JSON.stringify(partId ? { ...patch, partId } : patch),
         },
       );
     },

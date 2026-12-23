@@ -227,6 +227,10 @@ import {
   usePcbWorkspace,
   type DispatchRejectedError,
 } from "./usePcbWorkspace";
+import type {
+  DesignerWorkspaceActions,
+  LiveProjectionLoader,
+} from "../hooks/useDesignerWorkspace";
 import { isDrcRunActive, useDrcStore } from "./drc/drc-store";
 import { DRC_SEVERITY } from "./drc/drc-colors";
 import {
@@ -301,8 +305,13 @@ import {
 } from "./pcb-visual-state";
 
 import { snapCoordinateMm } from "../../../../shared/domain/editor-grid";
+import { CommandRetainedError } from "../../../../shared/frontend/commands/revision-command-queue";
 import { useGridPreferences } from "../stores/grid-prefs";
+import { useFieldDraft } from "../hooks/use-field-draft";
+import { boardSizeOf } from "./board-size-of";
 import { useGridHotkeys } from "../hooks/use-grid-hotkeys";
+import { usePointerRelease } from "../hooks/use-pointer-release";
+import { useRefreshHold } from "../hooks/use-refresh-hold";
 
 const NM_PER_MM = 1_000_000;
 
@@ -364,6 +373,14 @@ function sketchTargetFor(mode: ToolMode): SketchTarget | null {
   if (mode === "zoneHole") return "zoneHole";
   return null;
 }
+
+/** Commands a tool session submits while it stays open until they are accepted. */
+const DRAWN_COMMANDS: ReadonlySet<DesignerCommand["type"]> = new Set([
+  "pcb_commit_route",
+  "pcb_add_zone",
+  "pcb_add_keepout",
+  "pcb_update_zone",
+]);
 
 /**
  * Shown when Shift+Z is pressed with no cuttable zone selected. One line, same
@@ -440,6 +457,9 @@ interface PcbCanvasProps {
     command: DesignerCommand,
   ) => Promise<DesignerDispatchResult>;
   notifyExternalRevisionBump?: (designId: string, revision: number) => void;
+  registerLiveProjection?: (loader: LiveProjectionLoader | null) => void;
+  registerInteraction?: DesignerWorkspaceActions["registerInteraction"];
+  mayShowRevision?: DesignerWorkspaceActions["mayShowRevision"];
   runHistory?: (
     designId: string,
     sessionId: string,
@@ -458,6 +478,8 @@ interface PcbCanvasProps {
   onFixFootprint?: (partId: string) => void;
   /** Bump to re-fetch the PCB projection after an out-of-canvas command. */
   refreshToken?: number;
+  /** Changes when a retained board size is applied from the queue notice. */
+  boardSizeToken?: number;
   /** Reports the number of selected primitives (for the status bar). */
   onSelectionCountChange?: (count: number) => void;
   commentThreads?: readonly DesignerCommentThread[];
@@ -585,14 +607,55 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     [snap],
   );
 
+  // Hands the typed board size back to the stored one; see `sizeOwner`.
+  const [sizeResets, setSizeResets] = useState(0);
+  const showBoardSize = useRef<
+    (size: { widthMm: number; heightMm: number }) => void
+  >(() => undefined);
+  const { dispatchCommand: submitCommand, runHistory: submitHistory } = props;
+  const dispatchCommand = useCallback(
+    async (command: DesignerCommand): Promise<DesignerDispatchResult> => {
+      const boardSize = boardSizeOf(command);
+      // The user's own change of the shape replaces a typed size, and a refused one is taken back.
+      if (boardSize) showBoardSize.current(boardSize);
+      try {
+        return await submitCommand(command);
+      } catch (error) {
+        if (boardSize) setSizeResets((count) => count + 1);
+        // The refused drawing is retained for review; its session must not submit it twice.
+        if (
+          error instanceof CommandRetainedError &&
+          DRAWN_COMMANDS.has(command.type)
+        ) {
+          dispatchRoute({ kind: "cancel" });
+          dispatchSketch({ kind: "cancel" });
+          dispatchBundle({ kind: "cancel" });
+        }
+        throw error;
+      }
+    },
+    [submitCommand],
+  );
+  const runHistory = useMemo<typeof submitHistory>(
+    () =>
+      submitHistory &&
+      (async (...args) => {
+        const result = await submitHistory(...args);
+        setSizeResets((count) => count + 1);
+        return result;
+      }),
+    [submitHistory],
+  );
   const workspace = usePcbWorkspace({
     backendURL: props.backendURL,
     moduleId: props.moduleId,
     designId: props.designId,
     commandRevision: props.commandRevision,
-    dispatchCommand: props.dispatchCommand,
+    dispatchCommand,
     notifyExternalRevisionBump: props.notifyExternalRevisionBump,
-    runHistory: props.runHistory,
+    mayShowRevision: props.mayShowRevision,
+    registerLiveProjection: props.registerLiveProjection,
+    runHistory,
   });
   const { refresh: refreshPcbProjection } = workspace;
   const lastRefreshToken = useRef(props.refreshToken ?? 0);
@@ -659,14 +722,17 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   const selectionFilterPanelOpen = usePcbViewStore(
     (s) => s.selectionFilterPanelOpen,
   );
-  const [widthText, setWidthText] = useState("100");
-  const [heightText, setHeightText] = useState("80");
   const [dragSession, setDragSession] = useState<DragSession | null>(null);
   const [committedDragOverride, setCommittedDragOverride] =
     useState<ReadonlyMap<string, PcbPointMm> | null>(null);
   useEffect(() => {
     setCommittedDragOverride(null);
     setDragSession(null);
+    setCornerOp(null);
+    setDimOp(null);
+    setCornerPreviewOutline(null);
+    setBoardResizeSession(null);
+    setCommittedOutlineOverride(null);
   }, [props.designId]);
   const [freePrimitiveDragSession, setFreePrimitiveDragSession] =
     useState<FreePrimitiveDragSession | null>(null);
@@ -753,6 +819,15 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       setSketchEntry(null);
     }
   }, [toolMode, sketchState]);
+  // No tool is left to finish or cancel a session that outlives its mode.
+  useEffect(() => {
+    if (toolMode !== "route" && routeState.kind === "routing") {
+      dispatchRoute({ kind: "cancel" });
+    }
+    if (sketchTargetFor(toolMode) === null && sketchState.kind === "drawing") {
+      dispatchSketch({ kind: "cancel" });
+    }
+  }, [toolMode, routeState.kind, sketchState.kind]);
   // Length-Tune tool session (pcb.lengthTuning) + its inline target editor.
   const [tuneState, dispatchTune] = useReducer(
     tuneToolReducer,
@@ -1243,12 +1318,33 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
 
   const viasVisible = areViasVisible(visibleLayers);
 
+  const storedOutline = workspace.projection?.board.outline;
+  // Typed sizes survive a change made elsewhere, not the user's own change of the shape.
+  const sizeOwner = `${props.designId}:${props.boardSizeToken ?? 0}:${sizeResets}`;
+  const [widthDraft, setWidthText, typeWidth, dropTypedWidth] = useFieldDraft(
+    String(roundDimMm(storedOutline?.widthMm ?? 100)),
+    sizeOwner,
+  );
+  const [heightDraft, setHeightText, typeHeight, dropTypedHeight] = useFieldDraft(
+    String(roundDimMm(storedOutline?.heightMm ?? 80)),
+    sizeOwner,
+  );
   useEffect(() => {
-    const board = workspace.projection?.board.outline;
-    if (!board) return;
-    setWidthText(String(roundDimMm(board.widthMm)));
-    setHeightText(String(roundDimMm(board.heightMm)));
-  }, [workspace.projection?.board.outline]);
+    dropTypedWidth();
+    dropTypedHeight();
+  }, [boardDimMode, dropTypedWidth, dropTypedHeight]);
+  showBoardSize.current = (size) => {
+    setWidthText(String(roundDimMm(size.widthMm)));
+    setHeightText(String(roundDimMm(size.heightMm)));
+  };
+  const liveOutline =
+    boardResizeSession?.currentRect ?? committedOutlineOverride;
+  const widthText = liveOutline
+    ? String(roundDimMm(liveOutline.widthMm))
+    : widthDraft;
+  const heightText = liveOutline
+    ? String(roundDimMm(liveOutline.heightMm))
+    : heightDraft;
 
   // Prune stale ids when projection changes (e.g. undo deleted a trace that
   // was part of the current selection).
@@ -2872,7 +2968,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     [workspace],
   );
 
-  const handler = useMemo<InteractionHandler>(() => {
+  const handler = useMemo<
+    InteractionHandler & { onPointerUp(): void }
+  >(() => {
     return {
       onPointerDown(event) {
         if (event.button !== 0) return;
@@ -3597,9 +3695,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             ) {
               return prev;
             }
-            // Live two-way sync with the side panel inputs.
-            setWidthText(String(roundDimMm(next.widthMm)));
-            setHeightText(String(roundDimMm(next.heightMm)));
             return { ...prev, currentRect: next, moved: true };
           });
           return;
@@ -4404,20 +4499,48 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       ),
     [props.toolbarTarget, props.paramRowTarget],
   );
+  const cancelPointerSession = (): void => {
+    setDragSession(null);
+    setFreePrimitiveDragSession(null);
+    setBoardResizeSession(null);
+    setVertexDragSession(null);
+    marquee.cancelMarquee();
+    areaInteractions.cancelDrag();
+    freePrimitiveDragSessionRef.current = null;
+    boardResizeSessionRef.current = null;
+    vertexDragSessionRef.current = null;
+  };
+  const pointerSessionActive = Boolean(
+    dragSession ||
+      freePrimitiveDragSession ||
+      boardResizeSession ||
+      vertexDragSession ||
+      marquee.marqueeSession ||
+      areaInteractions.areaDragOverride,
+  );
+  usePointerRelease(
+    pointerSessionActive,
+    handler.onPointerUp,
+    cancelPointerSession,
+  );
+  useRefreshHold(
+    props.registerInteraction,
+    menuOwnerId,
+    () =>
+      pointerSessionActive ||
+      routeState.kind === "routing" ||
+      sketchState.kind === "drawing" ||
+      tuneState.kind === "tuning" ||
+      bundleState.kind === "bundling" ||
+      cornerOp !== null ||
+      dimOp !== null,
+  );
   useEditorShortcutScope(wrapperRef, {
     ownerId: menuOwnerId,
     identity: props.designId,
     ownedControls: keyboardControls,
     onDeactivate: () => {
-      setDragSession(null);
-      setFreePrimitiveDragSession(null);
-      setBoardResizeSession(null);
-      setVertexDragSession(null);
-      marquee.cancelMarquee();
-      areaInteractions.cancelDrag();
-      freePrimitiveDragSessionRef.current = null;
-      boardResizeSessionRef.current = null;
-      vertexDragSessionRef.current = null;
+      cancelPointerSession();
       dispatchRoute({ kind: "cancel" });
       dispatchSketch({ kind: "cancel" });
       dispatchTune({ kind: "cancel" });
@@ -5022,8 +5145,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           return;
         }
         setSelection(emptyPcbSelection());
-        setDragSession(null);
-        setFreePrimitiveDragSession(null);
+        cancelPointerSession();
         workspace.clearHighlight();
         if (toolMode === "route") {
           setToolMode("select");
@@ -5618,19 +5740,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     <PcbBoardPanel
       workspace={workspace}
       widthText={widthText}
-      setWidthText={setWidthText}
+      setWidthText={typeWidth}
       heightText={heightText}
-      setHeightText={setHeightText}
+      setHeightText={typeHeight}
       widthMm={widthMm}
       heightMm={heightMm}
       valid={valid}
       currentOutline={workspace.projection?.board.outline ?? null}
       outsideCount={outsideCount}
-      onApplyOutline={(outline) =>
+      onApplyOutline={(outline) => {
         void workspace
           .updateBoardOutline(outline)
-          .then(() => cameraControlsRef.current?.fit())
-      }
+          .then(() => cameraControlsRef.current?.fit());
+      }}
       onFitToParts={() =>
         void workspace
           .fitBoardToParts()

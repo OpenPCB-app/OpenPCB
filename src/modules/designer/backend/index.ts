@@ -4,6 +4,7 @@ import { MentionRegistry } from "../../../core/backend/mentions";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { disposeDrcWorker } from "../../../shared/drc/worker/drc-worker-client";
 import { resolveCaptureRuntime } from "./capture";
+import { designEventsFor } from "./design-events";
 import { registerRoutes } from "./routes";
 import { buildDesignerSdk } from "./sdk";
 import { DesignMentionProvider } from "./providers/mention-provider";
@@ -48,6 +49,10 @@ export const definition: ModuleDefinition = {
 
   async registerRoutes(router, ctx) {
     registerRoutes(router, ctx);
+  },
+
+  onDeactivate(ctx) {
+    designEventsFor(ctx.db.db as object).endAll();
   },
 };
 

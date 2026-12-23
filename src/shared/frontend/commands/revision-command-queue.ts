@@ -15,9 +15,12 @@ export interface CommandQueueSnapshot<T> {
 interface Lane<T> extends CommandQueueSnapshot<T> {
   tail: Promise<void>;
   blocked: boolean;
+  closed: boolean;
 }
-export class RevisionConflictError extends Error {}
-/** The user declined a confirmation; nothing was written, so nothing is retained. */
+/** The command was not applied and is kept for review, so its origin must not submit it again. */
+export class CommandRetainedError extends Error {}
+export class RevisionConflictError extends CommandRetainedError {}
+/** Nothing was written and there is nothing to review, so nothing is retained. */
 export class CommandDeclinedError extends Error {}
 
 /** One FIFO per aggregate; only acknowledged writes advance an active lane. */
@@ -44,6 +47,7 @@ export class RevisionCommandQueue<T> {
         retained: [],
         tail: Promise.resolve(),
         blocked: false,
+        closed: false,
       };
       this.lanes.set(id, lane);
     }
@@ -58,12 +62,31 @@ export class RevisionCommandQueue<T> {
       (lane) => lane.pending > 0 || lane.retained.length > 0,
     );
   }
+  /** Resolves once nothing is in flight or queued; never unblocks or drops a retained edit. */
+  async settled(id: string): Promise<void> {
+    const lane = this.lane(id);
+    while (lane.pending > 0) await lane.tail;
+  }
   observe(id: string, revision: number): void {
     const lane = this.lane(id);
+    if (lane.closed) {
+      // The id is in use again, and its revisions start over.
+      lane.closed = false;
+      lane.revision = null;
+    }
     if (!lane.pending && (lane.revision === null || revision > lane.revision)) {
       lane.revision = revision;
       this.emit();
     }
+  }
+  /** The aggregate no longer exists: drop its edits, late ones too, until it is observed again. */
+  close(id: string): void {
+    const lane = this.lane(id);
+    lane.closed = true;
+    lane.retained = [];
+    lane.blocked = false;
+    lane.state = null;
+    this.emit();
   }
   /** Explicit review/discard only; reads and subsequent submissions never unblock a failure. */
   discardRetained(id: string): void {
@@ -147,8 +170,10 @@ export class RevisionCommandQueue<T> {
     const cancelled = lane.blocked && !reviewed;
     const stateBefore = lane.state;
     try {
+      if (lane.closed)
+        throw new CommandDeclinedError("Not sent: the design was deleted.");
       if (cancelled)
-        throw new Error(
+        throw new CommandRetainedError(
           "Not sent: an earlier command needs review. Edit retained.",
         );
       const result = await execute(input, lane.revision, id);
@@ -159,6 +184,10 @@ export class RevisionCommandQueue<T> {
     } catch (error) {
       if (!cancelled && error instanceof CommandDeclinedError) {
         lane.state = stateBefore === "pending" ? null : stateBefore;
+        throw error;
+      }
+      if (lane.closed) {
+        lane.state = null;
         throw error;
       }
       const state = cancelled

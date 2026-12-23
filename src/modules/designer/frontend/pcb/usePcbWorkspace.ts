@@ -22,6 +22,7 @@ import {
 } from "../../../../shared/drc/drc-context";
 import type { EffectiveKeepout } from "../../../../shared/pcb-areas/copper-zones";
 import { createDesignerApi } from "../api";
+import type { LiveProjectionLoader } from "../hooks/useDesignerWorkspace";
 import { dispatchFailureMessage } from "./dispatch-failure";
 
 /** A dispatch failure with the result attached, so a caller can read a `PCB_COPPER_ILLEGAL` verdict. */
@@ -57,6 +58,8 @@ export function usePcbWorkspace(params: {
     command: DesignerCommand,
   ) => Promise<DesignerDispatchResult>;
   notifyExternalRevisionBump?: (designId: string, revision: number) => void;
+  mayShowRevision?: (designId: string, revision: number) => boolean;
+  registerLiveProjection?: (loader: LiveProjectionLoader | null) => void;
   runHistory?: (
     designId: string,
     sessionId: string,
@@ -69,6 +72,8 @@ export function usePcbWorkspace(params: {
     designId,
     dispatchCommand,
     notifyExternalRevisionBump,
+    mayShowRevision,
+    registerLiveProjection,
     runHistory,
   } = params;
   const api = useMemo(
@@ -82,6 +87,8 @@ export function usePcbWorkspace(params: {
   const projection =
     storedProjection?.designId === designId ? storedProjection : null;
   const refreshSequence = useRef(0);
+  /** Set while the projection on screen came from a live refresh. */
+  const liveShown = useRef<{ designId: string; revision: number } | null>(null);
   const historySequence = useRef(0);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -125,8 +132,25 @@ export function usePcbWorkspace(params: {
     return () => setStoreDispatcher(null);
   }, [dispatchCommand, setStoreDispatcher]);
 
+  const hydrateViewFrom = useCallback(
+    (next: DesignerPcbProjection) => {
+      // Hydrate the view store from the fresh projection. The store
+      // diffs against current state to avoid clobbering unflushed local
+      // edits when a remote change arrives mid-debounce.
+      hydrateView({
+        designId: next.designId,
+        viewState: next.board.viewState,
+        activeLayer: next.board.activeLayer,
+        visibleLayers: next.board.visibleLayers,
+      });
+      syncLayerPresetFromVisible();
+    },
+    [hydrateView],
+  );
+
   const refresh = useCallback(async () => {
     if (currentDesign.current !== designId) return;
+    liveShown.current = null;
     if (!designId) {
       setProjection(null);
       return;
@@ -139,19 +163,11 @@ export function usePcbWorkspace(params: {
     try {
       const next = await api.getPcbProjection(designId);
       if (!current()) return;
+      if (next && mayShowRevision?.(designId, next.revision) === false) return;
       setProjection(next);
       if (next) {
         notifyExternalRevisionBump?.(designId, next.revision);
-        // Hydrate the view store from the fresh projection. The store
-        // diffs against current state to avoid clobbering unflushed local
-        // edits when a remote change arrives mid-debounce.
-        hydrateView({
-          designId,
-          viewState: next.board.viewState,
-          activeLayer: next.board.activeLayer,
-          visibleLayers: next.board.visibleLayers,
-        });
-        syncLayerPresetFromVisible();
+        hydrateViewFrom(next);
       }
     } catch (err) {
       if (!current()) return;
@@ -161,7 +177,13 @@ export function usePcbWorkspace(params: {
     } finally {
       if (current()) setLoading(false);
     }
-  }, [api, designId, hydrateView, notifyExternalRevisionBump]);
+  }, [
+    api,
+    designId,
+    hydrateViewFrom,
+    mayShowRevision,
+    notifyExternalRevisionBump,
+  ]);
 
   const refreshHistory = useCallback(async () => {
     if (currentDesign.current !== designId) return;
@@ -187,9 +209,41 @@ export function usePcbWorkspace(params: {
   }, [api, designId]);
 
   useEffect(() => {
+    const shown = liveShown.current;
+    if (
+      shown?.designId === designId &&
+      params.commandRevision != null &&
+      shown.revision >= params.commandRevision
+    )
+      return;
     void refresh();
     void refreshHistory();
-  }, [refresh, refreshHistory, params.commandRevision]);
+  }, [designId, refresh, refreshHistory, params.commandRevision]);
+
+  const loadLiveProjection = useCallback<LiveProjectionLoader>(
+    async (target) => {
+      if (target !== designId) return null;
+      const next = await api.getPcbProjection(target);
+      return {
+        revision: next.revision,
+        commit() {
+          if (currentDesign.current !== target) return;
+          // Supersedes any refresh still in flight, which may be older.
+          refreshSequence.current += 1;
+          liveShown.current = { designId: target, revision: next.revision };
+          setLoading(false);
+          setProjection(next);
+          hydrateViewFrom(next);
+          void refreshHistory();
+        },
+      };
+    },
+    [api, designId, hydrateViewFrom, refreshHistory],
+  );
+  useEffect(() => {
+    registerLiveProjection?.(loadLiveProjection);
+    return () => registerLiveProjection?.(null);
+  }, [loadLiveProjection, registerLiveProjection]);
 
   // Flush any in-flight view-state changes when the design switches or the
   // tab unmounts. Prevents losing the last slider tweak.

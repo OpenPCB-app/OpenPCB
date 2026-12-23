@@ -202,6 +202,8 @@ interface Board3DCanvasProps {
   backendURL?: string | null;
   moduleId: string;
   selectedDesignId: string | null;
+  /** Known design revision; a change refetches behind the board on screen. */
+  revision?: number | null;
   projection?: DesignerPcbProjection | null;
   loadingProjection?: boolean;
   error: string | null;
@@ -608,6 +610,7 @@ export function Board3DCanvas({
   backendURL,
   moduleId,
   selectedDesignId,
+  revision,
   projection,
   loadingProjection = false,
   error,
@@ -699,11 +702,13 @@ export function Board3DCanvas({
     return () => {
       cancelled = true;
     };
-  }, [api, projection, selectedDesignId]);
+  }, [api, projection, revision, selectedDesignId]);
 
   const activeProjection = projection ?? fetchedProjection;
   const activeError = error ?? fetchError;
-  const isLoading = loadingProjection || fetchingProjection;
+  const isLoading =
+    loadingProjection ||
+    (fetchingProjection && fetchedProjection?.designId !== selectedDesignId);
 
   if (activeError) {
     return (

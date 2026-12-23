@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { getSharedSqlite } from "../db/sqlite-client";
+import { designEventsFor, type DesignEvent } from "../../../modules/designer/backend/design-events";
 import { captureNetIdentityBackup, type NetIdentityBackupSnapshot } from "../../../modules/designer/backend/net-identity/backup";
 import { readNetIdentityState, writeNetIdentityState } from "../../../modules/designer/backend/net-identity/state-store";
 import { seqOf } from "../../../modules/designer/backend/net-identity/types";
@@ -9,6 +10,16 @@ import { dispatchOk } from "./helpers/designer-runtime";
 import { rawDesignerRows, request, routesRuntime, status } from "./helpers/net-identity-routes-runtime";
 
 describe("net identity recovery HTTP routes", () => {
+  test("migrate and restore announce the revision they committed; a no-op retry stays silent", async () => {
+    const runtime = await routesRuntime(), seen: DesignEvent[] = [];
+    designEventsFor(runtime.db).subscribe((event) => seen.push(event));
+    const migrated = await status(runtime, "/migrate");
+    await status(runtime, "/migrate");
+    const restored = await status(runtime, "/restore-legacy", { confirmDiscardRevisions: true });
+    expect(seen).toEqual([migrated, restored].map(({ revision }) => ({ type: "design.changed", designId: runtime.designId, revision })));
+    expect(restored.revision).toBeGreaterThan(migrated.revision);
+  });
+
   test("unmigrated GET returns flat status without changing any designer row", async () => {
     const runtime = await routesRuntime(), before = rawDesignerRows();
     expect(await status(runtime)).toMatchObject({ revision: runtime.original.revision,

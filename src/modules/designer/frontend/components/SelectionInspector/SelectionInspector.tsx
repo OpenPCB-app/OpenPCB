@@ -9,6 +9,7 @@ import type {
   LibraryComponentFootprintVariant,
 } from "../../../../../sdks";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
+import { useFieldDraft } from "../../hooks/use-field-draft";
 import { inferComponentClass } from "../../lib/outline-format";
 import { ComponentClassIcon } from "../ComponentClassIcon";
 import { PartInspectorPanel } from "./PartInspectorPanel";
@@ -112,18 +113,16 @@ export function SelectionInspector({
   onCrossProbePcb,
   onChangeFootprint,
 }: SelectionInspectorProps): ReactElement {
-  const [referenceDraft, setReferenceDraft] = useState("");
   const [referenceEditing, setReferenceEditing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const part = selection?.kind === "part" ? selection.part : null;
 
-  useEffect(() => {
-    if (part) {
-      setReferenceDraft(part.reference);
-      setReferenceEditing(false);
-    }
-  }, [part?.id, part?.reference]);
+  const [referenceDraft, setReferenceDraft, typeReference] = useFieldDraft(
+    part?.reference ?? "",
+    part?.id ?? "",
+  );
+  useEffect(() => setReferenceEditing(false), [part?.id]);
 
   useEffect(() => {
     if (referenceEditing) {
@@ -139,6 +138,7 @@ export function SelectionInspector({
       setReferenceEditing(false);
       return;
     }
+    setReferenceDraft(referenceDraft);
     const trimmed = referenceDraft.trim();
     setReferenceEditing(false);
     if (trimmed.length === 0 || trimmed === part.reference) {
@@ -253,7 +253,7 @@ export function SelectionInspector({
           <input
             ref={inputRef}
             value={referenceDraft}
-            onChange={(event) => setReferenceDraft(event.target.value)}
+            onChange={(event) => typeReference(event.target.value)}
             onBlur={() => void commitReference()}
             onKeyDown={(event) => {
               if (event.key === "Enter") {

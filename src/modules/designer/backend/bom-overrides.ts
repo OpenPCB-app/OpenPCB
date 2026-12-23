@@ -38,6 +38,9 @@ export function listBomOverrides(
  * carries it; that part's bound row is updated, else an unbound row under the
  * same reference is adopted (bound), else a new row is written. A reference no
  * schematic part carries (e.g. a PCB-only placement) keeps an unbound row.
+ *
+ * With `expectedPartId` the write goes to that part, whatever its reference is
+ * by now; null when it is gone, because its reference will be used again.
  */
 export function upsertBomOverride(
   db: DbClient,
@@ -45,18 +48,14 @@ export function upsertBomOverride(
   refdes: string,
   patch: BomOverridePatch,
   timestamp: string,
-): BomOverride {
+  expectedPartId?: string,
+): BomOverride | null {
+  const parts = partReferences(db, designId);
+  const expected = parts.find((part) => part.id === expectedPartId);
+  if (expected) refdes = expected.reference;
   const partId =
-    db
-      .select({ id: schematicParts.id })
-      .from(schematicParts)
-      .where(
-        and(
-          eq(schematicParts.designId, designId),
-          eq(schematicParts.reference, refdes),
-        ),
-      )
-      .get()?.id ?? null;
+    (expected ?? parts.find((part) => part.reference === refdes))?.id ?? null;
+  if (expectedPartId && !expected) return null;
   const existing = findOverrideRow(db, designId, partId, refdes);
   const next = {
     id: existing?.id ?? crypto.randomUUID(),
@@ -83,7 +82,10 @@ export function upsertBomOverride(
       patch.currency !== undefined
         ? normalizeString(patch.currency)?.toUpperCase() ?? null
         : existing?.currency ?? null,
-    dnp: patch.dnp !== undefined ? (patch.dnp ? 1 : 0) : existing?.dnp ?? 0,
+    dnp:
+      patch.dnp !== undefined
+        ? Number(patch.dnp)
+        : existing?.dnp ?? Number(partIsDnp(db, designId, partId)),
     assemblySide:
       patch.assemblySide !== undefined ? patch.assemblySide : existing?.assemblySide ?? null,
     notes:
@@ -101,6 +103,26 @@ export function upsertBomOverride(
     db.insert(bomOverrides).values(next).run();
   }
   return toDto(next);
+}
+
+/** A row's `dnp` hides the part's own property, so a part's first row starts from that. */
+function partIsDnp(
+  db: DbClient,
+  designId: string,
+  partId: string | null,
+): boolean {
+  if (!partId) return false;
+  const part = db
+    .select({ properties: schematicParts.propertiesJson })
+    .from(schematicParts)
+    .where(
+      and(eq(schematicParts.designId, designId), eq(schematicParts.id, partId)),
+    )
+    .get();
+  return (
+    (JSON.parse(part?.properties ?? "{}") as { dnp?: unknown } | null)?.dnp ===
+    true
+  );
 }
 
 function partReferences(

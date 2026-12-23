@@ -15,6 +15,8 @@ interface RouteDependencies {
   db: NetIdentityDb;
   logger: Pick<Logger, "warn" | "error">;
   success: (data: unknown) => Response;
+  /** Called after commit when a migration or restore moved the head revision. */
+  onRevision?: (designId: string, revision: number) => void;
 }
 
 function requireDesign(db: NetIdentityDb, designId: string): number {
@@ -58,19 +60,24 @@ function restore(db: NetIdentityDb, designId: string, confirmDiscardRevisions: b
 }
 
 export function registerNetIdentityRoutes(router: ModuleRouterHandle, dependencies: RouteDependencies): void {
-  const { db, logger, success } = dependencies;
+  const { db, logger, success, onRevision } = dependencies;
+  const announce = (designId: string, before: number) => {
+    const revision = requireDesign(db, designId);
+    if (revision !== before) onRevision?.(designId, revision);
+    return success(readStatus(db, designId));
+  };
   const path = "/designs/:designId/net-identity";
   router.get(path, async ({ params }) => success(readStatus(db, params.getOrThrow("designId"))));
   router.post(`${path}/migrate`, async ({ params }) => {
     const designId = params.getOrThrow("designId");
-    requireDesign(db, designId);
+    const before = requireDesign(db, designId);
     retryNetIdentityMigration(db, designId, logger);
-    return success(readStatus(db, designId));
+    return announce(designId, before);
   });
   router.post(`${path}/restore-legacy`, async ({ params, req }) => {
     const designId = params.getOrThrow("designId");
-    requireDesign(db, designId);
+    const before = requireDesign(db, designId);
     restore(db, designId, await restoreConfirmation(req));
-    return success(readStatus(db, designId));
+    return announce(designId, before);
   });
 }

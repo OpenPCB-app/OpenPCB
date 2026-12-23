@@ -47,6 +47,7 @@ export function createDesignOperation(
   moduleDb: ModuleDbClient,
   input: CreateDesignerDesignInput,
   identity: DesignerOperationIdentity,
+  onInserted?: () => void,
 ): DesignerDesignCreationResult {
   const failure: DesignerDesignCreationResult = {
     ok: false, code: "OPERATION_IDENTITY_CONFLICT", commandId: identity.actionId,
@@ -71,6 +72,7 @@ export function createDesignOperation(
       operationId: identity.operationId, identityJson: canonicalJson(identity),
       inputJson: canonicalJson(input), designJson: JSON.stringify(design), createdAt: timestamp,
     }).run();
+    onInserted?.();
     return { ok: true, design };
   });
 }

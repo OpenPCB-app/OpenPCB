@@ -423,6 +423,31 @@ cross-repo parity checks instead of standing up a runtime.
   via `repairToManhattan`, snapping interior anchors to the 1.27 mm schematic grid regardless of
   the user's snap setting; endpoints stay exact pins, and a valid orthogonal path is kept verbatim.
 
+## LIVE CHANGES — edits made outside the open editor
+
+- `backend/design-events.ts` is one bus per database, shared by the routes store and the SDK store.
+  Publish ids only, **after** commit, and never for a failed command or an idempotent replay. A write
+  that moves the head revision without going through the store must publish too (net-identity
+  migrate/restore, KiCad project import). `GET /events` streams it as SSE.
+- Events are hints. A client may miss some, so every (re)connect compares against the design list.
+- `lib/live-refresh.ts` coalesces stream events and assistant receipts into one refresh.
+- **Projection first, revision second.** The command lane's revision is the `baseRevision` of the next
+  edit. `syncDesign` puts the schematic, and the mounted PCB editor's projection
+  (`registerLiveProjection`), on screen before `queue.observe`. Advancing the lane from an event or a
+  receipt makes the server accept an edit planned on geometry the user has not seen.
+- A refresh waits for the lane to settle and never cancels, rebases or drops an edit. An edit that
+  loses the race is retained as a conflict for the user to review.
+- **Never replace geometry under an unfinished interaction.** `syncDesign`, and the editors' own
+  reloads (`mayShowRevision`), wait while a canvas answers yes through `useRefreshHold`. The answer is
+  computed from the canvas' session state, never counted, so ending the session ends the hold. A new
+  drag or tool session that captures geometry must join that predicate, and must end on Escape, blur,
+  tool change and a refused command. A selected tool with nothing started does not hold.
+- Text the user is typing survives a refresh: inline fields use `useFieldDraft`. The design-rules
+  dialog saves on the revision it was opened on, so rules changed elsewhere are reported first.
+- A deleted design's lane is closed (`queue.close`): late edits for it are declined, not retained.
+- The command coordinator records the revisions this tab produced, which is how their echoes are
+  ignored. A dispatch that bypasses it (the design-rules dialog) costs one redundant refresh.
+
 ## UNDO HISTORY SESSIONS
 
 - History is keyed `${designId}:${sessionId}` (`historySessionKey`); `undo`/`redo` only see the stack of the session id they are given, else `HISTORY_EMPTY`.

@@ -30,6 +30,16 @@ import {
 } from "../../../../sdks/designer";
 
 const DESIGNER_SESSION_ID = SCHEMATIC_SESSION;
+const SYNC_ATTEMPTS = 4;
+
+/** A fetched projection that is not on screen until `commit`. */
+export interface LiveProjection {
+  revision: number;
+  commit(): void;
+}
+export type LiveProjectionLoader = (
+  designId: string,
+) => Promise<LiveProjection | null>;
 
 export interface DesignerWorkspaceState {
   commandScope: string;
@@ -98,6 +108,23 @@ export interface DesignerWorkspaceActions {
   undo(): Promise<void>;
   redo(): Promise<void>;
   notifyExternalRevisionBump(designId: string, revision: number): void;
+  /** Background list reload; null when `refreshDesigns` replaced it meanwhile. */
+  syncDesigns(): Promise<DesignerDesignSummary[] | null>;
+  /**
+   * Show at least this revision of the open design, then let edits build on it.
+   * False when an unfinished interaction still needs the geometry on screen.
+   */
+  syncDesign(designId: string, revision: number): Promise<boolean>;
+  /** A mounted editor's answer to "is an interaction unfinished?"; returns the unregister. */
+  registerInteraction(isInteracting: () => boolean): () => void;
+  /** False when showing it would replace geometry an unfinished interaction started on. */
+  mayShowRevision(designId: string, revision: number): boolean;
+  /** A mounted editor whose geometry must be current before edits build on a new revision. */
+  registerLiveProjection(loader: LiveProjectionLoader | null): void;
+  settled(designId: string): Promise<void>;
+  isOwnRevision(designId: string, revision: number): boolean;
+  /** The design is gone, so no edit for it, retained or still to come, can be applied. */
+  releaseDeletedDesign(designId: string): void;
   runHistory(
     designId: string,
     sessionId: string,
@@ -181,6 +208,12 @@ export function useDesignerWorkspace(params: {
     [coordinator],
   );
   const projectionRequest = useRef(0);
+  const designsRequest = useRef(0);
+  const designsLoad = useRef<Promise<void>>(Promise.resolve());
+  /** Revision the schematic was fetched at; own PCB commands advance the lane past it. */
+  const loadedRevision = useRef<number | null>(null);
+  const liveProjection = useRef<LiveProjectionLoader | null>(null);
+  const interactions = useRef(new Set<() => boolean>());
   const historyRequest = useRef(0);
   const [loadingDesigns, setLoadingDesigns] = useState(true);
   const [creatingDesign, setCreatingDesign] = useState(false);
@@ -234,6 +267,7 @@ export function useDesignerWorkspace(params: {
     projectionRequest.current += 1;
     historyRequest.current += 1;
     projectionRef.current = null;
+    loadedRevision.current = null;
     setProjection(null);
     setSelectedDesignId(id);
     setCanUndo(false);
@@ -251,23 +285,55 @@ export function useDesignerWorkspace(params: {
       selectDesign(params.initialDesignId);
   }, [params.initialDesignId, selectDesign]);
 
-  const refreshDesigns = useCallback(async () => {
+  const refreshDesigns = useCallback(() => {
+    designsRequest.current += 1;
     setLoadingDesigns(true);
     setError(null);
-    try {
-      const next = await api.listDesigns();
-      setDesigns(next);
-    } catch (listError) {
-      const message =
-        listError instanceof Error
-          ? listError.message
-          : "Failed to load designs";
-      setError(message);
-      setDesigns([]);
-    } finally {
-      setLoadingDesigns(false);
-    }
+    const load = (async () => {
+      try {
+        const next = await api.listDesigns();
+        setDesigns(next);
+      } catch (listError) {
+        const message =
+          listError instanceof Error
+            ? listError.message
+            : "Failed to load designs";
+        setError(message);
+        setDesigns([]);
+      } finally {
+        setLoadingDesigns(false);
+      }
+    })();
+    designsLoad.current = load;
+    return load;
   }, [api]);
+
+  const syncDesigns = useCallback(async () => {
+    await designsLoad.current;
+    const request = designsRequest.current;
+    const next = await api.listDesigns();
+    if (request !== designsRequest.current) return null;
+    setDesigns(next);
+    return next;
+  }, [api]);
+
+  const registerInteraction = useCallback((isInteracting: () => boolean) => {
+    interactions.current.add(isInteracting);
+    return () => {
+      interactions.current.delete(isInteracting);
+    };
+  }, []);
+  const interacting = useCallback(
+    () => [...interactions.current].some((isInteracting) => isInteracting()),
+    [],
+  );
+  const mayShowRevision = useCallback(
+    (designId: string, revision: number) => {
+      const lane = coordinator.queue.snapshot(designId).revision;
+      return lane === null || revision <= lane || !interacting();
+    },
+    [coordinator, interacting],
+  );
 
   const refreshProjectionForDesign = useCallback(
     async (designId: string) => {
@@ -284,7 +350,10 @@ export function useDesignerWorkspace(params: {
           next.revision < (coordinator.queue.snapshot(designId).revision ?? 0)
         )
           return;
+        // An outside change read along with this tab's own edit; the live refresh brings it later.
+        if (!mayShowRevision(designId, next.revision)) return;
         coordinator.queue.observe(designId, next.revision);
+        loadedRevision.current = next.revision;
         projectionRef.current = next;
         setProjection(next);
       } catch (error) {
@@ -299,7 +368,7 @@ export function useDesignerWorkspace(params: {
         if (current()) setLoadingProjection(false);
       }
     },
-    [api, coordinator],
+    [api, coordinator, mayShowRevision],
   );
 
   const refreshProjection = useCallback(async () => {
@@ -625,8 +694,62 @@ export function useDesignerWorkspace(params: {
   }, [selectedDesignId, runHistory]);
   const notifyExternalRevisionBump = useCallback(
     (designId: string, revision: number) => {
-      coordinator.queue.observe(designId, revision);
+      if (mayShowRevision(designId, revision))
+        coordinator.queue.observe(designId, revision);
     },
+    [coordinator, mayShowRevision],
+  );
+  const syncDesign = useCallback(
+    async (designId: string, revision: number) => {
+      const lane = () => coordinator.queue.snapshot(designId);
+      for (let attempt = 0; attempt < SYNC_ATTEMPTS; attempt += 1) {
+        await coordinator.queue.settled(designId);
+        if (selectedDesignIdRef.current !== designId) return true;
+        if (
+          (loadedRevision.current ?? -1) >= revision &&
+          (lane().revision ?? -1) >= revision
+        )
+          return true;
+        if (interacting()) return false;
+        const [next, live] = await Promise.all([
+          api.getSchematicProjection(designId),
+          liveProjection.current?.(designId) ?? null,
+        ]);
+        if (selectedDesignIdRef.current !== designId) return true;
+        if (interacting()) return false;
+        const visible = Math.min(next.revision, live?.revision ?? next.revision);
+        // An edit submitted during the fetch keeps the geometry it was made on until it settles.
+        if (lane().pending > 0 || visible < (lane().revision ?? 0)) continue;
+        loadedRevision.current = next.revision;
+        projectionRef.current = next;
+        setProjection(next);
+        live?.commit();
+        // Last: the next edit is accepted against this revision, so it must be on screen.
+        coordinator.queue.observe(designId, visible);
+        await refreshHistoryForDesign(designId);
+        return true;
+      }
+      throw new Error("Design kept changing during refresh");
+    },
+    [api, coordinator, interacting, refreshHistoryForDesign],
+  );
+  const registerLiveProjection = useCallback(
+    (loader: LiveProjectionLoader | null) => {
+      liveProjection.current = loader;
+    },
+    [],
+  );
+  const settled = useCallback(
+    (designId: string) => coordinator.queue.settled(designId),
+    [coordinator],
+  );
+  const isOwnRevision = useCallback(
+    (designId: string, revision: number) =>
+      coordinator.isOwnRevision(designId, revision),
+    [coordinator],
+  );
+  const releaseDeletedDesign = useCallback(
+    (designId: string) => coordinator.queue.close(designId),
     [coordinator],
   );
   const discardRetainedCommands = useCallback(async () => {
@@ -828,6 +951,14 @@ export function useDesignerWorkspace(params: {
       undo,
       redo,
       notifyExternalRevisionBump,
+      syncDesigns,
+      syncDesign,
+      registerLiveProjection,
+      registerInteraction,
+      mayShowRevision,
+      settled,
+      isOwnRevision,
+      releaseDeletedDesign,
       runHistory,
       discardRetainedCommands,
       reapplyRetainedCommand,

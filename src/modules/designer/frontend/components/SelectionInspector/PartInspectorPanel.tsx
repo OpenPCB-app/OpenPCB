@@ -13,6 +13,7 @@ import type {
   LibraryComponentFootprintVariant,
 } from "../../../../../sdks";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
+import { useFieldDraft } from "../../hooks/use-field-draft";
 import { classifyNet, netClassTextClass } from "../../lib/net-class";
 import { Button } from "@shared/frontend/ui/button";
 import { Checkbox } from "@shared/frontend/ui/checkbox";
@@ -172,19 +173,28 @@ export function PartInspectorPanel({
   onCrossProbePcb,
   onChangeFootprint,
 }: PartInspectorPanelProps): ReactElement {
-  const [valueDraft, setValueDraft] = useState(part.value);
+  const [valueDraft, setValueDraft, typeValue] = useFieldDraft(
+    part.value,
+    part.id,
+  );
   const structured = part.propertiesJson.valueStructured;
   const inferredKind = structured?.kind ?? inferValueKind(part);
-  const [toleranceDraft, setToleranceDraft] = useState(
+  const [toleranceDraft, setToleranceDraft, typeTolerance] = useFieldDraft(
     structured?.tolerance ?? "",
+    part.id,
   );
-  const [xDraft, setXDraft] = useState(
+  const [xDraft, setXDraft, typeX] = useFieldDraft(
     (part.positionNm.x / 1_000_000).toFixed(3),
+    part.id,
   );
-  const [yDraft, setYDraft] = useState(
+  const [yDraft, setYDraft, typeY] = useFieldDraft(
     (part.positionNm.y / 1_000_000).toFixed(3),
+    part.id,
   );
-  const [rotDraft, setRotDraft] = useState(String(part.rotationDeg));
+  const [rotDraft, setRotDraft, typeRotation] = useFieldDraft(
+    String(part.rotationDeg),
+    part.id,
+  );
   const [refreshingFootprint, setRefreshingFootprint] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -203,37 +213,20 @@ export function PartInspectorPanel({
     "";
   const dnp = readPropBoolean(props, "dnp");
 
-  const [mpnDraft, setMpnDraft] = useState(mpnValue);
-  const [manufacturerDraft, setManufacturerDraft] = useState(manufacturerValue);
+  const [mpnDraft, setMpnDraft, typeMpn] = useFieldDraft(mpnValue, part.id);
+  const [manufacturerDraft, setManufacturerDraft, typeManufacturer] =
+    useFieldDraft(manufacturerValue, part.id);
   // Optimistic DNP so the checkbox flips instantly; reset from the projection
   // once the command round-trips, and on failure.
   const [dnpPending, setDnpPending] = useState<boolean | null>(null);
   const dnpChecked = dnpPending ?? dnp;
 
   useEffect(() => {
-    setValueDraft(part.value);
-  }, [part.value]);
-  useEffect(() => {
-    setToleranceDraft(part.propertiesJson.valueStructured?.tolerance ?? "");
-  }, [part.propertiesJson.valueStructured?.tolerance]);
-  useEffect(() => {
-    setXDraft((part.positionNm.x / 1_000_000).toFixed(3));
-    setYDraft((part.positionNm.y / 1_000_000).toFixed(3));
-  }, [part.positionNm.x, part.positionNm.y]);
-  useEffect(() => {
-    setRotDraft(String(part.rotationDeg));
-  }, [part.rotationDeg]);
-  useEffect(() => {
-    setMpnDraft(mpnValue);
-  }, [mpnValue]);
-  useEffect(() => {
-    setManufacturerDraft(manufacturerValue);
-  }, [manufacturerValue]);
-  useEffect(() => {
     setDnpPending(null);
   }, [dnp, part.id]);
 
   const commitValue = useCallback(async () => {
+    setValueDraft(valueDraft);
     const trimmedValue = valueDraft.trim();
     if (trimmedValue === part.value) return;
     try {
@@ -268,9 +261,17 @@ export function PartInspectorPanel({
       );
       setValueDraft(part.value);
     }
-  }, [valueDraft, part, dispatchCommand, setError, toleranceDraft]);
+  }, [
+    valueDraft,
+    part,
+    dispatchCommand,
+    setError,
+    setValueDraft,
+    toleranceDraft,
+  ]);
 
   const commitTolerance = useCallback(async () => {
+    setToleranceDraft(toleranceDraft);
     const current = part.propertiesJson.valueStructured;
     if (!current || toleranceDraft === (current.tolerance ?? "")) return;
     try {
@@ -288,7 +289,7 @@ export function PartInspectorPanel({
       );
       setToleranceDraft(current.tolerance ?? "");
     }
-  }, [dispatchCommand, part, setError, toleranceDraft]);
+  }, [dispatchCommand, part, setError, setToleranceDraft, toleranceDraft]);
 
   const commitField = useCallback(
     async (key: string, draft: string, current: string, label: string) => {
@@ -312,6 +313,7 @@ export function PartInspectorPanel({
   );
 
   const commitMpn = useCallback(async () => {
+    setMpnDraft(mpnDraft);
     const revert = await commitField(
       "manufacturerPartNumber",
       mpnDraft,
@@ -319,9 +321,10 @@ export function PartInspectorPanel({
       "MPN",
     );
     if (revert !== undefined) setMpnDraft(revert);
-  }, [commitField, mpnDraft, mpnValue]);
+  }, [commitField, mpnDraft, mpnValue, setMpnDraft]);
 
   const commitManufacturer = useCallback(async () => {
+    setManufacturerDraft(manufacturerDraft);
     const revert = await commitField(
       "manufacturer",
       manufacturerDraft,
@@ -329,7 +332,12 @@ export function PartInspectorPanel({
       "manufacturer",
     );
     if (revert !== undefined) setManufacturerDraft(revert);
-  }, [commitField, manufacturerDraft, manufacturerValue]);
+  }, [
+    commitField,
+    manufacturerDraft,
+    manufacturerValue,
+    setManufacturerDraft,
+  ]);
 
   const commitDnp = useCallback(
     async (next: boolean) => {
@@ -351,6 +359,8 @@ export function PartInspectorPanel({
   );
 
   const commitPosition = useCallback(async () => {
+    setXDraft(xDraft);
+    setYDraft(yDraft);
     const xMm = Number.parseFloat(xDraft);
     const yMm = Number.parseFloat(yDraft);
     if (!Number.isFinite(xMm) || !Number.isFinite(yMm)) {
@@ -372,9 +382,10 @@ export function PartInspectorPanel({
       setXDraft((part.positionNm.x / 1_000_000).toFixed(3));
       setYDraft((part.positionNm.y / 1_000_000).toFixed(3));
     }
-  }, [dispatchCommand, part, setError, xDraft, yDraft]);
+  }, [dispatchCommand, part, setError, setXDraft, setYDraft, xDraft, yDraft]);
 
   const commitRotation = useCallback(async () => {
+    setRotDraft(rotDraft);
     const raw = Number.parseFloat(rotDraft);
     const normalized = (((Math.round(raw / 90) * 90) % 360) + 360) % 360;
     if (!Number.isFinite(raw)) {
@@ -397,7 +408,14 @@ export function PartInspectorPanel({
       );
       setRotDraft(String(part.rotationDeg));
     }
-  }, [dispatchCommand, part.id, part.rotationDeg, rotDraft, setError]);
+  }, [
+    dispatchCommand,
+    part.id,
+    part.rotationDeg,
+    rotDraft,
+    setError,
+    setRotDraft,
+  ]);
 
   const currentVariant = useMemo(
     () =>
@@ -456,7 +474,7 @@ export function PartInspectorPanel({
         <PropertyRow label="Value" className="h-[26px]">
           <input
             value={valueDraft}
-            onChange={(event) => setValueDraft(event.target.value)}
+            onChange={(event) => typeValue(event.target.value)}
             onBlur={() => void commitValue()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
@@ -474,7 +492,7 @@ export function PartInspectorPanel({
           <PropertyRow label="Tolerance" className="h-[26px]">
             <input
               value={toleranceDraft}
-              onChange={(event) => setToleranceDraft(event.target.value)}
+              onChange={(event) => typeTolerance(event.target.value)}
               onBlur={() => void commitTolerance()}
               aria-label="Tolerance"
               placeholder="1%, 5%"
@@ -542,7 +560,7 @@ export function PartInspectorPanel({
         <PropertyRow label="MPN" className="h-[26px]">
           <input
             value={mpnDraft}
-            onChange={(event) => setMpnDraft(event.target.value)}
+            onChange={(event) => typeMpn(event.target.value)}
             onBlur={() => void commitMpn()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
@@ -555,7 +573,7 @@ export function PartInspectorPanel({
         <PropertyRow label="Manufacturer" className="h-[26px]">
           <input
             value={manufacturerDraft}
-            onChange={(event) => setManufacturerDraft(event.target.value)}
+            onChange={(event) => typeManufacturer(event.target.value)}
             onBlur={() => void commitManufacturer()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
@@ -590,7 +608,7 @@ export function PartInspectorPanel({
         <PropertyRow label="X" hint="mm" className="h-[26px]">
           <input
             value={xDraft}
-            onChange={(event) => setXDraft(event.target.value)}
+            onChange={(event) => typeX(event.target.value)}
             onBlur={() => void commitPosition()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
@@ -602,7 +620,7 @@ export function PartInspectorPanel({
         <PropertyRow label="Y" hint="mm" className="h-[26px]">
           <input
             value={yDraft}
-            onChange={(event) => setYDraft(event.target.value)}
+            onChange={(event) => typeY(event.target.value)}
             onBlur={() => void commitPosition()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
@@ -614,7 +632,7 @@ export function PartInspectorPanel({
         <PropertyRow label="Rotation" hint="°" className="h-[26px]">
           <input
             value={rotDraft}
-            onChange={(event) => setRotDraft(event.target.value)}
+            onChange={(event) => typeRotation(event.target.value)}
             onBlur={() => void commitRotation()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();

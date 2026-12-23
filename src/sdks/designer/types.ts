@@ -3272,6 +3272,18 @@ export interface BomLineRef {
   placementId: string | null;
   pcbLayer: "top" | "bottom" | null;
   dnp: boolean;
+  /** The part's own values where they are not the ones its line shows. */
+  differs?: Partial<
+    Pick<
+      BomLine,
+      | "manufacturer"
+      | "supplier"
+      | "unitPrice"
+      | "currency"
+      | "assemblySide"
+      | "notes"
+    >
+  >;
 }
 
 export interface BomLine {
