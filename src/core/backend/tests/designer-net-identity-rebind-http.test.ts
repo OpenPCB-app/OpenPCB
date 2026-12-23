@@ -42,9 +42,13 @@ describe("repair command HTTP transport", () => {
     const replay = await post(runtime, "commands", command);
     expect((await replay.json() as { data: { result: unknown } }).data.result).toEqual({ ...first.data.result, idempotent: true });
     expect(allDesignerRows()).toBe(before);
-    expect((await post(runtime, "history/undo", { sessionId: SESSION })).status).toBe(200);
+    const revision = first.data.result.revision as number;
+    // The HTTP history routes demand the revision the caller is looking at.
+    expect((await post(runtime, "history/undo", { sessionId: SESSION })).status).toBe(400);
+    expect(allDesignerRows()).toBe(before);
+    expect((await post(runtime, "history/undo", { sessionId: SESSION, expectedRevision: revision })).status).toBe(200);
     expect(runtime.db.select().from(pcbEntities).where(eq(pcbEntities.id, runtime.rowId)).get()!.payloadJson).toBe(original);
-    expect((await post(runtime, "history/redo", { sessionId: SESSION })).status).toBe(200);
+    expect((await post(runtime, "history/redo", { sessionId: SESSION, expectedRevision: revision + 1 })).status).toBe(200);
     const raw = JSON.parse(runtime.db.select().from(pcbEntities).where(eq(pcbEntities.id, runtime.rowId)).get()!.payloadJson) as Record<string, unknown>;
     expect(raw).toMatchObject({ netId: runtime.target, netName: " Provenance ", future: { preserve: true } });
   });
@@ -83,10 +87,11 @@ describe("repair command HTTP transport", () => {
 
   test("history CAS conflict surfaces explicit 409 and preserves stack/head/all rows", async () => {
     const runtime = await fixture();
-    await post(runtime, "commands", envelope(runtime, [{ fromNetId: "http-stale", toNetId: runtime.target }]));
+    const applied = await post(runtime, "commands", envelope(runtime, [{ fromNetId: "http-stale", toNetId: runtime.target }]));
+    const revision = (await applied.json() as { data: { result: { revision: number } } }).data.result.revision;
     const raw = JSON.parse(runtime.db.select().from(pcbEntities).where(eq(pcbEntities.id, runtime.rowId)).get()!.payloadJson) as Record<string, unknown>;
     runtime.db.update(pcbEntities).set({ payloadJson: JSON.stringify({ ...raw, netId: "newer-session" }) }).where(eq(pcbEntities.id, runtime.rowId)).run();
-    const before = allDesignerRows(), response = await post(runtime, "history/undo", { sessionId: SESSION });
+    const before = allDesignerRows(), response = await post(runtime, "history/undo", { sessionId: SESSION, expectedRevision: revision });
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "NET_REBIND_HISTORY_CONFLICT" });
     expect(allDesignerRows()).toBe(before);

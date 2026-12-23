@@ -165,7 +165,8 @@ describe("design events: one per committed change", () => {
     await sdk.dispatchCommand(id, envelope(id, 0, label("A")));
     await sdk.undo(id, TEST_SESSION);
     await sdk.undo(id, TEST_SESSION);
-    await request("POST", `/designs/${id}/history/redo`, { sessionId: TEST_SESSION });
+    const redo = await request("POST", `/designs/${id}/history/redo`, { sessionId: TEST_SESSION, expectedRevision: 2 });
+    expect(redo.status).toBe(200);
     await sdk.redo(id, TEST_SESSION);
     await request("DELETE", `/designs/${id}`);
     await request("DELETE", `/designs/${id}`);
