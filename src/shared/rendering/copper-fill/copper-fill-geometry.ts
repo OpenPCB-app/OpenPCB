@@ -36,12 +36,6 @@ import {
   type BoardRegion,
 } from "../../pcb-geometry/board-region";
 import {
-  polylineToRingEdgeDistance,
-  ringToRingEdgeDistance,
-} from "../../pcb-geometry/pcb-clearance-geometry";
-import { pointToIslandDistance } from "../../pcb-connectivity/touch";
-import { CONNECT_EPS_MM } from "../../pcb-geometry/tolerance";
-import {
   buildCopperRecords,
   type CopperRecords,
   type PadCopperRecord,
@@ -91,6 +85,7 @@ import {
   splitIslands,
   union,
 } from "./copper-geometry-kernel";
+import { islandMemberKeys, type IslandMemberCandidate } from "./island-members";
 
 // Minimum disconnected pour-island area below which the island is pruned
 // (KiCad `min_island_area`). Connected islands are always kept.
@@ -234,25 +229,7 @@ interface BareCopper {
    * (`copper-items.ts`), for island membership. A trace contributes one entry
    * per stadium, so keys repeat — membership dedupes.
    */
-  sameNetItems: Array<{
-    key: string;
-    poly: ClipperPolygon;
-    /**
-     * Exact disc for a via barrel or a circular pad. The sampled rings are
-     * polygons, so a disc that overlaps a slanted island edge by a micron can
-     * have no polygon intersection at all — membership would then disagree with
-     * the connectivity touch predicate, which treats a via as a true circle.
-     * Present ⇒ decide membership on the circle, not on the polygon (Astra 6).
-     */
-    disc?: { center: PcbPointMm; radiusMm: number };
-    /**
-     * Exact stadium of one trace segment. The polygon above is circumscribed
-     * (an obstacle superset), which as POSITIVE evidence of contact would call
-     * a fill ending 2 µm short of the true cap a member (Astra S5 run 2 #2);
-     * membership is decided on the exact segment distance instead, like S1.
-     */
-    segment?: { a: PcbPointMm; b: PcbPointMm; halfWidthMm: number };
-  }>;
+  sameNetItems: IslandMemberCandidate[];
   /**
    * Thermal-relief knockouts (exact `PathsD`, no clearance halo): the relief gap
    * ring around each same-net pad with the spoke bridges carved out. Subtracted
@@ -1005,83 +982,7 @@ export function isTraceCoveredByPour(
   });
 }
 
-// --- Island membership (contract §8, S1 §3) ----------------------------------
-
-/** Keys of the same-net items the island merges with (intersect OR abut). */
-function islandMemberKeys(
-  rings: PcbPointMm[][],
-  items: BareCopper["sameNetItems"],
-): string[] {
-  const paths: PathsD = rings.map((ring) => pointsToPathD(ring));
-  const keys = new Set<string>();
-  for (const item of items) {
-    if (keys.has(item.key)) continue;
-    if (item.disc) {
-      // Exact circle: inside the copper, or within ε of any ring's edge.
-      if (
-        pointToIslandDistance(item.disc.center, rings) <=
-        item.disc.radiusMm + CONNECT_EPS_MM
-      ) {
-        keys.add(item.key);
-      }
-      continue;
-    }
-    if (item.segment) {
-      if (segmentTouchesIsland(item.segment, rings)) keys.add(item.key);
-      continue;
-    }
-    if (intersection(paths, polyToPathsD(item.poly)).length > 0) {
-      keys.add(item.key);
-      continue;
-    }
-    const outer = item.poly[0];
-    if (outer && abutsAnyRing(outer, rings)) keys.add(item.key);
-  }
-  return [...keys].sort();
-}
-
-/**
- * Exact stadium contact (S1 §3): the island has a point within `halfWidth + ε`
- * of the segment — an end cap touches the copper, the segment runs within
- * reach of a ring edge (a crossing is distance 0), or it lies inside the copper
- * outright (an endpoint's island distance is then 0). A segment inside a hole
- * stays out: its distance to the hole ring exceeds the reach.
- */
-function segmentTouchesIsland(
-  segment: { a: PcbPointMm; b: PcbPointMm; halfWidthMm: number },
-  rings: ReadonlyArray<PcbPointMm[]>,
-): boolean {
-  const reach = segment.halfWidthMm + CONNECT_EPS_MM;
-  if (pointToIslandDistance(segment.a, rings) <= reach) return true;
-  if (pointToIslandDistance(segment.b, rings) <= reach) return true;
-  const polyline = [segment.a, segment.b];
-  for (const ring of rings) {
-    if (polylineToRingEdgeDistance(polyline, ring) <= reach) return true;
-  }
-  return false;
-}
-
-/** Does the item's outer ring run within ε of any island ring's perimeter? */
-function abutsAnyRing(
-  outer: ClipperRing,
-  rings: ReadonlyArray<PcbPointMm[]>,
-): boolean {
-  const ring = outer.map(([x, y]) => ({ x, y }));
-  const box = ringExtent(ring);
-  for (const islandRing of rings) {
-    const islandBox = ringExtent(islandRing);
-    if (
-      box.minX - CONNECT_EPS_MM > islandBox.maxX ||
-      islandBox.minX - CONNECT_EPS_MM > box.maxX ||
-      box.minY - CONNECT_EPS_MM > islandBox.maxY ||
-      islandBox.minY - CONNECT_EPS_MM > box.maxY
-    ) {
-      continue;
-    }
-    if (ringToRingEdgeDistance(ring, islandRing) <= CONNECT_EPS_MM) return true;
-  }
-  return false;
-}
+// --- Island order (contract §8) ----------------------------------------------
 
 interface RingExtent {
   minX: number;

@@ -34,11 +34,11 @@ export interface RegionIndex {
    */
   edgesNear(bounds: RingBounds, haloMm: number, ring?: number): readonly number[];
   /**
-   * Ascending indices of one ring's edges whose closed y-range touches the row
-   * band of `y`. NO grace: `Math.floor` is monotone and an inclusive closed
+   * Ascending indices of the edges whose closed y-range touches the row band of
+   * `y`; `ring` as above. NO grace: `Math.floor` is monotone and an inclusive closed
    * range is exactly what the ray-parity lemma needs (§1 L3).
    */
-  edgesStraddling(y: number, ring: number): readonly number[];
+  edgesStraddling(y: number, ring?: number): readonly number[];
 }
 
 function cellKey(cx: number, cy: number): string {
@@ -85,7 +85,7 @@ function ascending(indices: ReadonlySet<number>): number[] {
 }
 
 export function buildRegionIndex(
-  region: BoardRegion,
+  region: Pick<BoardRegion, "edges">,
   cellMm = CELL_MM,
 ): RegionIndex {
   const edges = region.edges;
