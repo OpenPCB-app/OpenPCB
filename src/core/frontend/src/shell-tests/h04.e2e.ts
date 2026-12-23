@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { reactUrl } from "./vite-cache";
 
 const repoRoot = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -21,7 +22,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 const router = `
-import React from '/node_modules/.vite/deps/react.js';
+import React from '${reactUrl}';
 import { useNavigationStore } from '/src/stores/navigation-store.ts';
 import { ModuleSpaceHost } from '/src/components/ModuleSpaceHost.tsx';
 export function AppRouter() {
@@ -63,7 +64,7 @@ async function boot(page: Page): Promise<void> {
       route.fulfill({
         contentType: "application/javascript",
         body: `
-    import React from '/node_modules/.vite/deps/react.js';
+    import React from '${reactUrl}';
     export default {Space: () => { if (window.__moduleCrash) throw new Error('Injected module crash'); return React.createElement('p', {}, 'Tasks recovered'); }};
   `,
       }),

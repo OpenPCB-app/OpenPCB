@@ -10,9 +10,9 @@ import { expect, test, type Page } from "@playwright/test";
  * re-fetch, staleness digest, atomic command) is covered by the Bun suites
  * `designer-autolayout-apply-*.test.ts`, which can assert database state a browser cannot.
  *
- * In dev builds `cloud.autolayout` is enabled and no cloud session exists, so the default
- * state here is the SIGNED-OUT one — which is exactly the case the old UI got wrong by
- * hiding the feature entirely.
+ * Auto Layout is offered only where a cloud is configured, so these specs configure one.
+ * No session exists, so the default state here is the SIGNED-OUT one — which is exactly the
+ * case the old UI got wrong by hiding the feature entirely.
  */
 
 const AUTOLAYOUT_ROUTE = "**/api/modules/designer/designs/*/autolayout";
@@ -145,7 +145,23 @@ async function mockCloud(
   return { applyRequests };
 }
 
+/** Serve a cloud configuration, unless the environment already provides a real one. */
+async function configureCloud(page: Page): Promise<void> {
+  if (process.env.VITE_SUPABASE_URL) return;
+  await page.route("https://cloud.invalid/**", (route) => route.abort());
+  await page.route(/\/src\/cloud\/config\.ts(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      contentType: "application/javascript",
+      body: `export function readCloudConfig() {
+        const url = "https://cloud.invalid";
+        return { enabled: true, supabaseUrl: url, supabaseAnonKey: "test", apiUrl: url, webUrl: url };
+      }`,
+    }),
+  );
+}
+
 async function openPcb(page: Page): Promise<void> {
+  await configureCloud(page);
   await page.goto("/");
   await page.getByRole("button", { name: "New Design" }).first().click();
   await page.getByRole("tab", { name: "PCB" }).click();
