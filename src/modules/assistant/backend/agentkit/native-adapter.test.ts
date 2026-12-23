@@ -418,6 +418,13 @@ describe("real native domain through AgentKit proposal pipeline", () => {
     expect((await projection()).revision).toBe(1);
   });
 
+  test("the app keeps its own status for a write that failed before the first unit", async () => {
+    domain.designer.dispatchOperation = async () => { throw new Error("disk full"); };
+    const result = await tool("designer_place_components").execute(context, placeInput());
+    expect(result).toMatchObject({ ok: false, status: "partial", summary: "partial: designer_place_components",
+      modelData: { status: "partial", appliedCount: 0 }, data: { status: "failed", outcome: { appliedOps: 0 } } });
+  });
+
   test("boot reconciliation proves committed units without executing interrupted tail", async () => {
     const proposal = await stageCommands([
       { type: "place_gnd_port", positionNm: { x: 0, y: 0 }, rotationDeg: 0 },

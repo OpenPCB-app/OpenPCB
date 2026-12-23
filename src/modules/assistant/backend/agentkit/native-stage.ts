@@ -45,7 +45,8 @@ export async function findNativeDuplicate(
     return nativeToolFailure("OPERATION_IDENTITY_CONFLICT: action_id arguments changed.", context);
   }
   const outcome = prior.operationId ? await deps.store.proposals.getOutcome(prior.operationId) : null;
-  const status = prior.status === "applied" ? outcome?.status === "partial" ? "partial" : "already_applied" : "pending";
+  const status = prior.status === "applied" ? outcome?.status === "partial" ? "partial" : "already_applied" :
+    prior.status === "rejected" || prior.status === "failed" || prior.status === "invalidated" ? prior.status : "pending";
   return proposalResult(prior, context, status, outcome);
 }
 
@@ -121,17 +122,20 @@ async function executeStagedProposal(
 
 function proposalResult(
   proposal: ProposalRecord, context: AiToolExecutionContext,
-  status: "ok" | "partial" | "pending" | "already_applied",
+  status: "ok" | "partial" | "pending" | "already_applied" | "rejected" | "failed" | "invalidated",
   outcome: Awaited<ReturnType<ProposalService["apply"]>> | null,
 ): AiToolResult {
   const blocked = status === "pending" && proposal.status !== "pending";
-  const failed = status === "partial" || blocked;
-  const warnings = [...proposal.warnings, ...(blocked ? [`Proposal is ${proposal.status}; inspect before retrying.`] : [])];
+  const closed = status === "rejected" || status === "failed" || status === "invalidated";
+  const failed = status === "partial" || blocked || closed;
+  const reason = closed ? proposal.reason ?? proposal.decision?.reason : undefined;
+  const warnings = [...proposal.warnings, ...(blocked ? [`Proposal is ${proposal.status}; inspect before retrying.`] : []),
+    ...(closed ? [`This action_id is closed: its proposal is ${status}${reason ? ` (${reason})` : ""}. To try again, send a new action_id (for a tool without one, changed arguments).`] : [])];
   return {
     ok: !failed, status: failed ? "partial" : "ok",
     data: { proposalId: proposal.id, status: proposal.status, kind: proposal.kind, risk: proposal.risk,
       operationCount: proposal.operations.length, envelope: proposal.envelope, outcome },
-    modelData: { status, appliedCount: outcome?.appliedOps ?? 0, ...modelDomainOutcome(outcome),
+    modelData: { status, ...(reason ? { reason } : {}), appliedCount: outcome?.appliedOps ?? 0, ...modelDomainOutcome(outcome),
       skipped: [...warnings.map((reason) => ({ id: "build", reason })),
         ...(outcome?.failedOps.map((item) => ({ id: String(item.opIndex), reason: item.error })) ?? [])] },
     summary: `${status}: ${proposal.toolName}`, warnings, sources: [],

@@ -8,7 +8,7 @@ import { createNativeMcpContributor } from "./native-mcp-tools";
 import { createNativeContextProvider } from "./native-verification";
 import type { NativeMcpActors, NativeMcpSettings } from "./native-mcp-actors";
 import { listMcpResources, readMcpResource } from "../mcp/resources";
-import { MCP_PROMPT_DEFINITIONS, getMcpPrompt } from "../mcp/prompts";
+import { getMcpPrompt, listMcpPrompts } from "../mcp/prompts";
 import { revokeNativeActorGrants } from "./native-session-grants";
 
 export interface NativeMcpEndpointOptions {
@@ -17,7 +17,7 @@ export interface NativeMcpEndpointOptions {
   contextResolver: ContextResolver;
   contextStore: NativeContextStore;
   actors: NativeMcpActors;
-  getSettings(): NativeMcpSettings & { contextSizePreference?: "small" | "medium" | "large" };
+  getSettings(): NativeMcpSettings;
   getToken?(): string | undefined;
   readOnly?: boolean;
   appVersion?: string;
@@ -47,7 +47,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
       if (closed) return unavailable("OpenPCB MCP server is closed.");
       const settings = options.getSettings();
       const token = options.getToken ? options.getToken() : process.env.OPENPCB_MCP_TOKEN;
-      const nextKey = JSON.stringify([settings.mcpEnabled, settings.mcpAllowWrites, settings.contextSizePreference, token]);
+      const nextKey = JSON.stringify([settings.mcpEnabled, settings.mcpAllowWrites, token]);
       // Each request still observes its own failure; only the scheduling tail recovers.
       refresh = refresh.catch(() => undefined).then(async () => {
         if (nextKey === key || closed) return;
@@ -96,7 +96,7 @@ function revokeEndpointActors(options: NativeMcpEndpointOptions): void {
   options.actors.clear();
 }
 
-function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: ReturnType<NativeMcpEndpointOptions["getSettings"]>,
+function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: NativeMcpSettings,
   openedChats: WeakMap<Headers, string>): McpServerHandler {
   const writesEnabled = settings.mcpAllowWrites && !options.readOnly;
   const guard: ToolGuard = {
@@ -108,7 +108,7 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
   const source = createStagedToolSource({
     contributors: [createNativeMcpContributor({ ...options, store: options.host.store, proposals: options.host.proposals, readOnly: !writesEnabled })],
     context: createNativeContextProvider(options.contextResolver), guards: [guard], writePolicy: options.host.policy,
-    limits: resolveToolLimits({ preference: settings.contextSizePreference ?? "small" }), clock: defaultClock, ids: defaultIds,
+    limits: resolveToolLimits({ preference: "large" }), clock: defaultClock, ids: defaultIds,
   });
   return createMcpServerHandler({
     tools: { ...source, async closeSession(scope) {
@@ -122,8 +122,8 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
       }
     } },
     resources: { list: () => listMcpResources(options.context), read: (uri) => readMcpResource(options.context, uri) },
-    prompts: { list: async () => MCP_PROMPT_DEFINITIONS, get: async (name, args) => getMcpPrompt(name, args) },
-    auth: { bearerToken: token }, writesEnabled, allowedHosts: ["127.0.0.1", "localhost", "[::1]"], allowedOrigins: ["http://127.0.0.1", "http://localhost", "app://openpcb"],
+    prompts: { list: async () => listMcpPrompts(writesEnabled), get: async (name, args) => getMcpPrompt(name, args) },
+    auth: { bearerToken: token }, writesEnabled, allowedHosts: ["127.0.0.1", "localhost", "[::1]"], allowedOrigins: ["http://127.0.0.1", "http://localhost"],
     serverInfo: { name: "openpcb", version: options.appVersion ?? "0.1.0" },
     maxConcurrentCallsPerSession: 1, maxRequestBytes: 1_048_576,
     async sessionScope(headers) {

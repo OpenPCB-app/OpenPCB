@@ -1,11 +1,13 @@
-import { AiToolRegistry, type AiTool, type AiToolExecutionContext } from "agentkit/core";
+import { AiToolRegistry, ExecutionBudgetError, type AiTool, type AiToolExecutionContext } from "agentkit/core";
 import type { AiToolResult } from "agentkit/contracts";
-import type { ToolSetContributor } from "agentkit/host";
+import { AgentKitHostError, type ToolSetContributor } from "agentkit/host";
+import { AppError } from "../../../../core/contracts/errors";
 import { MODULE_SDK_TOKENS, type DesignerSDK } from "../../../../sdks";
 import { createNativeToolContributor, type NativeToolContributorOptions } from "./native-tools";
 import { registerExtendedReadTools } from "../tools/read-tools";
 import type { NativeMcpActors } from "./native-mcp-actors";
 import type { NativeContextStore } from "./native-context-store";
+import { mcpToolResult } from "./native-mcp-result";
 
 export function createNativeMcpContributor(options: Omit<NativeToolContributorOptions, "actorScope"> & {
   actors: NativeMcpActors; contextStore: NativeContextStore;
@@ -19,15 +21,44 @@ export function createNativeMcpContributor(options: Omit<NativeToolContributorOp
       const extended = new AiToolRegistry();
       registerExtendedReadTools(extended, options.context);
       return [...native, ...extended.list()].map((tool): AiTool => ({ definition: sessionDefinition(tool.definition),
-        execute: (context, input) => executeSessionTool(options, actorScope, tool, context, input) }))
-        .concat(pinTool(options, actorScope));
+        execute: (context, input) => runSessionTool(options, actorScope, tool, context, input) }))
+        .concat(pinTool(options, actorScope))
+        .map((tool): AiTool => ({ definition: tool.definition, execute: (context, input) => executeSessionTool(options, tool, context, input) }));
     },
   };
 }
 
 type McpOptions = Parameters<typeof createNativeMcpContributor>[0];
 
-async function executeSessionTool(
+/** The one exit for every MCP tool: what leaves here is all the client learns about the call. */
+async function executeSessionTool(options: McpOptions, tool: AiTool, context: AiToolExecutionContext, input: unknown): Promise<AiToolResult> {
+  try {
+    return mcpToolResult(tool.definition, await tool.execute(context, input));
+  } catch (error) {
+    if (context.signal?.aborted || isControlFlow(error)) throw error;
+    options.context.logger.error("mcp tool failed", { id: context.runId, tool: tool.definition.name,
+      errorMessage: error instanceof Error ? error.message : String(error) });
+    return mcpToolResult(tool.definition, unexpectedFailure(tool, context, error));
+  }
+}
+
+function isControlFlow(error: unknown): boolean {
+  return error instanceof AgentKitHostError || error instanceof ExecutionBudgetError ||
+    (error instanceof Error && (error.name === "AbortError" || error.message === "MCP_ACTOR_DENIED"));
+}
+
+/** Only an AppError message is written for callers; any other text may carry host internals and stays in the log. */
+function unexpectedFailure(tool: AiTool, context: AiToolExecutionContext, error: unknown): AiToolResult {
+  const cause = error instanceof AppError ? error.message : "OpenPCB hit an internal error";
+  const advice = tool.definition.effect === "write"
+    ? "The change may have been applied in part: read the design before you try again."
+    : "The design was not changed. Check the arguments and try once more; if it fails again, tell the user.";
+  const errorMessage = `${tool.definition.name} failed: ${cause.replace(/\.$/, "")} (ref: ${context.runId}, in the OpenPCB log). ${advice}`;
+  return { ok: false, data: { errorCode: "exec_failed", errorMessage, phase: "execution", retryable: tool.definition.effect !== "write" },
+    summary: errorMessage, warnings: [], sources: [], truncated: false, limits: context.limits };
+}
+
+async function runSessionTool(
   options: McpOptions, actorScope: string, tool: AiTool, context: AiToolExecutionContext, input: unknown,
 ): Promise<AiToolResult> {
   if (!context.chatId || !options.actors.has(actorScope, context.chatId)) throw new Error("MCP_ACTOR_DENIED");
@@ -42,10 +73,28 @@ async function executeSessionTool(
   }
   const result = await followChosenDesign(options, actorScope, context.chatId, tool.definition.name, args,
     await tool.execute(context, acceptsDesign ? args : input));
+  return withProposalReference(result);
+}
+
+/** The staged envelope can be large and is for the app's proposal card; the client gets identity, verdict and counts. */
+function withProposalReference(result: AiToolResult): AiToolResult {
   if (!result.data || typeof result.data !== "object" || !("proposalId" in result.data)) return result;
-  const data = result.data as Record<string, unknown>;
-  return { ...result, modelData: { ...(result.modelData && typeof result.modelData === "object" ? result.modelData : {}),
-    proposalId: data.proposalId, proposalStatus: data.status, envelope: data.envelope, outcome: data.outcome } };
+  const data = result.data as { proposalId: string; status: string; kind: string; risk: string;
+    envelope?: { designId?: string; baseRevision?: number | null };
+    outcome?: { appliedOps: number; failedOps: Array<{ error: string }> } | null };
+  const failed = data.outcome?.failedOps ?? [];
+  const model = result.modelData && typeof result.modelData === "object" ? result.modelData as Record<string, unknown> : {};
+  // The app reads "partial" as "not fully applied"; a client must not take it for "something was applied".
+  const nothingApplied = model.status === "partial" && !data.outcome?.appliedOps;
+  const message = result.summary?.replace(/^partial: /, "");
+  // An apply that threw can leave the proposal open: whether it changed the design is then unknown.
+  const verdict = !nothingApplied ? {} : ["failed", "rejected", "invalidated"].includes(data.status)
+    ? { status: data.status, summary: `${data.status}: ${message}` }
+    : { status: "error", summary: message, errorMessage: `${message} The edit may have been applied: read the design before you try again.` };
+  return { ...result, ...(verdict.summary ? { summary: verdict.summary } : {}), modelData: { proposalId: data.proposalId, proposalStatus: data.status, kind: data.kind, risk: data.risk,
+    designId: data.envelope?.designId, baseRevision: data.envelope?.baseRevision, failedCount: failed.length,
+    ...(!result.ok && failed.length ? { errorMessage: `${data.outcome!.appliedOps} applied, ${failed.length} failed: ${failed[0]!.error}` } : {}),
+    ...model, ...(verdict.status ? { status: verdict.status } : {}), ...("errorMessage" in verdict ? { errorMessage: verdict.errorMessage } : {}) } };
 }
 
 const PIN_FOLLOWS = "an existing designer_use_design pin moves with it; the result's session field states what later calls without designId do.";
@@ -189,6 +238,7 @@ function pinTool(options: McpOptions, actorScope: string): AiTool {
       }
       options.actors.pin(actorScope, requested);
       return { ok: true, data: { pinnedDesignId: requested }, modelData: { pinnedDesignId: requested },
+        summary: requested ? `Session pinned to design '${requested}'.` : "Session pin cleared.",
         sources: [], warnings: [], truncated: false, limits: context.limits };
     },
   };
