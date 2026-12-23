@@ -15,6 +15,7 @@ import {
   type BomOverridePatch,
   type BomProjection,
   type DesignerCommandEnvelope,
+  type DesignerCommandLookup,
   type DesignerDesignRecord,
   type DesignerDesignSummary,
   type DesignerDispatchResult,
@@ -27,6 +28,7 @@ import {
   type DesignerHistoryActionResult,
   type DesignerHistorySnapshot,
   type DesignerPcbProjection,
+  type DesignerRecoveryHead,
   type DrcReport,
   type DesignerSchematicPreview,
   type DesignerSchematicProjection,
@@ -122,9 +124,18 @@ import {
   PREVIEW_SCHEMA_VERSION,
   toDesignRecordFromProjection,
 } from "./projection-read";
-import { conflict, parseDispatchResultJson } from "./results";
+import {
+  conflict,
+  inspectLoggedResult,
+  parseDispatchResultJson,
+  replayLoggedResult,
+} from "./results";
 import { commandTouchesPcb } from "./commands/batch";
-import { listBomOverrides, upsertBomOverride } from "./bom-overrides";
+import {
+  listBomOverrides,
+  resolveBomPartId,
+  upsertBomOverride,
+} from "./bom-overrides";
 import { buildBomProjection } from "./export/bom/writer";
 import {
   canonicalJson,
@@ -216,6 +227,20 @@ async function resolveRefreshDetails(
   return details;
 }
 
+/**
+ * Which part a BOM write is for, besides the reference it was typed under.
+ * Neither field set binds whatever part carries that reference now.
+ */
+export interface BomPartBinding {
+  /** Write to this part, whatever its reference has become (the BOM editor). */
+  partId?: string;
+  /**
+   * Refuse with `"binding-changed"` unless the reference still resolves to this
+   * part, `null` meaning to none (edit recovery).
+   */
+  expectedPartId?: string | null;
+}
+
 export interface DesignerStore {
   createDesign(input?: { name?: string }): Promise<DesignerDesignSummary>;
   createDesignOperation(input: { name?: string }, identity: DesignerOperationIdentity): Promise<DesignerDesignCreationResult>;
@@ -246,12 +271,13 @@ export interface DesignerStore {
   /** Latest persisted DRC report, or null if never run. */
   getDrcResult(designId: string): Promise<StoredDrcResult | null>;
   listBomOverrides(designId: string): Promise<BomOverride[]>;
+  /** Null when the design is gone, or the part `binding.partId` names is. */
   updateBomOverride(
     designId: string,
     refdes: string,
     patch: BomOverridePatch,
-    expectedPartId?: string,
-  ): Promise<BomOverride | null>;
+    binding?: BomPartBinding,
+  ): Promise<BomOverride | null | "binding-changed">;
   searchLibraryComponents(
     params: DesignerSearchLibraryParams,
   ): Promise<LibraryComponent[]>;
@@ -274,6 +300,20 @@ export interface DesignerStore {
   ): Promise<DesignerDispatchResult>;
   getOperationReceipt(commandId: string, identity: DesignerOperationIdentity): Promise<DesignerOperationReceiptLookup>;
   listOperationReceipts(actorScope: string, operationId: string): Promise<DesignerOperationReceipt[]>;
+  /** UI command lookup for crash recovery (OPENPCB-103); null = design missing. Read-only. */
+  lookupCommand(
+    designId: string,
+    commandId: string,
+    sessionId: string,
+    commandType: string,
+  ): Promise<DesignerCommandLookup | null>;
+  /** Head revision (+ the part `refdes` binds to, when asked); null = design missing. */
+  getRecoveryHead(
+    designId: string,
+    refdes?: string,
+  ): Promise<DesignerRecoveryHead | null>;
+  /** Raw command-log row for one id (autolayout apply replay); null = never logged. */
+  getLoggedUiCommand(commandId: string): LoggedUiCommand | null;
   linkDesignToCloud(
     designId: string,
     cloud: {
@@ -307,6 +347,27 @@ export interface DesignerStore {
     sessionId: string,
     expectedRevision?: number,
   ): Promise<DesignerHistoryActionResult>;
+}
+
+/** One `designer_command_log` row, as the autolayout apply replay reads it. */
+export interface LoggedUiCommand {
+  designId: string;
+  sessionId: string;
+  commandType: string;
+  /** Parsed `command_json`; null when the logged JSON is unreadable. */
+  command: unknown;
+  resultJson: string;
+  appliedRevision: number;
+  /** True for an operation-identity (assistant) row — never a UI request. */
+  operationIdentity: boolean;
+}
+
+function parseLoggedCommand(commandJson: string): unknown {
+  try {
+    return JSON.parse(commandJson) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 export function createDesignerStore(
@@ -784,14 +845,22 @@ export function createDesignerStore(
       return listBomOverrides(db, designId);
     },
 
-    async updateBomOverride(designId, refdes, patch, expectedPartId) {
+    async updateBomOverride(designId, refdes, patch, binding = {}) {
       const head = db
         .select()
         .from(designHeads)
         .where(eq(designHeads.id, designId))
         .get();
       if (!head) return null;
-      return upsertBomOverride(db, designId, refdes, patch, nowIso(), expectedPartId);
+      // Guard and write run in one synchronous stretch (no await between),
+      // so the part checked is the part `upsertBomOverride` binds to.
+      if (
+        binding.expectedPartId !== undefined &&
+        resolveBomPartId(db, designId, refdes) !== binding.expectedPartId
+      ) {
+        return "binding-changed";
+      }
+      return upsertBomOverride(db, designId, refdes, patch, nowIso(), binding.partId);
     },
 
     async searchLibraryComponents(params) {
@@ -828,6 +897,79 @@ export function createDesignerStore(
       return listOperationReceipts(db, actorScope, operationId);
     },
 
+    async lookupCommand(designId, commandId, sessionId, commandType) {
+      // Synchronous reads, no await between them: one consistent snapshot.
+      const head = db
+        .select({ revision: designHeads.revision })
+        .from(designHeads)
+        .where(eq(designHeads.id, designId))
+        .get();
+      if (!head) return null;
+      const row = db
+        .select()
+        .from(commandLog)
+        .where(eq(commandLog.commandId, commandId))
+        .get();
+      if (!row) return { status: "missing", headRevision: head.revision };
+      if (
+        row.operationIdentityJson !== null ||
+        row.designId !== designId ||
+        row.sessionId !== sessionId ||
+        row.commandType !== commandType
+      ) {
+        return { status: "mismatch" };
+      }
+      const logged = {
+        commandType: row.commandType,
+        appliedRevision: row.appliedRevision,
+        committedAt: row.createdAt,
+        headRevision: head.revision,
+      };
+      const result = parseDispatchResultJson(row.resultJson);
+      if (result) return { status: "found", ...logged, result };
+      // Logged by a build that knew a result this one cannot rebuild. Still
+      // evidence of the outcome — never a mismatch.
+      const raw = inspectLoggedResult(row.resultJson);
+      return {
+        status: "found-unparsed",
+        ...logged,
+        rawOk: raw.rawOk === true,
+        rawCode: raw.rawCode,
+      };
+    },
+
+    async getRecoveryHead(designId, refdes) {
+      const head = db
+        .select({ revision: designHeads.revision })
+        .from(designHeads)
+        .where(eq(designHeads.id, designId))
+        .get();
+      if (!head) return null;
+      if (refdes === undefined) return { headRevision: head.revision };
+      return {
+        headRevision: head.revision,
+        refdesPartId: resolveBomPartId(db, designId, refdes),
+      };
+    },
+
+    getLoggedUiCommand(commandId) {
+      const row = db
+        .select()
+        .from(commandLog)
+        .where(eq(commandLog.commandId, commandId))
+        .get();
+      if (!row) return null;
+      return {
+        designId: row.designId,
+        sessionId: row.sessionId,
+        commandType: row.commandType,
+        command: parseLoggedCommand(row.commandJson),
+        resultJson: row.resultJson,
+        appliedRevision: row.appliedRevision,
+        operationIdentity: row.operationIdentityJson !== null,
+      };
+    },
+
     async dispatchCommand(designId, envelope, cloud, captureMeta, identity) {
       const replay = (row: typeof commandLog.$inferSelect): DesignerDispatchResult => {
         if (identity || row.operationIdentityJson) {
@@ -841,7 +983,11 @@ export function createDesignerStore(
           row.commandJson !== JSON.stringify(envelope.command)) {
           return conflict(envelope.baseRevision, row.appliedRevision);
         }
-        return parseDispatchResultJson(row.resultJson) ?? conflict(envelope.baseRevision, row.appliedRevision);
+        return replayLoggedResult(
+          row.resultJson,
+          row.appliedRevision,
+          envelope.baseRevision,
+        );
       };
       if (identity && !identityMatchesEnvelope(designId, envelope, identity)) {
         return identityConflict(envelope.commandId);

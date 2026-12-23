@@ -39,7 +39,7 @@ export function listBomOverrides(
  * same reference is adopted (bound), else a new row is written. A reference no
  * schematic part carries (e.g. a PCB-only placement) keeps an unbound row.
  *
- * With `expectedPartId` the write goes to that part, whatever its reference is
+ * With `targetPartId` the write goes to that part, whatever its reference is
  * by now; null when it is gone, because its reference will be used again.
  */
 export function upsertBomOverride(
@@ -48,14 +48,16 @@ export function upsertBomOverride(
   refdes: string,
   patch: BomOverridePatch,
   timestamp: string,
-  expectedPartId?: string,
+  targetPartId?: string,
 ): BomOverride | null {
-  const parts = partReferences(db, designId);
-  const expected = parts.find((part) => part.id === expectedPartId);
-  if (expected) refdes = expected.reference;
-  const partId =
-    (expected ?? parts.find((part) => part.reference === refdes))?.id ?? null;
-  if (expectedPartId && !expected) return null;
+  if (targetPartId !== undefined) {
+    const target = partReferences(db, designId).find(
+      (part) => part.id === targetPartId,
+    );
+    if (!target) return null;
+    refdes = target.reference;
+  }
+  const partId = targetPartId ?? resolveBomPartId(db, designId, refdes);
   const existing = findOverrideRow(db, designId, partId, refdes);
   const next = {
     id: existing?.id ?? crypto.randomUUID(),
@@ -103,6 +105,22 @@ export function upsertBomOverride(
     db.insert(bomOverrides).values(next).run();
   }
   return toDto(next);
+}
+
+/**
+ * The schematic part a BOM write under `refdes` binds to right now, or null
+ * when no part carries it. The ONE resolution — the binding guard and the
+ * recovery head compare against exactly what `upsertBomOverride` would bind.
+ */
+export function resolveBomPartId(
+  db: DbClient,
+  designId: string,
+  refdes: string,
+): string | null {
+  return (
+    partReferences(db, designId).find((part) => part.reference === refdes)
+      ?.id ?? null
+  );
 }
 
 /** A row's `dnp` hides the part's own property, so a part's first row starts from that. */
