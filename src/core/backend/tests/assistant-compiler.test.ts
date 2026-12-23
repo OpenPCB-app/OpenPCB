@@ -107,6 +107,48 @@ describe("circuit compiler expander", () => {
     expect(() => expandCircuit(ir)).toThrow(/Unknown block recipe/);
   });
 
+  const led = (params: Record<string, string | number>) => {
+    const netlist = expandCircuit({
+      ...twoLedCircuit(),
+      blocks: [{ id: "led0", recipe: "led_indicator", params }],
+      nets: [],
+    });
+    return {
+      value: netlist.parts.find((p) => p.handle === "led0.R")!.value,
+      notes: netlist.assumptions.join("\n"),
+    };
+  };
+
+  test("reads supply and current however they are written", () => {
+    // (12 − 2) / 0.01 = 1000 Ω, (3.3 − 2) / 0.01 = 130 Ω → 150 Ω.
+    for (const supplyV of [12, "12", "12V", "12VDC", "12 Vdc"])
+      expect(led({ supplyV, vf: 2, currentA: "10mA" }).value).toBe("1kΩ");
+    expect(led({ supplyV: "3V3", vf: "2V", currentA: 0.01 }).value).toBe("150Ω");
+    expect(led({}).value).toBe("330Ω");
+  });
+
+  test("states the current and the power the resistor takes", () => {
+    // (24 − 2)² / 1200 = 403 mW; (5 − 2)² / 0.33 = 27.3 W.
+    expect(led({ supplyV: 24, vf: 2, currentA: 0.02 }).notes).toContain("dissipates 403mW");
+    expect(led({ supplyV: 5, vf: 2, currentA: 0.0005 }).notes).toContain("I 0.5mA ≈ 6kΩ → 6.8kΩ");
+    const amps = led({ supplyV: 5, vf: 2, currentA: 10 });
+    expect(amps.value).toBe("330mΩ");
+    expect(amps.notes).toContain("dissipates 27.3W");
+  });
+
+  test.each([
+    [{ supplyV: "twelve" }, /Cannot read supplyV "twelve". Give a plain number in volts/],
+    [{ supplyV: "330Ω" }, /Cannot read supplyV/],
+    [{ currentA: "10MA" }, /Cannot read currentA "10MA". Give a plain number in amps/],
+    [{ currentA: "5V" }, /Cannot read currentA/],
+    [{ currentA: 0 }, /currentA must be above 0/],
+    [{ currentA: "-10mA" }, /currentA must be above 0/],
+    [{ supplyV: 1.8, vf: 2 }, /supply \(1.8V\) must be above the LED forward voltage \(2V\)/],
+    [{ supplyV: 3.3, vf: 3.3 }, /must be above the LED forward voltage/],
+  ])("refuses %j instead of using another value", (params, message) => {
+    expect(() => led(params)).toThrow(message);
+  });
+
   test("E12 rounding ceils to the safe current-limit value", () => {
     expect(ceilE12(300)).toBe(330);
     expect(ceilE12(1000)).toBe(1000);

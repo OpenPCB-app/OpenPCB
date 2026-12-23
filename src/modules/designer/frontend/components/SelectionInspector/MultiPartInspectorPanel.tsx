@@ -1,6 +1,10 @@
 import { useCallback, useMemo, useState, type ReactElement } from "react";
 import { Trash2 } from "lucide-react";
 import type { DesignerPlacedPart } from "../../../../../sdks";
+import {
+  parseComponentValue,
+  passiveKindOf,
+} from "../../../../../shared/domain/component-value";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
 import { Button } from "@shared/frontend/ui/button";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
@@ -29,12 +33,17 @@ export function MultiPartInspectorPanel({
   }, [parts]);
 
   const applyBatchValue = useCallback(async () => {
-    if (!batchValue.trim()) return;
+    const typed = batchValue.trim();
+    if (!typed) return;
+    const kinds = new Set(
+      parts.map((part) => passiveKindOf(part.reference, part.symbol.name)),
+    );
+    const kind = kinds.size === 1 ? [...kinds][0] : null;
     try {
       await dispatchCommand({
         type: "update_parts_properties",
         partIds: parts.map((part) => part.id),
-        value: batchValue.trim(),
+        value: (kind && parseComponentValue(typed, kind)?.text) ?? typed,
       });
       setBatchValue("");
     } catch (error) {

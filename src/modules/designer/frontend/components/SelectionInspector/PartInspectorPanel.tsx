@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
   useState,
   type ReactElement,
@@ -12,6 +11,12 @@ import type {
   LibraryComponent,
   LibraryComponentFootprintVariant,
 } from "../../../../../sdks";
+import {
+  normalizeTolerance,
+  parseComponentValue,
+  passiveKindOf,
+  type PassiveKind,
+} from "../../../../../shared/domain/component-value";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
 import { useFieldDraft } from "../../hooks/use-field-draft";
 import { classifyNet, netClassTextClass } from "../../lib/net-class";
@@ -26,6 +31,14 @@ const INPUT_CLASS =
   "h-[22px] w-full rounded-control border border-border-control bg-surface-input px-1.5 text-xs text-text-strong outline-none placeholder:text-text-disabled focus:border-selection";
 const NUMBER_INPUT_CLASS = `${INPUT_CLASS} font-mono tabular-nums`;
 const PIN_COLS = "28px 1fr 70px";
+
+/** Yes/no properties of a part that the BOM and pick-and-place files read. */
+const ASSEMBLY_FLAGS = [
+  ["dnp", "DNP (do not populate)"],
+  ["excludeFromBom", "Exclude from BOM"],
+  ["excludeFromPosition", "Exclude from pick-and-place file"],
+] as const;
+type AssemblyFlag = (typeof ASSEMBLY_FLAGS)[number][0];
 
 /** `PartPropertiesJson` is not re-exported from the SDK barrel. */
 type PartProps = DesignerPlacedPart["propertiesJson"];
@@ -88,79 +101,16 @@ function openExternalUrl(url: string): void {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-function inferValueKind(
-  part: DesignerPlacedPart,
-): "resistor" | "capacitor" | "generic" {
-  const text =
-    `${part.reference} ${part.symbol.name} ${part.footprint.name}`.toLowerCase();
-  if (part.reference.startsWith("R") || text.includes("resistor"))
-    return "resistor";
-  if (part.reference.startsWith("C") || text.includes("capacitor"))
-    return "capacitor";
-  return "generic";
-}
-
-function unitsForKind(kind: "resistor" | "capacitor" | "generic"): string[] {
-  if (kind === "resistor") return ["Ω", "kΩ", "MΩ"];
-  if (kind === "capacitor") return ["pF", "nF", "µF", "uF", "mF", "F"];
-  return [];
-}
-
-function unitAliasesForKind(
-  kind: "resistor" | "capacitor" | "generic",
-): Record<string, string> {
-  if (kind === "resistor") {
-    return {
-      "": "Ω",
-      r: "Ω",
-      ohm: "Ω",
-      ohms: "Ω",
-      ω: "Ω",
-      Ω: "Ω",
-      k: "kΩ",
-      kohm: "kΩ",
-      kohms: "kΩ",
-      kω: "kΩ",
-      kΩ: "kΩ",
-      m: "MΩ",
-      mohm: "MΩ",
-      mohms: "MΩ",
-      mω: "MΩ",
-      MΩ: "MΩ",
-    };
-  }
-  if (kind === "capacitor") {
-    return {
-      pf: "pF",
-      nf: "nF",
-      uf: "uF",
-      µf: "µF",
-      μf: "µF",
-      mf: "mF",
-      f: "F",
-    };
-  }
-  return {};
-}
-
-function parseInlineValue(
-  rawValue: string,
-  kind: "resistor" | "capacitor" | "generic",
-): { amount: number; unit: string; canonicalValue: string } | null {
-  const trimmed = rawValue.trim().replace(/\s+/g, "");
-  if (!trimmed || kind === "generic") return null;
-  const match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))([a-zA-ZΩωµμ]*)$/.exec(trimmed);
-  if (!match) return null;
-  const amountText = match[1];
-  if (!amountText) return null;
-  const amount = Number(amountText);
-  if (!Number.isFinite(amount)) return null;
-  const unitRaw = match[2] ?? "";
-  const aliases = unitAliasesForKind(kind);
-  const unit = aliases[unitRaw] ?? aliases[unitRaw.toLowerCase()];
-  if (!unit) return null;
-  return { amount, unit, canonicalValue: `${amountText}${unit}` };
-}
+const QUANTITY: Record<PassiveKind, string> = {
+  resistor: "a resistance",
+  capacitor: "a capacitance",
+  inductor: "an inductance",
+};
+const VALUE_EXAMPLE: Record<PassiveKind, string> = {
+  resistor: "10kΩ",
+  capacitor: "100nF",
+  inductor: "10uH",
+};
 
 export function PartInspectorPanel({
   part,
@@ -173,14 +123,41 @@ export function PartInspectorPanel({
   onCrossProbePcb,
   onChangeFootprint,
 }: PartInspectorPanelProps): ReactElement {
+  // Properties are saved as a whole, so an edit builds on what is still being
+  // saved: typing a tolerance and clicking a checkbox must keep both.
+  const [saving, setSaving] = useState<
+    ({ partId: string } & Pick<DesignerPlacedPart, "value" | "propertiesJson">) | null
+  >(null);
+  const { value: storedText, propertiesJson: props } =
+    saving?.partId === part.id ? saving : part;
+  const save = useCallback(
+    async (propertiesJson: PartProps, value = storedText) => {
+      const mine = { partId: part.id, value, propertiesJson };
+      setSaving(mine);
+      try {
+        await dispatchCommand({
+          type: "update_part_properties",
+          partId: part.id,
+          ...(value !== storedText && { value }),
+          propertiesJson,
+        });
+      } finally {
+        setSaving((latest) => (latest === mine ? null : latest));
+      }
+    },
+    [dispatchCommand, part.id, storedText],
+  );
   const [valueDraft, setValueDraft, typeValue] = useFieldDraft(
-    part.value,
+    storedText,
     part.id,
   );
-  const structured = part.propertiesJson.valueStructured;
-  const inferredKind = structured?.kind ?? inferValueKind(part);
+  const kind = passiveKindOf(part.reference, part.symbol.name);
+  const storedValue = kind && parseComponentValue(storedText, kind);
+  // A tolerance written in the value ("10k 1%") is the one in force.
+  const tolerance =
+    storedValue?.tolerance ?? props.valueStructured?.tolerance ?? "";
   const [toleranceDraft, setToleranceDraft, typeTolerance] = useFieldDraft(
-    structured?.tolerance ?? "",
+    tolerance,
     part.id,
   );
   const [xDraft, setXDraft, typeX] = useFieldDraft(
@@ -200,7 +177,6 @@ export function PartInspectorPanel({
 
   // Fields: a per-part override in `propertiesJson` wins; otherwise the
   // library record behind the part. Same precedence the BOM writer applies.
-  const props = part.propertiesJson;
   const mpnValue =
     readPropString(props, "manufacturerPartNumber", "mpn") ??
     component?.manufacturerPartNumber ??
@@ -211,96 +187,71 @@ export function PartInspectorPanel({
     readPropString(props, "datasheetUrl", "datasheet") ??
     component?.datasheetUrl ??
     "";
-  const dnp = readPropBoolean(props, "dnp");
 
   const [mpnDraft, setMpnDraft, typeMpn] = useFieldDraft(mpnValue, part.id);
   const [manufacturerDraft, setManufacturerDraft, typeManufacturer] =
     useFieldDraft(manufacturerValue, part.id);
-  // Optimistic DNP so the checkbox flips instantly; reset from the projection
-  // once the command round-trips, and on failure.
-  const [dnpPending, setDnpPending] = useState<boolean | null>(null);
-  const dnpChecked = dnpPending ?? dnp;
 
-  useEffect(() => {
-    setDnpPending(null);
-  }, [dnp, part.id]);
-
-  const commitValue = useCallback(async () => {
-    setValueDraft(valueDraft);
-    const trimmedValue = valueDraft.trim();
-    if (trimmedValue === part.value) return;
+  const commitValue = async () => {
+    const typed = valueDraft.trim();
+    const parsed = kind && parseComponentValue(typed, kind);
+    // Text that is no quantity is a valid value too, and is stored as typed.
+    const value = typed === storedText ? typed : (parsed?.text ?? typed);
+    setValueDraft(value);
+    if (value === storedText) return;
+    const propertiesJson: PartProps = { ...props };
+    delete propertiesJson.valueStructured;
+    if (parsed) {
+      const toleranceInText = parsed.tolerance ?? storedValue?.tolerance;
+      propertiesJson.valueStructured = {
+        kind,
+        amount: parsed.amount,
+        unit: parsed.unit,
+        tolerance: toleranceInText ? "" : normalizeTolerance(toleranceDraft),
+      };
+    }
     try {
-      const kind = inferValueKind(part);
-      const parsed = parseInlineValue(trimmedValue, kind);
-      if (kind !== "generic" && trimmedValue.length > 0 && !parsed) {
-        setError(
-          `Value must include a valid ${kind} unit (${unitsForKind(kind).join(", ")})`,
-        );
-        setValueDraft(part.value);
-        return;
-      }
-      await dispatchCommand({
-        type: "update_part_properties",
-        partId: part.id,
-        value: parsed?.canonicalValue ?? trimmedValue,
-        propertiesJson: parsed
-          ? {
-              ...part.propertiesJson,
-              valueStructured: {
-                kind,
-                amount: parsed.amount,
-                unit: parsed.unit,
-                tolerance: toleranceDraft,
-              },
-            }
-          : part.propertiesJson,
-      });
+      await save(propertiesJson, value);
     } catch (error) {
       setError(
         error instanceof Error ? error.message : "Failed to update value",
       );
-      setValueDraft(part.value);
+      setValueDraft(storedText);
     }
-  }, [
-    valueDraft,
-    part,
-    dispatchCommand,
-    setError,
-    setValueDraft,
-    toleranceDraft,
-  ]);
+  };
 
-  const commitTolerance = useCallback(async () => {
-    setToleranceDraft(toleranceDraft);
-    const current = part.propertiesJson.valueStructured;
-    if (!current || toleranceDraft === (current.tolerance ?? "")) return;
+  const commitTolerance = async () => {
+    const next = normalizeTolerance(toleranceDraft);
+    setToleranceDraft(next);
+    if (!kind || next === normalizeTolerance(tolerance)) return;
+    // It stays where it is: in the value text when it was typed there.
+    const inText = storedValue?.tolerance
+      ? [storedValue.quantityText, next, storedValue.rating]
+      : null;
+    const valueStructured = {
+      ...props.valueStructured,
+      kind,
+      tolerance: inText ? "" : next,
+    };
     try {
-      await dispatchCommand({
-        type: "update_part_properties",
-        partId: part.id,
-        propertiesJson: {
-          ...part.propertiesJson,
-          valueStructured: { ...current, tolerance: toleranceDraft },
-        },
-      });
+      await save(
+        { ...props, valueStructured },
+        inText?.filter(Boolean).join(" "),
+      );
     } catch (error) {
       setError(
         error instanceof Error ? error.message : "Failed to update tolerance",
       );
-      setToleranceDraft(current.tolerance ?? "");
+      setToleranceDraft(tolerance);
     }
-  }, [dispatchCommand, part, setError, setToleranceDraft, toleranceDraft]);
+  };
 
   const commitField = useCallback(
     async (key: string, draft: string, current: string, label: string) => {
       const trimmed = draft.trim();
       if (trimmed === current) return;
       try {
-        await dispatchCommand({
-          type: "update_part_properties",
-          partId: part.id,
-          propertiesJson: mergeProp(part.propertiesJson, key, trimmed),
-        });
+        await save(mergeProp(props, key, trimmed));
       } catch (error) {
         setError(
           error instanceof Error ? error.message : `Failed to update ${label}`,
@@ -309,7 +260,7 @@ export function PartInspectorPanel({
       }
       return undefined;
     },
-    [dispatchCommand, part.id, part.propertiesJson, setError],
+    [props, save, setError],
   );
 
   const commitMpn = useCallback(async () => {
@@ -339,23 +290,17 @@ export function PartInspectorPanel({
     setManufacturerDraft,
   ]);
 
-  const commitDnp = useCallback(
-    async (next: boolean) => {
-      setDnpPending(next);
+  const commitFlag = useCallback(
+    async (flag: AssemblyFlag, next: boolean) => {
       try {
-        await dispatchCommand({
-          type: "update_part_properties",
-          partId: part.id,
-          propertiesJson: { ...part.propertiesJson, dnp: next },
-        });
+        await save({ ...props, [flag]: next });
       } catch (error) {
-        setDnpPending(null);
         setError(
-          error instanceof Error ? error.message : "Failed to update DNP",
+          error instanceof Error ? error.message : "Failed to update the part",
         );
       }
     },
-    [dispatchCommand, part.id, part.propertiesJson, setError],
+    [props, save, setError],
   );
 
   const commitPosition = useCallback(async () => {
@@ -480,20 +425,24 @@ export function PartInspectorPanel({
               if (event.key === "Enter") event.currentTarget.blur();
             }}
             aria-label="Value"
-            placeholder={
-              inferredKind === "generic"
-                ? "—"
-                : `e.g. 10${unitsForKind(inferredKind)[0] ?? ""}`
-            }
+            placeholder={kind ? `e.g. ${VALUE_EXAMPLE[kind]}` : "—"}
             className={INPUT_CLASS}
           />
         </PropertyRow>
-        {inferredKind !== "generic" ? (
+        {kind && !storedValue && storedText.trim() ? (
+          <p className="col-span-2 border-b border-border px-2 py-1 text-2xs leading-snug text-text-tertiary">
+            Not read as {QUANTITY[kind]}. Kept as typed.
+          </p>
+        ) : null}
+        {kind ? (
           <PropertyRow label="Tolerance" className="h-[26px]">
             <input
               value={toleranceDraft}
               onChange={(event) => typeTolerance(event.target.value)}
               onBlur={() => void commitTolerance()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
               aria-label="Tolerance"
               placeholder="1%, 5%"
               className={INPUT_CLASS}
@@ -548,13 +497,16 @@ export function PartInspectorPanel({
       ) : null}
 
       <PanelSectionHeader variant="uppercase" title="Attributes" />
-      <div className="flex items-center border-b border-border px-2 py-1.5">
-        <Checkbox
-          checked={dnpChecked}
-          onChange={(event) => void commitDnp(event.target.checked)}
-          label="DNP (do not populate)"
-          wrapperClassName="text-xs text-text"
-        />
+      <div className="flex flex-col items-start gap-1.5 border-b border-border px-2 py-1.5">
+        {ASSEMBLY_FLAGS.map(([flag, label]) => (
+          <Checkbox
+            key={flag}
+            checked={readPropBoolean(props, flag)}
+            onChange={(event) => void commitFlag(flag, event.target.checked)}
+            label={label}
+            wrapperClassName="text-xs text-text"
+          />
+        ))}
       </div>
 
       <PanelSectionHeader variant="uppercase" title="Fields" />

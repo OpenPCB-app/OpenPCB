@@ -18,6 +18,7 @@ import { copperLayersForCount } from "../../../../sdks/designer";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { Button } from "@shared/frontend/ui/button";
+import { overlayTextReadsBackwards } from "@shared/rendering/pcb/artwork/overlay-text";
 import { netRefForPick } from "./tools/area-tool-options";
 
 type PcbOverlayLayer =
@@ -292,6 +293,7 @@ export function OverlayTextPanel({
     fontSizeMm?: number;
     layer?: PcbOverlayLayer;
     rotationDeg?: number;
+    mirror?: boolean;
   }) => Promise<void>;
   onDelete: () => Promise<void>;
 }): ReactElement {
@@ -352,7 +354,17 @@ export function OverlayTextPanel({
           step={45}
           onCommit={(v) => void onUpdate({ rotationDeg: v })}
         />
+        <CheckboxRow
+          label="Mirrored"
+          checked={text.mirror}
+          onChange={(mirror) => void onUpdate({ mirror })}
+        />
       </PropertyGrid>
+      {overlayTextReadsBackwards(text) ? (
+        <p role="status" className="px-2 py-2 text-xs text-status-warning">
+          This text will read backwards on the board. {text.mirror ? "Turn off" : "Turn on"} Mirrored.
+        </p>
+      ) : null}
       <DeleteRow label="Delete text" onDelete={() => void onDelete()} />
     </div>
   );

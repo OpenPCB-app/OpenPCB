@@ -9,6 +9,7 @@ function zipOf(files: Record<string, string>): Uint8Array {
       fileName,
       text,
     })),
+    new Date(),
   );
 }
 

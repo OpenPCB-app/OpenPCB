@@ -10,7 +10,8 @@ import type { GerberArtifact } from "../../../../sdks/designer/types";
  * well, so if upload size becomes a problem this can be swapped for
  * DEFLATE without touching callers.
  *
- * Output is a `Uint8Array` ready to write to disk or stream to HTTP.
+ * Output is a `Uint8Array` ready to write to disk or stream to HTTP. The same
+ * artifacts and date give the same bytes, on every machine.
  */
 
 const SIG_LOCAL = 0x04034b50;
@@ -27,12 +28,15 @@ interface EntryRecord {
   dosDate: number;
 }
 
-export function packZip(artifacts: ReadonlyArray<GerberArtifact>): Uint8Array {
+export function packZip(
+  artifacts: ReadonlyArray<GerberArtifact>,
+  modifiedAt: Date,
+): Uint8Array {
   const encoder = new TextEncoder();
   const entries: EntryRecord[] = [];
   const chunks: Uint8Array[] = [];
   let cursor = 0;
-  const { dosTime, dosDate } = encodeDosDateTime(new Date());
+  const { dosTime, dosDate } = encodeDosDateTime(modifiedAt);
 
   for (const artifact of artifacts) {
     const nameBytes = encoder.encode(artifact.fileName);
@@ -150,9 +154,13 @@ function concat(chunks: Uint8Array[]): Uint8Array {
 
 function encodeDosDateTime(d: Date): { dosTime: number; dosDate: number } {
   const dosTime =
-    (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    (d.getUTCHours() << 11) |
+    (d.getUTCMinutes() << 5) |
+    (d.getUTCSeconds() >> 1);
   const dosDate =
-    ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    ((d.getUTCFullYear() - 1980) << 9) |
+    ((d.getUTCMonth() + 1) << 5) |
+    d.getUTCDate();
   return { dosTime, dosDate };
 }
 

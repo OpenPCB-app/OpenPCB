@@ -638,7 +638,8 @@ function emitPaste(
   const layer: PcbCopperLayerId = side === "top" ? "F.Cu" : "B.Cu";
   // Solder-paste stencil apertures: the board paste expansion (usually 0, or a
   // small NEGATIVE inset that shrinks the stencil opening) is applied per pad.
-  const pasteExpansion = ctx.proj.board.solderPasteExpansionMm ?? 0;
+  // A free pad may carry its own value, as it may for the mask.
+  const boardExpansion = ctx.proj.board.solderPasteExpansionMm ?? 0;
   // Paste applies to SMD records only (contract §6.4): a record carrying a
   // drill — or an unplated one — is never stencilled, whatever else it is.
   const closed = closedPadOpenings(ctx.proj.placements, "Paste");
@@ -656,21 +657,21 @@ function emitPaste(
     if (record.drillMm > 0 || !record.plated) continue;
     if (!record.resolvedLayers.includes(layer)) continue;
     if (closed.has(padOpeningKey(side, recordKey(record)))) continue;
-    if (
-      record.anchor.kind === "freePad" &&
-      ctx.freePadById.get(record.anchor.freePadId)?.padType !== "smd"
-    ) {
+    let expansion = boardExpansion;
+    if (record.anchor.kind === "freePad") {
       // A free pad declares its own kind; only `smd` is a stencilled pad.
-      continue;
+      const pad = ctx.freePadById.get(record.anchor.freePadId);
+      if (pad?.padType !== "smd") continue;
+      expansion = pad.solderPasteExpansionMm ?? boardExpansion;
     }
     const base = apertureFromRecord(ctx, record);
     if (!base) continue;
-    flash(base, record.center, pasteExpansion);
+    flash(base, record.center, expansion);
   }
   for (const placement of ctx.proj.placements) {
     for (const window of placementPasteWindows(placement, side)) {
       const base = apertureFromShape(window, window.rotationDeg);
-      if (base) flash(base, window.centerMm, pasteExpansion);
+      if (base) flash(base, window.centerMm, boardExpansion);
     }
   }
 }
@@ -827,13 +828,14 @@ function emitClearAttr(out: string[]): void {
 }
 
 function escapeAttr(s: string): string {
-  // Spec: comma, asterisk, percent, backslash must be escaped with `\xx`
-  // (two-hex-digit byte). All other ASCII passes through. Non-ASCII is
-  // permitted but conservative fabs choke on it; we just keep ASCII.
-  return s.replace(/[,*%\\]/g, (ch) => {
-    const code = ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
-    return `\\${code}`;
-  });
+  // Comma, asterisk, percent and backslash have a meaning of their own in an X2
+  // attribute and are written as `\uXXXX`, the form KiCad writes too
+  // (common/gbr_metadata.cpp). Everything else, non-ASCII included, passes.
+  return s.replace(
+    /[,*%\\]/g,
+    (ch) =>
+      `\\u${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+  );
 }
 
 function resolveNetName(

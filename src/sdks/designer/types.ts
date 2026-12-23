@@ -1444,7 +1444,7 @@ export interface DesignerPin {
 
 export interface PartPropertiesJson {
   valueStructured?: {
-    kind: "resistor" | "capacitor" | "generic";
+    kind: "resistor" | "capacitor" | "inductor" | "generic";
     amount?: number;
     unit?: string;
     tolerance?: string;

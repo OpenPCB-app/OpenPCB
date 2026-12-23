@@ -22,12 +22,15 @@ on. The conversion is never applied twice.
 | **Px**: screen | px, Y-down | camera projection only | camera |
 | **3D**: Board3D scene | X = C.x mm, Y = C.y mm, Z up. Board top at z=0, bottom at z=-thickness | Euler about Z = C rotation | `three-d/` |
 | **G**: Gerber/Excellon output | `%FSLAX46Y46*% %MOMM*%`, absolute, Y-up, identical numbers to C (no origin shift) | n/a | export (H19) |
-| **P**: PnP/CPL | mm, Y-up, board origin = C origin. Bottom-side conventions belong to H19/H23 | CCW plus the family offset (`export/pnp/rotation-db.ts`) | export |
+| **P**: PnP/CPL | mm, Y-up, board origin = C origin. Bottom-side X is not mirrored | CCW as seen from the side the part sits on, plus the family offset (`export/pnp/rotation-db.ts`): top `offset + rotationDeg`, bottom `offset - rotationDeg` | export |
 
 The canonical frame is Y-up integer nm everywhere. Do not introduce floating-point storage units.
 
-For H23: imported back-side parts are stored as `rotationDeg = theta_K + 180` (§3). KiCad `.pos`
-reports bottom-side rotation differently; the delta is H23's to define and is **not verified** here.
+A back-side part is `R(rotationDeg) * M_x` (§3). Seen from the bottom (`x -> -x`) that is
+`M_x * R(rotationDeg) * M_x = R(-rotationDeg)`, hence the minus in P. With `rotationDeg = theta_K + 180`
+it equals `180 - theta_K + offset`, which is what the public KiCad-to-JLCPCB tools write. The formula is
+proven against pad positions (`designer-export.test.ts`); an assembler's placement preview has **not**
+confirmed it yet, so the PnP quarantine stays.
 
 ## 2. Conversion K to C
 

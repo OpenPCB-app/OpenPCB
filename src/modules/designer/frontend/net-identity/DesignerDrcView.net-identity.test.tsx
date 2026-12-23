@@ -20,7 +20,7 @@ beforeEach(() => {
     groups: [{ netId: "old", netName: "Old", reason: "retired", successorNetIds: [active], suggestedNetId: active,
       candidateNetIds: [active], copper: { traceIds: ["t"], viaIds: [], zoneIds: [], freePadIds: [] }, disabledZoneIds: [], rules: [] }],
   }) as DesignerNetIdentityStatus);
-  mocks.api.getPcbProjection.mockImplementation(async () => ({ designId: "a", revision: serverRevision, netNames: { [active]: "Signal" } }) as DesignerPcbProjection);
+  mocks.api.getPcbProjection.mockImplementation(async () => ({ designId: "a", revision: serverRevision, netNames: { [active]: "Signal" }, board: { netClasses: [] } }) as unknown as DesignerPcbProjection);
   host = document.createElement("div"); root = createRoot(host);
   props = { moduleId: "designer", designId: "a", revision: 7, commandScope: crypto.randomUUID(), onShowViolation: vi.fn(),
     netIdentityActions: { dispatchCommand: vi.fn(), onObserved: vi.fn(async (_id, revision) => {

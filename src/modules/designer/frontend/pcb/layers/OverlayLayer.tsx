@@ -95,24 +95,20 @@ function OverlayTextMesh({
       ? RENDER_ORDER.EDGE_CUTS
       : effectiveRenderOrder(overlay.layer, viewSide, "object");
   const rotZ = (overlay.rotationDeg * Math.PI) / 180;
-  // OverlayLayer renders inside the scene's mirror group (scale [-1,1,1] in
-  // bottom view), so text would otherwise display backwards. Wrap each text
-  // in a counter-mirroring group when viewSide is "bottom" so labels stay
-  // readable — same convention `NetTraceLabels` uses. The user-set
-  // `overlay.mirror` flag composes on top.
-  const sceneCounter = viewSide === "bottom" ? -1 : 1;
-  const userMirror = overlay.mirror ? -1 : 1;
-  const scaleX = sceneCounter * userMirror;
+  // This text is artwork, not an annotation: show it as the board will carry
+  // it, also when that is backwards. The scene's mirror group already turns the
+  // board over in bottom view. Mirror first, then rotate, as `textToStrokes`
+  // does for the exported legend.
   return (
     <group
       position={[overlay.positionMm.x, overlay.positionMm.y, 0]}
-      scale={[scaleX, 1, 1]}
+      rotation={[0, 0, rotZ]}
+      scale={[overlay.mirror ? -1 : 1, 1, 1]}
     >
       <EDAText
         position={[0, 0, 0]}
         color={color}
         fontSize={overlay.fontSizeMm}
-        rotation={[0, 0, rotZ]}
         anchorX={anchorXFor(overlay.justify)}
         anchorY="middle"
         opacity={opacity}

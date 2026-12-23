@@ -4,10 +4,15 @@
  * KiCad-derived footprint libraries (which OpenPCB imports) define each
  * package's 0° orientation per the KiCad Library Convention; JLCPCB's assembly
  * machines expect the IPC-7351 zero. The difference is a fixed per-package
- * offset, added to the part rotation before the CPL is written. This is the
- * canonical community database (matthewlai/JLCKicadTools `cpl_rotations_db.csv`)
- * used by the common JLCPCB export tools, matched by footprint-name regex —
- * the FIRST matching rule wins, so order is significant.
+ * offset, added to the part rotation before the CPL is written. The rules and
+ * their order come from the community database
+ * (matthewlai/JLCKicadTools `cpl_rotations_db.csv`), matched by footprint-name
+ * regex.
+ *
+ * Here the FIRST matching rule wins; in JLCKicadTools the LAST one does. The two
+ * give different offsets for `SOP-4_` (0 here, 270 there) and
+ * `VSSOP-8_3.0x3.0mm_P0.65mm` (270 here, 180 there). Which is right has not been
+ * checked against real parts, so look at those two in the assembler's preview.
  *
  * Offsets are degrees CCW-positive. They are empirical and JLCPCB revises them
  * occasionally; always validate a new design against JLCPCB's 3D assembly
@@ -25,8 +30,8 @@ interface RotationRule {
   readonly offsetDeg: number;
 }
 
-// Order mirrors the upstream CSV (first match wins). Keep `^SOP-4_` before the
-// general `^SOP-(?!18_)` so the 0° special-case is not shadowed by 270°.
+// First match wins: keep `^SOP-4_` before the general `^SOP-(?!18_)` so the 0°
+// special case is not shadowed by 270°.
 const ROTATION_RULES: readonly RotationRule[] = [
   { pattern: /^R_Array_Convex_/, offsetDeg: 90 },
   { pattern: /^R_Array_Concave_/, offsetDeg: 90 },

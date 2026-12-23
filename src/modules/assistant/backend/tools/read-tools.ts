@@ -5,6 +5,7 @@ import type {
 } from "agentkit/contracts";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
 import { MODULE_SDK_TOKENS, type DesignerSDK, type DrcReport } from "../../../../sdks";
+import { uncheckedElectrical } from "../../../../shared/drc/unchecked-electrical";
 
 /**
  * Read tools that exist for MCP clients only.
@@ -249,6 +250,8 @@ function makeRunDrcTool(ctx: CoreBackendModuleContext): AiTool {
       const designer = designerOf(ctx);
       if (!designer) return { ...NO_DESIGNER, limits: execCtx.limits };
       const report = designId ? await designer.runDrc(designId) : null;
+      const board = report && (await designer.getPcbProjection(report.designId))?.board;
+      const unchecked = board ? uncheckedElectrical(board.netClasses) : null;
       if (!report) {
         return {
           ok: false,
@@ -265,7 +268,7 @@ function makeRunDrcTool(ctx: CoreBackendModuleContext): AiTool {
         modelData: { ...report, violations: byRelevance(report.violations) },
         summary: drcSummary(report),
         sources: [],
-        warnings: [],
+        warnings: unchecked ? [unchecked] : [],
         truncated: false,
         limits: execCtx.limits,
       };

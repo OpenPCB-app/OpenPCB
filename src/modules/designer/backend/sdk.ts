@@ -146,13 +146,14 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
       );
       const schematic = await store.getSchematicProjection(designId);
       const overrides = await store.listBomOverrides(designId);
+      const head = await store.getDesignHead(designId);
       const bundle = buildExportBundle(
         pcb,
         schematic,
         options ?? {},
         overrides,
-        undefined,
-        await store.getDesignName(designId),
+        head?.updatedAt,
+        head?.name,
       );
       // Sizes only — the artifact text stays here. Callers wanting the bytes
       // use the HTTP export route, which streams a ZIP.

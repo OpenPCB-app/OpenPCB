@@ -10,11 +10,21 @@ import type {
   PartPropertiesJson,
   PcbPlacedPart,
 } from "../../../../../sdks/designer/types";
+import {
+  normalizeTolerance,
+  normalizeValueText,
+  parseComponentValue,
+  passiveKindOf,
+} from "../../../../../shared/domain/component-value";
+import { bomLineCost } from "../../../shared/bom-cost";
 
 const NL = "\r\n";
 
 interface PartContext {
+  /** What the BOM prints: the value as typed, with the tolerance it needs. */
   value: string;
+  /** Equal only for parts that one line may hold. */
+  key: string;
   footprint: string;
   description: string | null;
   refdes: string;
@@ -28,6 +38,8 @@ interface PartContext {
   unitPrice: number | null;
   currency: string | null;
   dnp: boolean;
+  excludeFromBom: boolean;
+  excludeFromPosition: boolean;
   assemblySide: "top" | "bottom" | null;
   notes: string | null;
   warnings: string[];
@@ -38,20 +50,18 @@ export function buildBomProjection(
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[] = [],
 ): BomProjection {
-  const parts = collectParts(pcb, schematic, overrides);
+  const parts = collectParts(pcb, schematic, overrides).filter(
+    (part) => !part.excludeFromBom,
+  );
   const rows = aggregateRows(parts);
   const warnings = rows.flatMap((row) => row.warnings);
   const activeRows = rows.filter((row) => !row.dnp);
-  const currencies = new Set(
-    activeRows
-      .map((row) => row.currency)
-      .filter((currency): currency is string => !!currency),
-  );
-  const allPriced = activeRows.every((row) => row.unitPrice !== null);
+  const costs = activeRows.map(bomLineCost);
+  const currencies = new Set(costs.flatMap((cost) => cost?.currency ?? []));
   const estimatedCost =
-    activeRows.length > 0 && allPriced && currencies.size <= 1
-      ? activeRows.reduce(
-          (sum, row) => sum + (row.unitPrice ?? 0) * row.quantity,
+    activeRows.length > 0 && currencies.size <= 1
+      ? costs.reduce<number | null>(
+          (sum, cost) => (sum === null || !cost ? null : sum + cost.amount),
           0,
         )
       : null;
@@ -187,7 +197,11 @@ export function toLegacyBomRows(rows: readonly BomLine[]): BomRow[] {
   }));
 }
 
-function collectParts(
+/**
+ * Every part with what its properties and overrides make of it. The position
+ * file reads this too, so the two files never disagree about a part.
+ */
+export function collectParts(
   pcb: DesignerPcbProjection,
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[],
@@ -280,13 +294,35 @@ function partContext(
     readPropString(props, "jlc"),
   );
   const footprint = placement?.footprint.name ?? schPart?.footprint.name ?? "";
+  const dnp = override?.dnp ?? readPropBoolean(props, "dnp") ?? false;
+  const { value, valueKey, detail } = readValue(
+    refdes,
+    schPart,
+    schPart?.componentId ?? placement?.componentId ?? "",
+  );
+  const hasPartNumber = !!(manufacturerPartNumber || lcscPartNumber);
   const warnings: string[] = [];
   if (!footprint) warnings.push(`${refdes}: missing footprint`);
-  if (!manufacturerPartNumber && !lcscPartNumber) {
+  if (!hasPartNumber) {
+    if (!schPart?.value.trim()) {
+      warnings.push(
+        value
+          ? `${refdes}: missing value, listed as ${value}`
+          : `${refdes}: missing value`,
+      );
+    }
     warnings.push(`${refdes}: missing MPN or LCSC/JLC part number`);
   }
   return {
-    value: schPart?.value ?? "",
+    value,
+    key: JSON.stringify([
+      valueKey,
+      hasPartNumber ? null : detail,
+      footprint,
+      manufacturerPartNumber,
+      lcscPartNumber,
+      dnp,
+    ]),
     footprint,
     description: readPropString(props, "description"),
     refdes,
@@ -299,78 +335,98 @@ function partContext(
     supplier: override?.supplier ?? readPropString(props, "supplier"),
     unitPrice: override?.unitPrice ?? readPropNumber(props, "unitPrice"),
     currency: override?.currency ?? readPropString(props, "currency"),
-    dnp: override?.dnp ?? readPropBoolean(props, "dnp") ?? false,
+    dnp,
+    excludeFromBom: readPropBoolean(props, "excludeFromBom") ?? false,
+    excludeFromPosition: readPropBoolean(props, "excludeFromPosition") ?? false,
     assemblySide: override?.assemblySide ?? pcbSide(placement) ?? null,
     notes: override?.notes ?? readPropString(props, "notes"),
     warnings,
   };
 }
 
+/**
+ * The value a part is bought by, and how it compares. Quantities compare as
+ * numbers, so 0.1uF and 100nF are one line while another rating is another line.
+ * A part without a value is listed under its symbol name: an NMOS and a PNP in
+ * the same package would otherwise share a line that names neither.
+ */
+function readValue(
+  refdes: string,
+  part: DesignerPlacedPart | null,
+  componentId: string,
+): {
+  value: string;
+  valueKey: unknown;
+  /** Tells parts apart that have no part number: the tolerance, or the component when there is no value. */
+  detail: string;
+} {
+  const typed = part?.value.trim() ?? "";
+  const symbolName = part?.symbol.name ?? "";
+  if (!typed) return { value: symbolName, valueKey: null, detail: componentId };
+  const kind = passiveKindOf(refdes, symbolName);
+  const parsed = kind && parseComponentValue(typed, kind);
+  const tolerance = normalizeTolerance(
+    parsed?.tolerance ??
+      readPropString(part?.propertiesJson.valueStructured ?? null, "tolerance") ??
+      "",
+  );
+  return {
+    value: parsed?.tolerance ? typed : `${typed} ${tolerance}`.trim(),
+    valueKey: parsed
+      ? [kind, parsed.baseValue, parsed.rating]
+      : normalizeValueText(typed),
+    detail: tolerance,
+  };
+}
+
 function aggregateRows(parts: readonly PartContext[]): BomLine[] {
-  const byKey = new Map<
-    string,
-    { first: PartContext; refs: BomLineRef[]; warnings: string[]; description: string | null }
-  >();
+  const byKey = new Map<string, PartContext[]>();
   for (const part of parts) {
-    const key = [
-      part.value,
-      part.footprint,
-      part.manufacturerPartNumber ?? "",
-      part.lcscPartNumber ?? "",
-      part.dnp ? "dnp" : "active",
-    ].join("|");
-    const existing = byKey.get(key);
-    const ref: BomLineRef = {
-      refdes: part.refdes,
-      partId: part.partId,
-      placementId: part.placementId,
-      pcbLayer: part.pcbLayer,
-      dnp: part.dnp,
-    };
-    if (existing) {
-      const differs = differingFields(part, existing.first);
-      existing.refs.push(differs ? { ...ref, differs } : ref);
-      existing.warnings.push(...part.warnings);
-      // Refs in a line may disagree on description; keep the first non-empty.
-      if (!existing.description && part.description) {
-        existing.description = part.description;
-      }
-    } else {
-      byKey.set(key, {
-        first: part,
-        refs: [ref],
-        warnings: [...part.warnings],
-        description: part.description,
-      });
-    }
+    const line = byKey.get(part.key);
+    if (line) line.push(part);
+    else byKey.set(part.key, [part]);
   }
 
   const rows: BomLine[] = [];
-  for (const bucket of byKey.values()) {
-    const refs = [...bucket.refs].sort((a, b) => refdesCompare(a.refdes, b.refdes));
-    const sides = new Set(
-      refs.map((ref) => ref.pcbLayer).filter((side): side is "top" | "bottom" => !!side),
-    );
+  for (const line of byKey.values()) {
+    // The line shows its first reference, which is the part the editor edits.
+    line.sort((a, b) => refdesCompare(a.refdes, b.refdes));
+    const sides = new Set(line.flatMap((part) => part.assemblySide ?? []));
+    const [side = null] = sides;
+    const shown = {
+      ...line[0]!,
+      assemblySide: sides.size > 1 ? ("mixed" as const) : side,
+    };
+    const refs = line.map((part): BomLineRef => {
+      const differs = differingFields(part, shown);
+      return {
+        refdes: part.refdes,
+        partId: part.partId,
+        placementId: part.placementId,
+        pcbLayer: part.pcbLayer,
+        dnp: part.dnp,
+        ...(differs && { differs }),
+      };
+    });
     rows.push({
       id: refs.map((ref) => ref.refdes).join("_"),
       refs,
       refdesList: refs.map((ref) => ref.refdes).join(","),
-      value: bucket.first.value,
-      footprint: bucket.first.footprint,
-      description: bucket.description,
+      value: shown.value,
+      footprint: shown.footprint,
+      // Parts of a line may disagree on the description; the first one wins.
+      description: line.find((part) => part.description)?.description ?? null,
       quantity: refs.length,
-      manufacturer: bucket.first.manufacturer,
-      manufacturerPartNumber: bucket.first.manufacturerPartNumber,
-      lcscPartNumber: bucket.first.lcscPartNumber,
-      supplier: bucket.first.supplier,
-      unitPrice: bucket.first.unitPrice,
-      currency: bucket.first.currency,
-      dnp: bucket.first.dnp,
-      assemblySide:
-        bucket.first.assemblySide ??
-        (sides.size === 1 ? Array.from(sides)[0]! : sides.size > 1 ? "mixed" : null),
-      notes: bucket.first.notes,
-      warnings: bucket.warnings,
+      manufacturer: shown.manufacturer,
+      manufacturerPartNumber: shown.manufacturerPartNumber,
+      lcscPartNumber: shown.lcscPartNumber,
+      supplier: shown.supplier,
+      unitPrice: shown.unitPrice,
+      currency: shown.currency,
+      dnp: shown.dnp,
+      assemblySide: shown.assemblySide,
+      notes: shown.notes,
+      warnings: line.flatMap((part) => part.warnings),
     });
   }
   rows.sort((a, b) => refdesCompare(a.refs[0]?.refdes ?? "", b.refs[0]?.refdes ?? ""));
@@ -389,7 +445,7 @@ const PER_PART_FIELDS = [
 
 function differingFields(
   part: PartContext,
-  shown: PartContext,
+  shown: Pick<BomLine, (typeof PER_PART_FIELDS)[number]>,
 ): BomLineRef["differs"] {
   const names = PER_PART_FIELDS.filter((name) => part[name] !== shown[name]);
   return names.length > 0

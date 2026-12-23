@@ -118,9 +118,13 @@ async function postJson(
   );
 }
 
-/** A capacitor with a real 0603 SMD footprint; returns the component id. */
+/**
+ * A capacitor with a real 0603 SMD footprint; returns the component id.
+ * `editFootprint` changes the `.kicad_mod` text before it is imported.
+ */
 export async function importCapacitorComponent(
   server: TestServer,
+  editFootprint: (content: string) => string = (content) => content,
 ): Promise<string> {
   const symbolLibrary = {
     fileName: "C.kicad_sym",
@@ -129,9 +133,11 @@ export async function importCapacitorComponent(
   const footprints = [
     {
       fileName: "C_0603_1608Metric.kicad_mod",
-      content: await Bun.file(
-        getKicadFixturePath("C_0603_1608Metric.kicad_mod"),
-      ).text(),
+      content: editFootprint(
+        await Bun.file(
+          getKicadFixturePath("C_0603_1608Metric.kicad_mod"),
+        ).text(),
+      ),
     },
   ];
   const inspect = await postJson(

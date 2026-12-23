@@ -17,7 +17,7 @@ interface DxfImportModalProps {
  * DXF → board outline import. Reads a `.dxf` client-side, POSTs it to the
  * read-only inspect endpoint, lets the user pick which closed loop becomes the
  * outline (never silently guesses when several exist), then applies it through
- * the normal outline command. Inner loops are surfaced but not imported in v1.
+ * the normal outline command. Inner loops are not imported, and the dialog says so.
  */
 export function DxfImportModal({
   backendURL,
@@ -183,6 +183,14 @@ export function DxfImportModal({
                 ))
               )}
             </div>
+
+            {result.loops.length > 1 ? (
+              <p role="status" className="text-xs text-status-warning">
+                {result.loops.length - 1} other{" "}
+                {result.loops.length === 2 ? "loop" : "loops"} will not be
+                imported. Add mounting holes with the Hole tool.
+              </p>
+            ) : null}
 
             {result.diagnostics.length > 0 ? (
               <ul className="max-h-24 list-disc space-y-0.5 overflow-y-auto rounded-control border border-status-warning/30 bg-status-warning-soft px-4 py-1.5 text-[11px] text-status-warning">

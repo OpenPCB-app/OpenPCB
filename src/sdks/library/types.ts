@@ -276,6 +276,9 @@ export interface LibraryFootprintPlacementSnapshot {
   generation?: FootprintGenerationStamp;
   /** The row's `provenance.derivationHash` (post-processed footprints) at build time. */
   derivationHash?: string | null;
+  /** The footprint's own wish to stay out of the pick-and-place file / the BOM. */
+  excludeFromPosition?: boolean;
+  excludeFromBom?: boolean;
 }
 
 export interface LibraryComponentPlacementDetail {

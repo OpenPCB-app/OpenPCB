@@ -486,7 +486,8 @@ async function bomDownloadName(
   designId: string,
   kind: BomExportKind,
 ): Promise<string> {
-  const bundle = exportBundleName(designId, await store.getDesignName(designId));
+  const head = await store.getDesignHead(designId);
+  const bundle = exportBundleName(designId, head?.name);
   return bomExportFileName(bundle, kind);
 }
 
@@ -3580,13 +3581,15 @@ export function registerRoutes(
         : {};
       const options = parseExportOptions(rawBody);
 
+      const head = await store.getDesignHead(designId);
+      if (!head) throw new NotFoundError(`Design '${designId}' not found`);
       const bundle = buildExportBundle(
         pcb,
         schematic,
         options,
         overrides,
-        undefined,
-        await store.getDesignName(designId),
+        head.updatedAt,
+        head.name,
       );
 
       // Dataset capture (WP-D4): export is a milestone — snapshot + per-net
@@ -3599,7 +3602,7 @@ export function registerRoutes(
       // E2E can inspect contents without re-parsing the archive.
       const format = (query.get("format") ?? "json").toLowerCase();
       if (format === "zip") {
-        const zip = packZip(bundle.artifacts);
+        const zip = packZip(bundle.artifacts, new Date(head.updatedAt));
         return new Response(zip, {
           status: 200,
           headers: {

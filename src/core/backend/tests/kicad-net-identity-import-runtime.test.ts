@@ -60,7 +60,7 @@ function project(namedZero = false): Uint8Array {
       (zone (net 1) (net_name "SIG") (layer "F.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))
       (zone (net 4) (net_name "missing") (layer "B.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))))`,
   };
-  return packZip(Object.entries(files).map(([fileName, text]) => ({ kind: "csv.bom" as const, fileName, text })));
+  return packZip(Object.entries(files).map(([fileName, text]) => ({ kind: "csv.bom" as const, fileName, text })), new Date());
 }
 
 function persistedSource(): string {

@@ -6,45 +6,33 @@
  * float arithmetic (plan: "param calc lives in the deterministic expander").
  */
 
+import { parseMagnitude } from "../../../../shared/domain/component-value";
 import type { IrParamValue } from "./ir";
 
-const SI_PREFIX: Record<string, number> = {
-  p: 1e-12,
-  n: 1e-9,
-  u: 1e-6,
-  µ: 1e-6,
-  μ: 1e-6,
-  m: 1e-3,
-  k: 1e3,
-  K: 1e3,
-  M: 1e6,
-  G: 1e9,
-};
+const UNIT_NAME = { V: "volts", A: "amps" } as const;
 
 /**
- * Parse an SI-suffixed magnitude ("330", "4.7k", "10µF", "3.3V", "10mA") to a
- * plain number in base units. Unit letters (F/V/A/Ω/ohm) are stripped; only the
- * SI multiplier prefix is honoured. Returns null when unparseable.
+ * Read a numeric param. The default stands in only for a param that was not
+ * given: one that was given but cannot be read must not turn into another
+ * value, so it stops the compile with a message the model can act on.
  */
-export function parseSiValue(raw: IrParamValue | undefined): number | null {
-  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
-  if (typeof raw !== "string") return null;
-  const m = /^\s*([+-]?\d+(?:\.\d+)?)\s*([pnuµμmkKMG]?)\s*(?:F|V|A|Ω|ohm|R|Hz)?\s*$/i.exec(raw);
-  if (!m) return null;
-  const mant = Number.parseFloat(m[1]!);
-  if (!Number.isFinite(mant)) return null;
-  const mult = m[2] ? (SI_PREFIX[m[2]] ?? 1) : 1;
-  return mant * mult;
-}
-
-/** Read a numeric param with a fallback default. */
 export function numParam(
   params: Record<string, IrParamValue> | undefined,
   key: string,
+  unit: keyof typeof UNIT_NAME,
   fallback: number,
 ): number {
-  const v = parseSiValue(params?.[key]);
-  return v === null ? fallback : v;
+  const raw = params?.[key];
+  if (raw === undefined || raw === null) return fallback;
+  const value = typeof raw === "string" ? parseMagnitude(raw, unit) : raw;
+  // "10MA" reads as megaamps, which no circuit here carries: it was meant as 10mA.
+  const slip = unit === "A" && typeof raw === "string" && Number(value) >= 1e6;
+  if (typeof value !== "number" || !Number.isFinite(value) || slip) {
+    throw new Error(
+      `Cannot read ${key} ${JSON.stringify(raw)}. Give a plain number in ${UNIT_NAME[unit]}.`,
+    );
+  }
+  return value;
 }
 
 const E12 = [1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2];
@@ -76,9 +64,15 @@ function roundSig(v: number): number {
 export function formatOhms(value: number): string {
   if (value >= 1e6) return `${trim(value / 1e6)}MΩ`;
   if (value >= 1e3) return `${trim(value / 1e3)}kΩ`;
+  if (value > 0 && value < 1) return `${trim(value * 1e3)}mΩ`;
   return `${trim(value)}Ω`;
 }
 
+/** Format a power or a current: 0.0273 W → "27.3mW", 1.5 A → "1.5A". */
+export function formatMilli(value: number, unit: "W" | "A"): string {
+  return value < 1 ? `${trim(value * 1e3)}m${unit}` : `${trim(value)}${unit}`;
+}
+
 function trim(v: number): string {
-  return Number.parseFloat(v.toFixed(2)).toString();
+  return Number(v.toPrecision(3)).toString();
 }

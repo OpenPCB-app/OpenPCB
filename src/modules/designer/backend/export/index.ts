@@ -44,6 +44,10 @@ export function buildExportBundle(
   schematic: DesignerSchematicProjection | null,
   options: GerberExportOptions = {},
   bomOverrides: readonly BomOverride[] = [],
+  /**
+   * The date written into the files. Callers pass the design's last change, so
+   * that exporting one revision twice gives the same bytes.
+   */
   createdAt: string = new Date().toISOString(),
   /** The design's name: names the bundle, every file in it and the job's ProjectId. */
   designName: string | null = null,

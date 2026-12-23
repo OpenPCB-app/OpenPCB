@@ -182,6 +182,7 @@ import {
 import { defaultNetClassId, effectiveNetClassId } from "../../../shared/pcb-areas/net-class-resolver";
 import { isTraceCoveredByPour } from "../../../shared/rendering/copper-fill/copper-fill-geometry";
 import { buildProjectionPours } from "../../../shared/rendering/copper-fill/projection-pours";
+import { overlayTextMirrorFor } from "../../../shared/rendering/pcb/artwork/overlay-text";
 import { zonePourNets } from "../../../shared/pcb-areas";
 import {
   validateTraceAgainstFab,
@@ -2286,7 +2287,7 @@ export function executeDesignerCommand(
       text: command.text,
       fontSizeMm: command.fontSizeMm,
       rotationDeg: command.rotationDeg,
-      mirror: command.mirror ?? false,
+      mirror: command.mirror ?? overlayTextMirrorFor(command.layer),
       justify: command.justify ?? ("center" as const),
       lockedAt: null,
     };
@@ -2323,7 +2324,15 @@ export function executeDesignerCommand(
       ...(command.rotationDeg !== undefined
         ? { rotationDeg: command.rotationDeg }
         : {}),
-      ...(command.mirror !== undefined ? { mirror: command.mirror } : {}),
+      // Moving the text to the other side flips it, so that it keeps reading
+      // the way it did. An explicit `mirror` wins.
+      mirror:
+        command.mirror ??
+        (command.layer !== undefined &&
+        overlayTextMirrorFor(command.layer) !==
+          overlayTextMirrorFor(existing.layer)
+          ? !existing.mirror
+          : existing.mirror),
       ...(command.justify !== undefined ? { justify: command.justify } : {}),
       ...(command.locked === undefined
         ? {}

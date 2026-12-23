@@ -13,7 +13,7 @@
  */
 
 import type { IrParamValue } from "./ir";
-import { ceilE12, formatOhms, numParam } from "./units";
+import { ceilE12, formatMilli, formatOhms, numParam } from "./units";
 
 /** A pin within a block, addressed by part handle + symbol pin number/name. */
 export interface BlockPin {
@@ -54,11 +54,18 @@ const ledIndicator: BlockDef = {
   recipe: "led_indicator",
   ports: ["IN", "GND"],
   expand(params) {
-    const vsupply = numParam(params, "supplyV", 5);
-    const vf = numParam(params, "vf", 2.0);
-    const iled = numParam(params, "currentA", 0.01);
+    const vsupply = numParam(params, "supplyV", "V", 5);
+    const vf = numParam(params, "vf", "V", 2.0);
+    const iled = numParam(params, "currentA", "A", 0.01);
+    if (!(iled > 0)) throw new Error("currentA must be above 0.");
+    if (!(vsupply > vf)) {
+      throw new Error(
+        `The supply (${vsupply}V) must be above the LED forward voltage (${vf}V): no series resistor sets the current otherwise.`,
+      );
+    }
     const raw = (vsupply - vf) / iled;
     const rValue = ceilE12(raw);
+    const power = (vsupply - vf) ** 2 / rValue;
     return {
       parts: [
         { handle: "R", role: "resistor", refPrefix: "R", value: formatOhms(rValue) },
@@ -71,7 +78,7 @@ const ledIndicator: BlockDef = {
         GND: { part: "D", pin: "1" }, // LED cathode (K / pin "1")
       },
       assumptions: [
-        `R = (Vsupply ${vsupply}V − Vf ${vf}V) / I ${(iled * 1000).toFixed(0)}mA ≈ ${raw.toFixed(0)}Ω → ${formatOhms(rValue)} (E12)`,
+        `R = (Vsupply ${vsupply}V − Vf ${vf}V) / I ${formatMilli(iled, "A")} ≈ ${formatOhms(raw)} → ${formatOhms(rValue)} (E12); it dissipates ${formatMilli(power, "W")}, so its power rating must be higher`,
       ],
     };
   },

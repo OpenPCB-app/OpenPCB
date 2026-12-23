@@ -282,9 +282,9 @@ export interface DesignerStore {
   listDesignCreationReceipts(actorScope: string, operationId: string): Promise<DesignerDesignCreationReceipt[]>;
   listDesigns(): Promise<DesignerDesignSummary[]>;
   getDesign(designId: string): Promise<DesignerDesignRecord | null>;
-  getDesignHead(designId: string): Promise<Pick<DesignerDesignSummary, "name" | "revision"> | null>;
-  /** Just the head row's name — for export file names; null when missing. */
-  getDesignName(designId: string): Promise<string | null>;
+  getDesignHead(
+    designId: string,
+  ): Promise<Pick<DesignerDesignSummary, "name" | "revision" | "updatedAt"> | null>;
   updateDesign(
     designId: string,
     input: { name: string },
@@ -737,20 +737,15 @@ export function createDesignerStore(
     async getDesignHead(designId) {
       return (
         db
-          .select({ name: designHeads.name, revision: designHeads.revision })
+          .select({
+            name: designHeads.name,
+            revision: designHeads.revision,
+            updatedAt: designHeads.updatedAt,
+          })
           .from(designHeads)
           .where(eq(designHeads.id, designId))
           .get() ?? null
       );
-    },
-
-    async getDesignName(designId) {
-      const head = db
-        .select({ name: designHeads.name })
-        .from(designHeads)
-        .where(eq(designHeads.id, designId))
-        .get();
-      return head?.name ?? null;
     },
 
     async updateDesign(designId, input) {

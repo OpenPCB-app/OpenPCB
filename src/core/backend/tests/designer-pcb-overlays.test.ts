@@ -141,6 +141,56 @@ describe("designer PCB overlay primitives (F5)", () => {
     expect(proj2?.overlayTexts[0]?.layer).toBe("B.SilkS");
   });
 
+  test("text on the back is mirrored unless told otherwise, and flips when it changes sides", async () => {
+    isolateTestDb("overlay-text-mirror");
+    const { moduleRuntime } = await createRuntime();
+    const sdk = moduleRuntime
+      .getSdkRegistry()
+      .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+    const design = await sdk.createDesign({ name: "Mirror text" });
+    let n = 0;
+    const run = async (command: DesignerCommandEnvelope["command"]) => {
+      const revision = (await sdk.getPcbProjection(design.id))!.revision;
+      const result = await sdk.dispatchCommand(
+        design.id,
+        envelope(design.id, `cmd-${(n += 1)}`, SESSION, revision, command),
+      );
+      if (!result.ok) throw new Error(result.code);
+      return result.createdEntityId ?? "";
+    };
+    const add = (layer: "F.SilkS" | "B.SilkS" | "B.Fab", mirror?: boolean) =>
+      run({
+        type: "pcb_add_overlay_text",
+        layer,
+        positionMm: { x: 0, y: 0 },
+        text: "F7",
+        fontSizeMm: 1,
+        rotationDeg: 0,
+        ...(mirror === undefined ? {} : { mirror }),
+      });
+    const mirrorOf = async (id: string) =>
+      (await sdk.getPcbProjection(design.id))!.overlayTexts.find((t) => t.id === id)!.mirror;
+
+    const front = await add("F.SilkS");
+    const back = await add("B.SilkS");
+    expect(await mirrorOf(front)).toBe(false);
+    expect(await mirrorOf(back)).toBe(true);
+    expect(await mirrorOf(await add("B.Fab"))).toBe(true);
+    const plainBack = await add("B.SilkS", false);
+    expect(await mirrorOf(plainBack)).toBe(false);
+
+    const update = (overlayTextId: string, patch: object) =>
+      run({ type: "pcb_update_overlay_text", overlayTextId, ...patch });
+    await update(front, { layer: "B.SilkS" });
+    expect(await mirrorOf(front)).toBe(true);
+    await update(front, { layer: "B.Fab" });
+    expect(await mirrorOf(front)).toBe(true);
+    await update(front, { layer: "F.SilkS", mirror: true });
+    expect(await mirrorOf(front)).toBe(true);
+    await update(plainBack, { text: "F8" });
+    expect(await mirrorOf(plainBack)).toBe(false);
+  });
+
   test("add overlay rect shape with fill", async () => {
     isolateTestDb("overlay-rect");
     const { moduleRuntime } = await createRuntime();

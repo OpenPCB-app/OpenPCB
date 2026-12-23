@@ -7,7 +7,7 @@ import type {
   PartPropertiesJson,
   PcbPlacedPart,
 } from "../../../../../sdks/designer/types";
-import { buildBomProjection } from "../bom/writer";
+import { collectParts } from "../bom/writer";
 import { footprintRotationOffsetDeg } from "./rotation-db";
 
 /**
@@ -18,11 +18,19 @@ import { footprintRotationOffsetDeg } from "./rotation-db";
  * - `Mid X` / `Mid Y` are placement centroids in **millimeters**, board-origin
  *   coordinates. OpenPCB's board space is Cartesian Y-up (matches the camera /
  *   fab convention), so no Y-flip or bottom-side X-mirror is applied.
- * - `Rotation` is degrees CCW, footprint-family corrected (see `rotation-db`),
- *   bottom-side mirrored, normalized to [0, 360).
+ * - `Rotation` is degrees CCW **as seen when looking at the side the part sits
+ *   on**, measured from the part's own zero position, normalized to [0, 360).
+ *   Top: `rotationDeg + offset`. Bottom: `offset - rotationDeg`, because
+ *   OpenPCB stores a bottom part as "mirror X, then rotate CCW as seen from the
+ *   top", and turning the board over reverses the sense of a rotation. `offset`
+ *   is the footprint family's (see `rotation-db`); it belongs to the part, so
+ *   it is added on both sides. In KiCad's terms (`rotationDeg = theta + 180`
+ *   on the back) this is `180 - theta + offset`, the formula of the public
+ *   KiCad-to-JLCPCB tools (JLCKicadTools, kicad-jlcpcb-tools).
  * - `Layer` is `Top` or `Bottom` (title-case, JLCPCB canonical).
  * - Only **surface-mount** parts are emitted; through-hole and DNP parts are
- *   omitted (the assembly machine does not place them).
+ *   omitted (the assembly machine does not place them), and so is a part with
+ *   `propertiesJson.excludeFromPosition` (a test point, a net tie).
  */
 
 const NL = "\r\n";
@@ -40,20 +48,17 @@ export function buildPnpCsv(
     partById.set(part.id, part);
   }
 
-  // DNP parts are excluded from the CPL. Reuse the BOM projection's per-part DNP
-  // resolution (propertiesJson.dnp + part-bound overrides) so PnP and BOM never
-  // disagree about what is populated — keyed by placement, never by refdes.
-  const dnpPlacementIds = new Set<string>();
-  for (const row of buildBomProjection(pcb, schematic, overrides).rows) {
-    for (const ref of row.refs) {
-      if (ref.dnp && ref.placementId) dnpPlacementIds.add(ref.placementId);
-    }
-  }
+  // Keyed by placement, never by refdes.
+  const omitted = new Set(
+    collectParts(pcb, schematic, overrides)
+      .filter((part) => part.dnp || part.excludeFromPosition)
+      .map((part) => part.placementId),
+  );
 
   const rows: CentroidRow[] = [];
   for (const placement of pcb.placements) {
     if (!isSurfaceMount(placement)) continue;
-    if (dnpPlacementIds.has(placement.id)) continue;
+    if (omitted.has(placement.id)) continue;
     const part = partById.get(placement.partId) ?? null;
     const refdes = part?.reference ?? placement.reference;
     const layer: "top" | "bottom" =
@@ -92,14 +97,10 @@ function isSurfaceMount(placement: PcbPlacedPart): boolean {
 }
 
 /**
- * CPL rotation in JLCPCB's convention: the footprint-family offset (KiCad-zero
- * → IPC-zero) added to the placement angle, then — for bottom-side parts —
- * mirrored about 180°.
- *
- * The bottom-side `(180 - r)` transform follows JLCPCB's documented assembly
- * convention. OpenPCB's placement model differs from KiCad's, so bottom-side
- * parts should be VALIDATED against JLCPCB's 3D preview. A per-part absolute
- * override (`propertiesJson.pnpRotation`, deg) bypasses both steps.
+ * See the file header for the convention. JLCPCB has changed how it reads
+ * bottom rotations before, so check an order in its placement preview. A
+ * per-part absolute override (`propertiesJson.pnpRotation`, deg) replaces the
+ * computed angle.
  */
 function cplRotationDeg(
   placement: PcbPlacedPart,
@@ -107,9 +108,11 @@ function cplRotationDeg(
 ): number {
   if (overrideDeg !== null) return normalizeAngle(overrideDeg);
   const offset = footprintRotationOffsetDeg(placement.footprint.name);
-  const base = placement.rotationDeg + offset;
-  const cpl = placement.layer === "B.Cu" ? 180 - base : base;
-  return normalizeAngle(cpl);
+  return normalizeAngle(
+    placement.layer === "B.Cu"
+      ? offset - placement.rotationDeg
+      : offset + placement.rotationDeg,
+  );
 }
 
 function readPnpRotation(props: PartPropertiesJson | null): number | null {

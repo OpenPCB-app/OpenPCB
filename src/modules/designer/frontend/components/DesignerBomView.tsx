@@ -1,4 +1,5 @@
 import { useFeatureFlag } from "@/feature-flags";
+import { bomLineCost } from "../../shared/bom-cost";
 import { MANUFACTURING_UNAVAILABLE } from "../../shared/capability-policy";
 import { useGlobalShortcut } from "@shared/frontend/keyboard/use-global-shortcut";
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
@@ -246,14 +247,24 @@ function DesignBomView({
     let extended = 0;
     let withoutMpn = 0;
     let excluded = 0;
+    const currencies = new Set<string>();
     for (const row of rows) {
       parts += row.quantity;
       if (row.dnp) continue;
       if (!hasPartNumber(row)) withoutMpn += 1;
-      if (row.unitPrice != null) extended += row.unitPrice * row.quantity;
-      else excluded += 1;
+      const cost = bomLineCost(row);
+      if (cost) {
+        extended += cost.amount;
+        if (cost.currency) currencies.add(cost.currency);
+      } else excluded += 1;
     }
-    return { parts, extended, withoutMpn, excluded };
+    return {
+      parts,
+      // Amounts in different currencies have no sum.
+      extended: currencies.size > 1 ? null : extended,
+      withoutMpn,
+      excluded,
+    };
   }, [rows]);
 
   const isChecked = (row: BomLine): boolean =>
@@ -554,7 +565,7 @@ function BomRow({
 }): ReactElement {
   const tier = TIERS[severityOf(row)];
   const partNumber = row.manufacturerPartNumber ?? row.lcscPartNumber ?? null;
-  const ext = row.unitPrice != null ? row.unitPrice * row.quantity : null;
+  const cost = bomLineCost(row);
   return (
     <TableRow
       cols={COLS}
@@ -617,10 +628,10 @@ function BomRow({
         </span>
       )}
       <span className="text-right font-mono text-2xs text-text-secondary">
-        {row.unitPrice == null ? "—" : money(row.unitPrice, currency, 3)}
+        {money(row.unitPrice, row.currency ?? currency, 3)}
       </span>
       <span className="text-right font-mono text-2xs text-text">
-        {ext === null ? "—" : money(ext, currency)}
+        {money(cost?.amount ?? null, cost?.currency ?? currency)}
       </span>
     </TableRow>
   );

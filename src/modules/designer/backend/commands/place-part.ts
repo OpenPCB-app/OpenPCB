@@ -118,20 +118,24 @@ export function recomputePinWorldPositions(
 
 /**
  * Seed a placement's `propertiesJson` with the library component's sourcing
- * (plus its description) so the BOM is populated without a manual override.
- * Only non-empty fields are written (keys match what the BOM writer reads);
- * returns `"{}"` when the component carries none of it.
+ * (plus its description) so the BOM is populated without a manual override, and
+ * with the footprint's wish to stay out of the assembly files. Only non-empty
+ * fields are written (keys match what the BOM writer reads); returns `"{}"`
+ * when the library carries none of it.
  */
 export function buildSourcingPropertiesJson(
   component: LibraryComponentPlacementDetail["component"],
+  footprint?: LibraryComponentPlacementDetail["footprint"],
 ): string {
-  const props: Record<string, string> = {};
+  const props: Record<string, string | boolean> = {};
   if (component.manufacturer) props.manufacturer = component.manufacturer;
   if (component.manufacturerPartNumber)
     props.manufacturerPartNumber = component.manufacturerPartNumber;
   if (component.lcscPartNumber) props.lcscPartNumber = component.lcscPartNumber;
   if (component.supplier) props.supplier = component.supplier;
   if (component.description) props.description = component.description;
+  if (footprint?.excludeFromPosition) props.excludeFromPosition = true;
+  if (footprint?.excludeFromBom) props.excludeFromBom = true;
   return JSON.stringify(props);
 }
 
@@ -158,6 +162,6 @@ export function buildPlacePartPayload(
     symbol: detail.symbol,
     footprint: detail.footprint,
     pins: buildPins(partId, detail, positionNm, normalizedRotation, mirrored),
-    propertiesJson: buildSourcingPropertiesJson(detail.component),
+    propertiesJson: buildSourcingPropertiesJson(detail.component, detail.footprint),
   };
 }

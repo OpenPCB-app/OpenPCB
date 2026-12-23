@@ -28,6 +28,7 @@ import { freePadItemKey } from "../../../shared/pcb-connectivity/copper-items";
 import { freePadCopperShape } from "../../../shared/pcb-geometry/pad-geometry";
 import { createHash } from "node:crypto";
 import { exportBundleName } from "../../../sdks/designer/pcb-helpers";
+import { padWorldPositionMm } from "../../../shared/pcb-geometry/pad-geometry";
 import type {
   BomOverride,
   DesignerPcbProjection,
@@ -457,11 +458,40 @@ describe("Gerber X2 writer", () => {
     expect(flashes.length).toBe(2);
   });
 
-  test("net attribute escapes commas in net names", () => {
+  test("a net name survives the X2 attribute, whatever is in it", () => {
     const proj = fixtureProjection();
     proj.netNames["n-vcc"] = "VCC,WEIRD";
-    const out = buildGerberLayer(proj, "copper.top", []);
-    expect(out).toContain("%TO.N,VCC\\2CWEIRD*%");
+    expect(buildGerberLayer(proj, "copper.top", [])).toContain(
+      "%TO.N,VCC\\u002CWEIRD*%",
+    );
+    for (const name of ["SIG,1", "A*B", "50%", "A\\B", "\\u002C", "Ω_µ"]) {
+      proj.netNames["n-vcc"] = name;
+      const values = [
+        ...buildGerberLayer(proj, "copper.top", []).matchAll(/^%TO\.N,(.*)\*%$/gm),
+      ].map(([, raw]) =>
+        raw!.replace(/\\u([0-9A-F]{4})/g, (_, hex: string) =>
+          String.fromCharCode(Number.parseInt(hex, 16)),
+        ),
+      );
+      expect(values).toContain(name);
+    }
+  });
+
+  test.each([
+    [null, "R,0.9X0.9*%"],
+    [-0.3, "R,0.4X0.4*%"],
+    [0, "R,1X1*%"],
+    [-0.5, null],
+  ])("a free pad's own paste setting %p replaces the board's", (own, aperture) => {
+    const proj = {
+      ...fixtureProjection(),
+      placements: [],
+      freePads: [{ ...freePad("p"), solderPasteExpansionMm: own }],
+    };
+    proj.board = { ...proj.board, solderPasteExpansionMm: -0.05 };
+    const out = buildGerberLayer(proj, "paste.top", []);
+    if (aperture) expect(out).toContain(aperture);
+    else expect(out).not.toContain("D03*");
   });
 
   test("roundrect pad emits aperture macro with signed corner coords", () => {
@@ -697,6 +727,41 @@ describe("Gerber X2 writer", () => {
     proj.zones = [boardZoneRow("F.Cu", "n-vcc")];
     // B.Cu has no board zone row → no pour regions.
     expect(buildGerberLayer(proj, "copper.bottom", [])).not.toContain("G36*");
+  });
+
+  test("bottom text is the top text turned over", () => {
+    const strokes = (layer: "F.SilkS" | "B.SilkS", mirror: boolean) => {
+      const proj = {
+        ...fixtureProjection(),
+        placements: [],
+        overlayShapes: [],
+        overlayTexts: [
+          {
+            id: "t",
+            layer,
+            mirror,
+            text: "F7",
+            positionMm: { x: 10, y: 10 },
+            fontSizeMm: 2,
+            rotationDeg: 0,
+            justify: "center" as const,
+            lockedAt: null,
+          },
+        ],
+      };
+      const file = buildGerberLayer(
+        proj,
+        layer === "F.SilkS" ? "silk.top" : "silk.bottom",
+        [],
+      );
+      return parseGerber(file).strokes.map((s) => s.points.map(({ xMm, yMm }) => ({ xMm, yMm })));
+    };
+    const top = strokes("F.SilkS", false);
+    expect(top.length).toBeGreaterThan(0);
+    const turnedOver = strokes("B.SilkS", true).map((stroke) =>
+      stroke.map(({ xMm, yMm }) => ({ xMm: Math.round((20 - xMm) * 1e6) / 1e6, yMm })),
+    );
+    expect(turnedOver).toEqual(top);
   });
 
   test("silkscreen text is rasterized to stroke polylines (no deferral)", () => {
@@ -1104,6 +1169,16 @@ describe("Excellon drill writer", () => {
     expect(out).not.toMatch(/T\d+C3\.200/);
     const toolDefs = out.match(/^T\d+C\d/gm) ?? [];
     expect(toolDefs.length).toBe(2);
+  });
+
+  test("drills that are written alike share one tool", () => {
+    const base = fixtureProjection();
+    const vias = [0.3048, 0.3051, 0.3004, 0.2996].map((drillMm, i) => ({
+      ...base.vias[0]!, id: `v${i}`, drillMm, centerMm: { x: i, y: 1 },
+    }));
+    const out = buildExcellonDrill({ ...base, placements: [], freePads: [], vias }, [], "PTH");
+    expect(out.match(/^T\d+C.*$/gm)).toEqual(["T1C0.305", "T2C0.300"]);
+    expect(out.match(/^X.*$/gm)).toHaveLength(4);
   });
 
   test("NPTH file contains only unplated drills (mounting holes)", () => {
@@ -1746,14 +1821,48 @@ describe("Pick-and-place CSV writer", () => {
     );
   });
 
-  test("bottom-side rotation mirrored about 180; layer is Bottom", () => {
+  test("bottom-side rotation is counted as seen from the bottom; layer is Bottom", () => {
     const proj = fixtureProjection();
     const r1 = proj.placements[1]!;
     r1.layer = "B.Cu";
-    r1.rotationDeg = 30; // 0603 has no offset → 180 - 30 = 150.
+    // 0603 has no offset. 30° CCW from the top is 30° CW from the bottom.
+    r1.rotationDeg = 30;
     expect(buildPnpCsv(proj, null)).toContain(
-      "R1,,R_0603_1608Metric,22.0000,10.0000,150.00,Bottom",
+      "R1,,R_0603_1608Metric,22.0000,10.0000,330.00,Bottom",
     );
+  });
+
+  const pin = (number: string, x: number, y: number) =>
+    ({ id: number, number, shape: "rect", centerMm: { x, y }, widthMm: 0.5, heightMm: 0.5, rotationDeg: 0 }) as const;
+  // Pads in the KiCad library position; `zero` is the turn from the assembler's
+  // zero position to it (the table in rotation-db.ts).
+  test.each([
+    ["LED_0603_1608Metric", 0, [pin("1", -0.8, 0), pin("2", 0.8, 0)]],
+    ["SOT-223-3_TabPin2", 180, [pin("1", -3.15, 2.3), pin("2", 3.15, 0), pin("3", -3.15, -2.3)]],
+    ["SOT-23", 270, [pin("1", -0.95, 0.95), pin("2", -0.95, -0.95), pin("3", 0.95, 0)]],
+    ["QFN-16-1EP_3x3mm_P0.5mm", 270, [pin("1", -1.45, 0.75), pin("5", -0.75, -1.45), pin("9", 1.45, -0.75), pin("13", 0.75, 1.45)]],
+    ["R_Array_Convex_4x0603", 90, [pin("1", -0.8, 1.2), pin("5", 0.8, -1.2)]],
+  ] as const)("%s: the angle matches where the pads are, on both sides", (name, zero, pads) => {
+    for (const layer of ["F.Cu", "B.Cu"] as const) {
+      for (const rotationDeg of [0, 90, 180, 270, 30]) {
+        const proj = fixtureProjection();
+        const part = proj.placements[1]!;
+        Object.assign(part, { layer, mirrored: layer === "B.Cu", rotationDeg });
+        part.footprint = { ...part.footprint, name, preview: { ...part.footprint.preview!, pads: [...pads] } };
+        const row = buildPnpCsv(proj, null).split("\r\n").find((line) => line.startsWith("R1,"))!;
+        const turn = ((Number(row.split(",")[5]) - zero) * Math.PI) / 180;
+        // Turning the library pads by the reported angle must land every pad
+        // where it is on the board, seen from the part's own side.
+        for (const pad of pads) {
+          const world = padWorldPositionMm(part, pad);
+          const seenX = (world.x - part.positionMm.x) * (layer === "B.Cu" ? -1 : 1);
+          const seenY = world.y - part.positionMm.y;
+          const { x, y } = pad.centerMm;
+          expect(seenX).toBeCloseTo(x * Math.cos(turn) - y * Math.sin(turn), 6);
+          expect(seenY).toBeCloseTo(x * Math.sin(turn) + y * Math.cos(turn), 6);
+        }
+      }
+    }
   });
 
   test("excludes DNP parts from the CPL", () => {
@@ -2003,6 +2112,25 @@ describe("export orchestrator", () => {
     expect(hit).not.toContain(proj.placements[0]!.id);
   });
 
+  test("preflight names silkscreen text that reads backwards", () => {
+    const text = (id: string, layer: "F.SilkS" | "B.SilkS" | "B.Fab", mirror: boolean) => ({
+      id, layer, mirror, text: id, positionMm: { x: 5, y: 5 }, fontSizeMm: 1,
+      rotationDeg: 0, justify: "center" as const, lockedAt: null,
+    });
+    const proj = {
+      ...fixtureProjection(),
+      overlayTexts: [
+        text("old", "B.SilkS", false),
+        text("good", "B.SilkS", true),
+        text("front", "F.SilkS", false),
+        text("fab", "B.Fab", false),
+      ],
+    };
+    expect(buildExportBundle(proj, null).warnings).toContain(
+      '1 silkscreen text(s) will read backwards on the board: "old". Select each one and change Mirrored.',
+    );
+  });
+
   test("preflight warns when the board has no outline", () => {
     const proj = fixtureProjection();
     (proj.board as { outline: unknown }).outline = null;
@@ -2018,7 +2146,7 @@ describe("export orchestrator", () => {
 describe("ZIP packager", () => {
   test("produces a valid PKZip archive signature", () => {
     const result = buildExportBundle(fixtureProjection(), null);
-    const zip = packZip(result.artifacts);
+    const zip = packZip(result.artifacts, new Date());
     // Local file header signature 0x04034b50 little-endian.
     expect(zip[0]).toBe(0x50);
     expect(zip[1]).toBe(0x4b);
@@ -2029,6 +2157,14 @@ describe("ZIP packager", () => {
     expect(Array.from(tail)).toEqual([0x50, 0x4b, 0x05, 0x06]);
   });
 
+  test("the same files and date give the same bytes in every time zone", () => {
+    const files = [{ kind: "csv.bom" as const, fileName: "a.csv", text: "a" }];
+    const zip = packZip(files, new Date("2026-03-04T05:06:08Z"));
+    const dv = new DataView(zip.buffer, zip.byteOffset);
+    expect(dv.getUint16(10, true)).toBe((5 << 11) | (6 << 5) | 4);
+    expect(dv.getUint16(12, true)).toBe((46 << 9) | (3 << 5) | 4);
+  });
+
   test("CRC-32 over known string matches IEEE 802.3 reference", () => {
     // "123456789" → 0xCBF43926 (the canonical CRC-32 test vector).
     const bytes = new TextEncoder().encode("123456789");
@@ -2037,7 +2173,7 @@ describe("ZIP packager", () => {
 
   test("ZIP central directory record count equals artifact count", () => {
     const result = buildExportBundle(fixtureProjection(), null);
-    const zip = packZip(result.artifacts);
+    const zip = packZip(result.artifacts, new Date());
     // End-of-central-directory record sits at the tail (22 bytes). The
     // 8-byte offset from EOCD start is the total entries in CD.
     const eocdOffset = zip.length - 22;
@@ -2048,7 +2184,7 @@ describe("ZIP packager", () => {
 
   test("ZIP can be parsed by Bun's native ZIP reader (round-trip)", async () => {
     const result = buildExportBundle(fixtureProjection(), null);
-    const zip = packZip(result.artifacts);
+    const zip = packZip(result.artifacts, new Date());
     // Bun's JSZip-like primitive is `new Response(zip).blob()` + manual
     // local-header walk. Instead, exercise our own writer by re-reading
     // the local file headers and confirming filenames match.

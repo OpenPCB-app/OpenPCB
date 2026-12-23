@@ -392,7 +392,10 @@ export function DesignerDrcView({
           ) : null}
           {report ? (
             <>
-              <DrcEvidenceSummary evidence={report.evidence} />
+              <DrcEvidenceSummary
+                evidence={report.evidence}
+                netClasses={projection?.board.netClasses}
+              />
               {report.violations.length > 0 &&
               counts.errors + counts.warnings + counts.infos === 0
                 ? ` ${report.violations.length} reported ${report.violations.length === 1 ? "violation is" : "violations are"} waived.`

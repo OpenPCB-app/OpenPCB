@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import {
   bomExportFileName,
   exportBundleName,
@@ -68,5 +68,31 @@ describe("export names follow the design name (T-164)", () => {
     expect(
       body.data.files.every((f) => f.fileName.startsWith("Dual_LED_Blinker")),
     ).toBe(true);
+  });
+
+  test("exporting one revision twice gives the same bytes", async () => {
+    const { sdk, server } = await bootDesignerRuntime("export-repeat");
+    const design = await sdk.createDesign({ name: "Repeat" });
+    const exported = async () => {
+      const response = await server.fetch(
+        new Request(
+          `http://localhost/api/modules/designer/designs/${design.id}/exports/gerber?format=zip`,
+          { method: "POST" },
+        ),
+      );
+      expect(response.status).toBe(200);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    const first = await exported();
+    const later = Date.now() + 60_000;
+    setSystemTime(new Date(later));
+    try {
+      expect((await exported()).equals(first)).toBe(true);
+    } finally {
+      setSystemTime();
+    }
+    // The date in the files is the design's last change.
+    const { updatedAt } = (await sdk.listDesigns())[0]!;
+    expect(first.toString("latin1")).toContain(`%TF.CreationDate,${updatedAt}*%`);
   });
 });

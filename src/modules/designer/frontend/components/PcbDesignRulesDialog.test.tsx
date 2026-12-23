@@ -2,7 +2,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { PcbBoardSettings, PcbLengthMatchGroup } from "../../../../sdks";
+import type { PcbBoardSettings, PcbLengthMatchGroup, PcbNetClass } from "../../../../sdks";
 import { PcbDesignRulesDialog } from "./PcbDesignRulesDialog";
 
 const group: PcbLengthMatchGroup = {
@@ -112,4 +112,101 @@ test("blank name blocks save; restoring name forwards full group unchanged", asy
   expect(onSave).toHaveBeenCalledTimes(1);
   expect(onSave.mock.calls[0]?.[0].lengthMatchGroups).toEqual([group]);
   expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+const power: PcbNetClass = {
+  id: "power",
+  name: "Power",
+  traceWidthMm: 0.5,
+  clearanceMm: 0.2,
+  viaDiameterMm: 0.8,
+  viaDrillMm: 0.4,
+  color: "#fff",
+  defaultViaProtection: "none",
+};
+
+/** Opens the dialog on one class and returns helpers to type and save. */
+async function openOn(netClass: PcbNetClass, electrical?: PcbBoardSettings["designRules"]["electrical"]) {
+  await act(async () =>
+    root.render(
+      <PcbDesignRulesDialog
+        open
+        board={{
+          ...board,
+          designRules: { ...board.designRules, ...(electrical ? { electrical } : {}) },
+          netClasses: [netClass],
+        }}
+        onClose={onClose}
+        onSave={onSave}
+      />,
+    ),
+  );
+  const field = (label: string) =>
+    [...host.querySelectorAll("label")]
+      .find((node) => node.querySelector("span")?.textContent === label)!
+      .querySelector("input")!;
+  const type = async (label: string, value: string) => {
+    const input = field(label);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")
+        ?.set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const save = async () => {
+    onSave.mockClear();
+    await act(async () =>
+      [...host.querySelectorAll("button")]
+        .find((button) => button.textContent?.includes("Save & re-run DRC"))!
+        .click(),
+    );
+    return onSave.mock.calls[0]?.[0];
+  };
+  return { field, type, save };
+}
+
+test("a class takes a current and a constant voltage, and both can be removed", async () => {
+  const { type, save } = await openOn(power);
+  await type("current", "3");
+  await type("voltage", "-12");
+  expect((await save()).netClasses).toEqual([{ ...power, currentA: 3, voltageV: -12 }]);
+  await type("current", "");
+  await type("voltage", "");
+  expect((await save()).netClasses).toEqual([power]);
+});
+
+test("a varying voltage is a range, shown and saved with both ends", async () => {
+  const { field, type, save } = await openOn({ ...power, voltageMinV: -325, voltageMaxV: 325 });
+  expect(field("voltage").value).toBe("-325");
+  expect(field("to").value).toBe("325");
+  await type("voltage", "-170");
+  await type("to", "170");
+  expect((await save()).netClasses).toEqual([{ ...power, voltageMinV: -170, voltageMaxV: 170 }]);
+  await type("to", "");
+  expect((await save()).netClasses).toEqual([{ ...power, voltageV: -170 }]);
+});
+
+test.each([
+  [{ current: "0" }, "Power: enter a current above 0 A, or leave it empty."],
+  [{ to: "325" }, "Power: enter the lowest voltage first, then the highest."],
+  [{ voltage: "5", to: "-5" }, "Power: enter the lowest voltage first, then the highest."],
+  [{ inner: "0" }, "Enter a copper weight above 0 oz, or leave it empty."],
+])("%o is not saved", async (typed, message) => {
+  const { type, save } = await openOn(power);
+  for (const [label, value] of Object.entries(typed)) await type(label, value!);
+  expect(await save()).toBeUndefined();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(message);
+});
+
+test("copper weights are saved beside the other electrical rules", async () => {
+  const { field, type, save } = await openOn(power, { tempRiseC: 20, copperWeightOz: 2 });
+  expect(field("outer").value).toBe("2");
+  expect(field("inner").placeholder).toBe("2");
+  await type("outer", "");
+  await type("inner", "0.5");
+  expect((await save()).designRules.electrical).toEqual({
+    tempRiseC: 20,
+    copperWeightOz: null,
+    innerCopperWeightOz: 0.5,
+  });
 });

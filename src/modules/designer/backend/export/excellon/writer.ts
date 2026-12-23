@@ -84,22 +84,16 @@ export function buildExcellonDrill(
 ): string {
   const allHits = collectDrillHits(proj);
   const hits = allHits.filter((h) => (kind === "PTH" ? h.plated : !h.plated));
-  // Group hits by diameter (sub-µm precision). Within one kind file all
-  // tools have the same plating, so the key collapses to diameter alone.
-  const tools = new Map<
-    string,
-    { code: number; diameterMm: number; hits: DrillHit[] }
-  >();
+  // One tool per diameter as it is written: two tools of the same size would
+  // only cost the fab a tool change. Within one kind file all tools have the
+  // same plating, so the key collapses to the diameter alone.
+  const tools = new Map<string, { code: number; hits: DrillHit[] }>();
   let nextTool = 1;
   for (const hit of hits) {
-    const key = hit.diameterMm.toFixed(4);
+    const key = hit.diameterMm.toFixed(3);
     let bucket = tools.get(key);
     if (!bucket) {
-      bucket = {
-        code: nextTool++,
-        diameterMm: hit.diameterMm,
-        hits: [],
-      };
+      bucket = { code: nextTool++, hits: [] };
       tools.set(key, bucket);
     }
     bucket.hits.push(hit);
@@ -123,18 +117,15 @@ export function buildExcellonDrill(
   lines.push("FMAT,2");
   lines.push("METRIC");
   // Tool definitions
-  const sortedTools = Array.from(tools.values()).sort(
-    (a, b) => a.code - b.code,
-  );
-  for (const tool of sortedTools) {
-    lines.push(`T${tool.code}C${tool.diameterMm.toFixed(3)}`);
+  for (const [diameter, tool] of tools) {
+    lines.push(`T${tool.code}C${diameter}`);
   }
   lines.push("%");
   // Body
   lines.push("G90"); // absolute coordinates
   lines.push("G05"); // drill mode
-  for (const tool of sortedTools) {
-    lines.push(`; ${kind} ${tool.diameterMm.toFixed(3)} mm`);
+  for (const [diameter, tool] of tools) {
+    lines.push(`; ${kind} ${diameter} mm`);
     lines.push(`T${tool.code}`);
     for (const hit of tool.hits) {
       if (hit.slotEndMm) {

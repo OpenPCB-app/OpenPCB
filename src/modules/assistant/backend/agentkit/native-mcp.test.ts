@@ -638,6 +638,9 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
       const open = await call(session, "designer_run_drc");
       expect((open.data.toolResult as { summary: string }).summary).toBe("DRC: 2 active violation(s) (1 error(s), 1 warning(s), 0 info), 1 waived.");
       expect((open.data.violations as Array<{ id: string }>).map((item) => item.id)).toEqual(["c", "b", "a"]);
+      expect(open.data.warnings).toEqual([
+        "Not checked: trace width for current and spacing for voltage. No net class has a current or voltage.",
+      ]);
       run.mockResolvedValue({ ...real, violations: [], summary: { errors: 0, warnings: 0, infos: 0 },
         evidence: { ...real.evidence!, ignoredRuleClasses: ["clearance"], ignoredRuleCodes: ["DRC_RULE_INEFFECTIVE"] } });
       const ignored = ((await call(session, "designer_run_drc")).data.toolResult as { summary: string }).summary;

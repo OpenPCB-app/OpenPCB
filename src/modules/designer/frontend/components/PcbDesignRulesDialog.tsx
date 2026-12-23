@@ -91,18 +91,40 @@ export type ClearanceForSave = Omit<
   "copperToHoleMm"
 > & { copperToHoleMm?: number | null };
 
+/** The copper weights a save sends; `null` clears one, as above. */
+export interface CopperForSave {
+  copperWeightOz: number | null;
+  innerCopperWeightOz: number | null;
+}
+
+function seedCopper(rules: PcbDesignRules): CopperForSave {
+  return {
+    copperWeightOz: rules.electrical?.copperWeightOz ?? null,
+    innerCopperWeightOz: rules.electrical?.innerCopperWeightOz ?? null,
+  };
+}
+
 /**
- * The `designRules` a save sends: the STORED rules with the two blocks this
- * dialog edits replaced, so `electrical` — and any key added later — survives
- * a round-trip through the form (rule-semantics contract §9).
+ * The `designRules` a save sends: the STORED rules with the values this dialog
+ * edits replaced, so the rest of `electrical` — and any key added later —
+ * survives a round-trip through the form (rule-semantics contract §9).
  */
 export function designRulesForSave(
   stored: PcbDesignRules,
   clearance: ClearanceForSave,
   minimums: PcbDesignRules["minimums"],
+  copper?: CopperForSave,
 ): PcbDesignRules {
   return {
     ...stored,
+    ...(copper
+      ? {
+          electrical: {
+            ...stored.electrical,
+            ...copper,
+          } as NonNullable<PcbDesignRules["electrical"]>,
+        }
+      : {}),
     // `null` is a wire value the store understands (clear the key); the
     // persisted shape it produces still satisfies `PcbDesignRules`.
     clearance: clearance as PcbDesignRules["clearance"],
@@ -149,22 +171,68 @@ function NumberField({
 }
 
 /**
- * A clearance that may legitimately be ABSENT. Empty means "nothing stored" —
- * the placeholder names the rule that applies instead, and the save sends
- * `null` so the store clears the key rather than keeping the old value.
+ * A class potential as the two boxes show it: one number for a constant
+ * voltage, two for the range a varying one covers.
+ */
+function classVoltage(nc: PcbNetClass): {
+  from: number | null;
+  to: number | null;
+} {
+  return {
+    from: nc.voltageMinV ?? nc.voltageV ?? null,
+    to: nc.voltageMaxV ?? null,
+  };
+}
+
+function withClassVoltage(
+  nc: PcbNetClass,
+  from: number | null,
+  to: number | null,
+): PcbNetClass {
+  const { voltageV: _v, voltageMinV: _min, voltageMaxV: _max, ...rest } = nc;
+  if (to === null) {
+    return from === null ? rest : { ...rest, voltageV: from };
+  }
+  return {
+    ...rest,
+    ...(from === null ? {} : { voltageMinV: from }),
+    voltageMaxV: to,
+  };
+}
+
+/** Why a class's current or voltage cannot be used, or `null`. */
+function classRatingError(nc: PcbNetClass): string | null {
+  if (nc.currentA !== undefined && nc.currentA <= 0) {
+    return `${nc.name}: enter a current above 0 A, or leave it empty.`;
+  }
+  const { from, to } = classVoltage(nc);
+  if (to !== null && (from === null || from > to)) {
+    return `${nc.name}: enter the lowest voltage first, then the highest.`;
+  }
+  return null;
+}
+
+/**
+ * A number that may legitimately be ABSENT. Empty means "nothing stored"; the
+ * placeholder, if any, shows the value that applies instead.
  */
 function OptionalNumberField({
   label,
   value,
-  placeholderMm,
+  placeholder,
   onChange,
   title,
+  unit = "mm",
+  signed = false,
 }: {
   label: string;
   value: number | null;
-  placeholderMm: number;
+  placeholder?: string;
   onChange: (v: number | null) => void;
   title?: string;
+  unit?: string;
+  /** Allows values below 0. */
+  signed?: boolean;
 }): ReactElement {
   return (
     <label
@@ -176,9 +244,9 @@ function OptionalNumberField({
         <input
           type="number"
           step={0.01}
-          min={0}
+          min={signed ? undefined : 0}
           value={value ?? ""}
-          placeholder={placeholderMm.toFixed(2)}
+          placeholder={placeholder}
           onChange={(e) => {
             const raw = e.target.value.trim();
             const parsed = Number.parseFloat(raw);
@@ -186,7 +254,7 @@ function OptionalNumberField({
           }}
           className="w-20 rounded-control border border-border-control bg-surface-input px-1.5 py-0.5 text-right font-mono text-xs"
         />
-        <span className="text-[10px] text-text-tertiary">mm</span>
+        <span className="text-[10px] text-text-tertiary">{unit}</span>
       </span>
     </label>
   );
@@ -205,6 +273,7 @@ export function PcbDesignRulesDialog({
   const [minimums, setMinimums] = useState(board.designRules.minimums);
   const [thickness, setThickness] = useState(board.boardThicknessMm ?? 1.6);
   const [netClasses, setNetClasses] = useState<PcbNetClass[]>(board.netClasses);
+  const [copper, setCopper] = useState(seedCopper(board.designRules));
   const [assignments, setAssignments] = useState<Record<string, string>>(
     board.perNetClassAssignments ?? {},
   );
@@ -223,6 +292,7 @@ export function PcbDesignRulesDialog({
     setMinimums(board.designRules.minimums);
     setThickness(board.boardThicknessMm ?? 1.6);
     setNetClasses(board.netClasses);
+    setCopper(seedCopper(board.designRules));
     setAssignments(board.perNetClassAssignments ?? {});
     setLengthGroups(board.lengthMatchGroups ?? []);
   }, [open, board]);
@@ -230,7 +300,15 @@ export function PcbDesignRulesDialog({
   // An edit supersedes the last save error.
   useEffect(() => {
     setError(null);
-  }, [clearance, minimums, thickness, netClasses, assignments, lengthGroups]);
+  }, [
+    clearance,
+    minimums,
+    thickness,
+    netClasses,
+    copper,
+    assignments,
+    lengthGroups,
+  ]);
 
   if (!open) return null;
 
@@ -253,11 +331,17 @@ export function PcbDesignRulesDialog({
       if (lengthGroups.some((group) => group.name.trim().length === 0)) {
         throw new Error("Length match group name cannot be blank.");
       }
+      const ratingError = netClasses.map(classRatingError).find(Boolean);
+      if (ratingError) throw new Error(ratingError);
+      if (Object.values(copper).some((oz) => oz !== null && oz <= 0)) {
+        throw new Error("Enter a copper weight above 0 oz, or leave it empty.");
+      }
       await onSave({
         designRules: designRulesForSave(
           board.designRules,
           clearance,
           minimums,
+          copper,
         ),
         netClasses,
         boardThicknessMm: thickness,
@@ -338,7 +422,7 @@ export function PcbDesignRulesDialog({
               label="Copper ↔ hole"
               title={COPPER_TO_HOLE_TITLE}
               value={clearance.copperToHoleMm ?? null}
-              placeholderMm={clearance.copperToBoardEdgeMm}
+              placeholder={clearance.copperToBoardEdgeMm.toFixed(2)}
               onChange={(v) =>
                 setClearance((c) => ({ ...c, copperToHoleMm: v }))
               }
@@ -369,11 +453,19 @@ export function PcbDesignRulesDialog({
             <h3 className="text-xs font-semibold text-text-strong">
               Net classes
             </h3>
+            <p className="text-[11px] text-text-tertiary">
+              Current and voltage are optional. DRC checks trace width for the
+              current and spacing for the voltage only on classes that have
+              them. Voltage is measured to ground. For AC enter both peaks, for
+              example -325 to 325.
+            </p>
             <div className="space-y-1.5">
               {netClasses.map((nc, i) => (
                 <div
                   key={nc.id}
-                  className="flex items-center gap-3 rounded-control border border-border px-2 py-1.5 text-xs"
+                  role="group"
+                  aria-label={nc.name}
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-control border border-border px-2 py-1.5 text-xs"
                 >
                   <span className="w-20 shrink-0 font-medium text-text-strong">
                     {nc.name}
@@ -400,8 +492,81 @@ export function PcbDesignRulesDialog({
                       )
                     }
                   />
+                  <span className="basis-full" />
+                  <span className="w-20 shrink-0" />
+                  <OptionalNumberField
+                    label="current"
+                    unit="A"
+                    value={nc.currentA ?? null}
+                    onChange={(v) =>
+                      setNetClasses((arr) =>
+                        arr.map((x, j) => {
+                          if (j !== i) return x;
+                          const { currentA: _a, ...rest } = x;
+                          return v === null ? rest : { ...rest, currentA: v };
+                        }),
+                      )
+                    }
+                  />
+                  <OptionalNumberField
+                    label="voltage"
+                    unit="V"
+                    signed
+                    value={classVoltage(nc).from}
+                    onChange={(v) =>
+                      setNetClasses((arr) =>
+                        arr.map((x, j) =>
+                          j === i
+                            ? withClassVoltage(x, v, classVoltage(x).to)
+                            : x,
+                        ),
+                      )
+                    }
+                  />
+                  <OptionalNumberField
+                    label="to"
+                    unit="V"
+                    title="Only for a voltage that changes, such as AC."
+                    signed
+                    value={classVoltage(nc).to}
+                    onChange={(v) =>
+                      setNetClasses((arr) =>
+                        arr.map((x, j) =>
+                          j === i
+                            ? withClassVoltage(x, classVoltage(x).from, v)
+                            : x,
+                        ),
+                      )
+                    }
+                  />
                 </div>
               ))}
+              <div
+                className="flex items-center gap-3 px-2 text-xs"
+                title="Used to check trace width for the current. Many four-layer boards have thinner inner copper: look at the stack-up you order."
+              >
+                <span className="w-20 shrink-0 text-text-secondary">
+                  Copper
+                </span>
+                <OptionalNumberField
+                  label="outer"
+                  unit="oz"
+                  placeholder="1"
+                  value={copper.copperWeightOz}
+                  onChange={(v) =>
+                    setCopper((c) => ({ ...c, copperWeightOz: v }))
+                  }
+                />
+                <OptionalNumberField
+                  label="inner"
+                  unit="oz"
+                  placeholder={String(copper.copperWeightOz ?? 1)}
+                  value={copper.innerCopperWeightOz}
+                  onChange={(v) =>
+                    setCopper((c) => ({ ...c, innerCopperWeightOz: v }))
+                  }
+                />
+              </div>
             </div>
           </section>
 

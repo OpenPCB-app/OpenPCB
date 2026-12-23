@@ -1,13 +1,23 @@
 import type { ReactElement } from "react";
-import type { DrcRunEvidence } from "../../../../sdks";
+import type { DrcRunEvidence, PcbNetClass } from "../../../../sdks";
+import { uncheckedElectrical } from "../../../../shared/drc/unchecked-electrical";
 
 export function DrcEvidenceSummary({
   evidence,
+  netClasses,
 }: {
   evidence: DrcRunEvidence | undefined;
+  /** The board's classes; absent while the board is still loading. */
+  netClasses?: readonly PcbNetClass[] | undefined;
 }): ReactElement {
+  const unchecked = netClasses ? uncheckedElectrical(netClasses) : null;
   return (
     <div className="space-y-1 px-2 py-1 text-2xs text-text-tertiary">
+      {unchecked ? (
+        <p className="text-text-secondary">
+          {unchecked} Set it for a net class under Edit rules.
+        </p>
+      ) : null}
       {evidence ? (
         <>
           <p>Batch execution: {evidence.executedStages.length} stages ran.</p>

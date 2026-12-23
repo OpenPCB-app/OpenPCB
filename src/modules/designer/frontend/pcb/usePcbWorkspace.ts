@@ -910,6 +910,7 @@ export function usePcbWorkspace(params: {
           | "B.CrtYd"
           | "Edge.Cuts";
         rotationDeg?: number;
+        mirror?: boolean;
       },
     ) => {
       setError(null);

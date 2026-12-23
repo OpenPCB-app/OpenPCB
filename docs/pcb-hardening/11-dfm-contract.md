@@ -82,7 +82,10 @@ byte-identically to S11):
    a `SilkRegion` of the same ring.
 2. **Overlay texts** (`projection.overlayTexts` on the silk layers): `textToStrokes(text, {
    originMm, sizeMm: fontSizeMm, rotationDeg, mirror, justify, anchorY: "middle" })` — `mirror`
-   is the overlay's own flag; width `max(0.1, 0.15 · fontSizeMm)`.
+   is the overlay's own flag; width `max(0.1, 0.15 · fontSizeMm)`. A new text on a `B.*` layer gets
+   `mirror: true` unless the command says otherwise, and moving a text to the other side flips it
+   (`artwork/overlay-text.ts`), so it reads correctly on the finished board. The canvas draws the
+   stored flag, backwards text included; the export preflight names such texts.
 3. **Footprint graphics** (`placement.footprint.preview.graphics` whose `layer` is `F.SilkS`,
    `B.SilkS`, `F.Silkscreen` or `B.Silkscreen` — the import whitelist admits both spellings), face
    per §1.1, every point through the placement transform: `line` two points; `rect` the closed

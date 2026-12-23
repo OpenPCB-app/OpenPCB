@@ -58,6 +58,7 @@ import {
   normalizeBounds,
 } from "../../../shared/rendering/geometry";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import { parseSexpr, type SExpr } from "@openpcb/kicad-parsers";
 import { PLACEHOLDER_FOOTPRINT_ID } from "./builtins/placeholder-footprint";
 import { buildAuthoredFootprintRecord } from "./import/footprint-record";
 import {
@@ -66,6 +67,7 @@ import {
 } from "./import/resolve-generated-footprint";
 import { buildIdentityPinMapJson } from "./import/pinmap";
 import { UnqualifiedGeneratorError } from "./import/unqualified-generator-error";
+import { readFootprintAttr } from "./infrastructure/parsers/kicad/kicad-pcb-footprint";
 import { generationFromProvenance } from "./qualification/classify";
 import {
   classifyFootprintDataJson,
@@ -429,6 +431,31 @@ function parseSymbolPlacementSnapshot(
   };
 }
 
+/**
+ * `exclude_from_pos_files` / `exclude_from_bom` of the `.kicad_mod` a footprint
+ * came from. Read from the stored file, so every import route and every row
+ * stored earlier has them; a file that does not parse gives none, and the part
+ * can still be placed. They are separate in KiCad and stay separate: a
+ * fiducial is often kept in the position file although it is no BOM item.
+ */
+function assemblyExclusions(
+  kicadSource: string | null,
+): Pick<
+  LibraryFootprintPlacementSnapshot,
+  "excludeFromPosition" | "excludeFromBom"
+> {
+  if (!kicadSource) return {};
+  try {
+    const attr = readFootprintAttr(parseSexpr(kicadSource) as SExpr[]);
+    return {
+      ...(attr.excludeFromPosFiles && { excludeFromPosition: true }),
+      ...(attr.excludeFromBom && { excludeFromBom: true }),
+    };
+  } catch {
+    return {};
+  }
+}
+
 function parseFootprintPlacementSnapshot(
   row: FootprintRow,
   modelRow?: FootprintModelRow | null,
@@ -455,6 +482,7 @@ function parseFootprintPlacementSnapshot(
     preview,
     pinMap,
     derivationHash: asString(provenance?.derivationHash),
+    ...assemblyExclusions(asString(asRecord(data.raw)?.rawSource)),
   };
   // H15 §3.4 stamp: selects the claim rules for this placement even after the
   // library row is deleted or updated in place. Qualification stays geometric.

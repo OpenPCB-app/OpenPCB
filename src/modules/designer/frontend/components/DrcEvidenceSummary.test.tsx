@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
-import type { DrcRunEvidence } from "../../../../sdks";
+import type { DrcRunEvidence, PcbNetClass } from "../../../../sdks";
 import { DrcEvidenceSummary } from "./DrcEvidenceSummary";
 
 test("older reports have unknown execution evidence and no coverage claim", () => {
@@ -39,4 +39,17 @@ test("an empty limitations list never establishes full coverage", () => {
   const html = renderToStaticMarkup(createElement(DrcEvidenceSummary, { evidence }));
   expect(html).toContain("does not establish full geometry or standards coverage");
   expect(html).not.toContain("No limitations");
+});
+
+test.each([
+  [[{}, {}], "Not checked: trace width for current and spacing for voltage."],
+  [[{}, { voltageV: 24 }], "Not checked: trace width for current. No net class has a current."],
+  [[{ currentA: 2 }, {}], "Not checked: spacing for voltage. No net class has a voltage."],
+  [[{ currentA: 2 }, { voltageMinV: -325, voltageMaxV: 325 }], null],
+])("classes %j", (netClasses, message) => {
+  const html = renderToStaticMarkup(createElement(DrcEvidenceSummary, {
+    evidence: undefined, netClasses: netClasses as PcbNetClass[],
+  }));
+  if (message) expect(html).toContain(message);
+  else expect(html).not.toContain("Not checked");
 });

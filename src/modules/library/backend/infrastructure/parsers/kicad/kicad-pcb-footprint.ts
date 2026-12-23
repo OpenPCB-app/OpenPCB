@@ -104,9 +104,10 @@ export function parseFootprint(
 /**
  * `(attr smd|through_hole [board_only] [exclude_from_pos_files]
  * [exclude_from_bom] [allow_missing_courtyard] [dnp] …)`. Absent → no type,
- * no flags (KiCad's "unspecified").
+ * no flags (KiCad's "unspecified"). `virtual` is how KiCad 5 wrote both
+ * exclusions, and KiCad reads it so.
  */
-function readFootprintAttr(node: SExpr[]): ParsedKicadPcbFootprintAttr {
+export function readFootprintAttr(node: SExpr[]): ParsedKicadPcbFootprintAttr {
   const atoms = (findNode(node, "attr") ?? [])
     .slice(1)
     .filter((a): a is string => typeof a === "string");
@@ -115,11 +116,12 @@ function readFootprintAttr(node: SExpr[]): ParsedKicadPcbFootprintAttr {
     : atoms.includes("through_hole")
       ? "through_hole"
       : null;
+  const virtual = atoms.includes("virtual");
   return {
     type,
     boardOnly: atoms.includes("board_only"),
-    excludeFromPosFiles: atoms.includes("exclude_from_pos_files"),
-    excludeFromBom: atoms.includes("exclude_from_bom"),
+    excludeFromPosFiles: virtual || atoms.includes("exclude_from_pos_files"),
+    excludeFromBom: virtual || atoms.includes("exclude_from_bom"),
     dnp: atoms.includes("dnp"),
     flags: atoms.filter((a) => a !== "smd" && a !== "through_hole"),
   };

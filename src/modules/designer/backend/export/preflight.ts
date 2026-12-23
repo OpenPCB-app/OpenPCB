@@ -7,6 +7,7 @@ import {
   collectUnresolvedFootprints,
   unresolvedRefdesList,
 } from "../../../../shared/pcb-geometry/unresolved-footprints";
+import { overlayTextReadsBackwards } from "../../../../shared/rendering/pcb/artwork/overlay-text";
 import { FAB_PRESETS } from "../pcb/fab-presets";
 import { buildBomProjection } from "./bom/writer";
 
@@ -60,6 +61,18 @@ export function runExportPreflight(
         `${thin.length} trace(s) below the ${preset.id} minimum width ${preset.minTraceWidthMm} mm (thinnest ${Math.min(...thin.map((t) => t.widthMm)).toFixed(3)} mm).`,
       );
     }
+  }
+
+  const backwards = pcb.overlayTexts.filter(
+    (text) => text.layer.endsWith(".SilkS") && overlayTextReadsBackwards(text),
+  );
+  if (backwards.length > 0) {
+    warnings.push(
+      `${backwards.length} silkscreen text(s) will read backwards on the board: ${backwards
+        .slice(0, 8)
+        .map((text) => `"${text.text}"`)
+        .join(", ")}${backwards.length > 8 ? ", …" : ""}. Select each one and change Mirrored.`,
+    );
   }
 
   // Assembly intent (schematic present): flag parts that can't be sourced.
