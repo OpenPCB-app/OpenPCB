@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, Plug } from "lucide-react";
+import type { McpSetupConfig, McpSnippet } from "../../../../contracts/app/mcp-setup";
 import type { AssistantSettings } from "../../../../../sdks/assistant";
+import { ClaudeCodeConnection } from "./ClaudeCodeConnection";
 
 /**
  * MCP server controls.
@@ -19,41 +21,17 @@ interface Props {
   onSave: (patch: Partial<AssistantSettings>) => void;
 }
 
-type Snippet = { id: string; label: string; hint: string; value: string };
-
-function buildSnippets(config: McpConfig | null): Snippet[] {
-  if (!config) return [];
-  const snippets: Snippet[] = [];
-
-  if (config.shimAvailable && config.shimPath) {
-    snippets.push({
-      id: "claude-code-stdio",
-      label: "Claude Code",
-      hint: "Run this in your terminal.",
-      value: `claude mcp add openpcb -- "${config.shimPath}"`,
-    });
-    snippets.push({
-      id: "claude-desktop",
-      label: "Claude Desktop",
-      hint: "Merge into claude_desktop_config.json, then restart Claude Desktop.",
-      value: JSON.stringify(
-        { mcpServers: { openpcb: { command: config.shimPath } } },
-        null,
-        2,
-      ),
-    });
-  }
-
-  if (config.url) {
-    snippets.push({
+/** For clients that cannot start a program. The port and the token change on every launch. */
+function httpSnippet({ url, token }: McpSetupConfig): McpSnippet[] {
+  if (!url) return [];
+  return [
+    {
       id: "http",
-      label: "HTTP (Claude Code, Codex)",
-      hint: "The port changes on every app restart — re-copy after restarting OpenPCB.",
-      value: `claude mcp add --transport http openpcb ${config.url} --header "Authorization: Bearer ${config.token}"`,
-    });
-  }
-
-  return snippets;
+      label: "HTTP",
+      hint: "The address and the token change whenever OpenPCB starts. After a restart, run “claude mcp remove openpcb --scope user”, then copy this again.",
+      value: `claude mcp add --transport http --scope user openpcb ${url} --header "Authorization: Bearer ${token}"`,
+    },
+  ];
 }
 
 function CopyButton({ value }: { value: string }) {
@@ -85,7 +63,7 @@ function CopyButton({ value }: { value: string }) {
 }
 
 export function McpSection({ settings, onSave }: Props) {
-  const [config, setConfig] = useState<McpConfig | null>(null);
+  const [config, setConfig] = useState<McpSetupConfig | null>(null);
   const enabled = settings?.mcpEnabled ?? false;
   const allowWrites = settings?.mcpAllowWrites ?? false;
 
@@ -100,7 +78,8 @@ export function McpSection({ settings, onSave }: Props) {
       .catch(() => setConfig(null));
   }, [enabled]);
 
-  const snippets = buildSnippets(config);
+  const claudeCode = window.electronAPI?.claudeCode;
+  const snippets = config ? [...config.snippets, ...httpSnippet(config)] : [];
 
   return (
     <section>
@@ -151,36 +130,41 @@ export function McpSection({ settings, onSave }: Props) {
         </p>
       )}
 
-      {enabled && snippets.length > 0 && (
-        <div className="mt-3 flex flex-col gap-2">
-          {snippets.map((snippet) => (
-            <div
-              key={snippet.id}
-              className="rounded-card border border-border p-2"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-text-secondary">
-                    {snippet.label}
-                  </div>
-                  <div className="text-[10px] text-text-tertiary">
-                    {snippet.hint}
-                  </div>
-                </div>
-                <CopyButton value={snippet.value} />
-              </div>
-              <pre className="mt-1.5 overflow-x-auto rounded bg-surface-panel p-1.5 text-[10px] text-text-secondary">
-                {snippet.value}
-              </pre>
-            </div>
-          ))}
-        </div>
+      {enabled && config?.notice && (
+        <p className="mt-2 rounded-card border border-status-warning-border bg-status-warning-soft p-2 text-[11px] text-status-warning">
+          {config.notice}
+        </p>
       )}
 
-      {enabled && config && !config.shimAvailable && (
+      {enabled && config && claudeCode && (
+        <ClaudeCodeConnection api={claudeCode} canConnect={config.canConnect} />
+      )}
+
+      {enabled && snippets.length > 0 && (
+        <details className="mt-3">
+          <summary className="cursor-pointer text-[11px] text-text-secondary">Set up by hand</summary>
+          <div className="mt-2 flex flex-col gap-2">
+            {snippets.map((snippet) => (
+              <div key={snippet.id} className="rounded-card border border-border p-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-text-secondary">{snippet.label}</div>
+                    <div className="text-[10px] text-text-tertiary">{snippet.hint}</div>
+                  </div>
+                  <CopyButton value={snippet.value} />
+                </div>
+                <pre className="mt-1.5 overflow-x-auto rounded bg-surface-panel p-1.5 text-[10px] text-text-secondary">
+                  {snippet.value}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {enabled && !window.electronAPI && (
         <p className="mt-2 text-[11px] text-text-tertiary">
-          The stdio bridge ships with packaged builds only, so the Claude
-          Desktop snippet is unavailable in development.
+          Clients are connected from the OpenPCB desktop app.
         </p>
       )}
     </section>

@@ -26,6 +26,8 @@ export interface DiscoveryEnv {
   env: Record<string, string | undefined>;
   platform: NodeJS.Platform;
   homedir: string;
+  /** The running bridge. OpenPCB installs it in its data folder, one level below the portfile. */
+  scriptPath?: string;
   /** Whether a pid is a live process. Injected for tests. */
   processAlive(pid: number): boolean;
   readFile(path: string): string | null;
@@ -36,6 +38,7 @@ export function defaultDiscoveryEnv(): DiscoveryEnv {
     env: process.env,
     platform: platform(),
     homedir: homedir(),
+    scriptPath: process.argv[1],
     processAlive,
     readFile: (path) => {
       try {
@@ -80,16 +83,20 @@ export function userDataDirs(env: DiscoveryEnv): string[] {
 }
 
 /**
- * Candidate portfile paths, most likely first. The `dev` subdirectory is where
- * an unpackaged run puts its data (`backend-server.ts:getAppDataDir`).
+ * Candidate portfile paths, most likely first. The folder the bridge was
+ * installed in comes before the guesses: a client's shell can have another
+ * XDG_CONFIG_HOME than the app. The `dev` subdirectory is where an unpackaged
+ * run puts its data (`backend-server.ts:getAppDataDir`).
  */
 export function candidatePaths(env: DiscoveryEnv): string[] {
   const override = env.env.OPENPCB_MCP_PORTFILE;
   if (override) return [override];
-  return userDataDirs(env).flatMap((dir) => [
+  const guesses = userDataDirs(env).flatMap((dir) => [
     join(dir, PORTFILE_NAME),
     join(dir, "dev", PORTFILE_NAME),
   ]);
+  const installed = env.scriptPath ? [join(dirname(dirname(env.scriptPath)), PORTFILE_NAME)] : [];
+  return [...new Set([...installed, ...guesses])];
 }
 
 export type DiscoveryResult =

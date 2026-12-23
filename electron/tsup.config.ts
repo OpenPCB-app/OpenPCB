@@ -84,10 +84,9 @@ export default defineConfig([
     define,
   },
   {
-    // stdio MCP bridge. Shipped via extraResources (outside app.asar, which
-    // cannot be spawned from) and launched by build/mcp/openpcb-mcp{,.cmd}
-    // with ELECTRON_RUN_AS_NODE, so it runs on the app's own Electron binary
-    // and needs no system Node.
+    // stdio MCP bridge. Shipped via extraResources, copied to the app's data
+    // folder and started there with ELECTRON_RUN_AS_NODE (mcp-launcher.ts), so
+    // it runs on the app's own Electron binary and needs no system Node.
     entry: { "mcp/shim": "src/mcp-shim/index.ts" },
     format: "cjs",
     platform: "node",

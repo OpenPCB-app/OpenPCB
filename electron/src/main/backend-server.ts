@@ -25,6 +25,7 @@ import {
   removeMcpPortfile,
   writeMcpPortfile,
 } from "./mcp-portfile.js";
+import { prepareMcpSetup } from "./mcp-setup.js";
 
 const log = electronLog.scope("backend");
 
@@ -43,7 +44,7 @@ let shutdown: Promise<void> | null = null;
 let drcConfigured = false;
 const localApiToken = randomBytes(32).toString("hex");
 
-function getAppDataDir(): string {
+export function getAppDataDir(): string {
   const base = app.getPath("userData");
   return app.isPackaged ? base : join(base, "dev");
 }
@@ -189,6 +190,7 @@ async function bootBackendServer(): Promise<BackendReadyPayload> {
       url: startedRuntime.url,
       port: startedRuntime.port,
     });
+    prepareMcpSetup(appDataDir);
 
     log.info(`Backend ready at ${startedRuntime.url}`);
     return backendPayload;
@@ -229,8 +231,4 @@ export function stopBackendServer(): Promise<void> {
     await closeCurrentRuntime();
   });
   return shutdown;
-}
-
-export function getMcpPortfilePath(): string {
-  return join(getAppDataDir(), "mcp.json");
 }

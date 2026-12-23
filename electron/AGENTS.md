@@ -17,14 +17,16 @@ electron/
 │   ├── index.ts            # Main entry: boot order, window, app lifecycle
 │   ├── backend-server.ts   # Starts the backend runtime IN-PROCESS; env setup
 │   ├── mcp-portfile.ts     # MCP token + <APP_DATA_DIR>/mcp.json (0600)
+│   ├── mcp-launcher{,-content}.ts # <APP_DATA_DIR>/mcp/: the bridge and its launcher, rewritten on launch
+│   ├── claude-code-{cli,setup}.ts # Finds and runs the user's `claude`; connect / disconnect
+│   ├── mcp-setup{,-ipc}.ts # Wires both to Settings: mcp:config, mcp:claude-code:*
 │   ├── deep-link.ts        # openpcb:// scheme + single-instance lock
-│   ├── diagnostics-ipc.ts  # diagnostics:* / app:get-versions / mcp:config
+│   ├── diagnostics-ipc.ts  # diagnostics:* / app:get-versions
 │   ├── secure-storage.ts   # safeStorage-backed secure-store.json
 │   ├── preferences.ts      # preferences.json (telemetry opt-in)
 │   ├── updater.ts, logger.ts, crash.ts, sentry.ts
 ├── src/preload/index.ts    # contextBridge: window.electronAPI + window.updater
 ├── src/mcp-shim/           # stdio ⇄ Streamable HTTP bridge (own tsup entry; no Electron import)
-├── build/mcp/              # openpcb-mcp launcher scripts (extraResources)
 ├── tsup.config.ts          # 4 CJS bundles: main, main/drc-worker, mcp/shim, preload (no `clean` — `npm run build` cleans once)
 └── electron-builder.cjs    # Packaging (NOT Electron Forge)
 ```
@@ -39,6 +41,7 @@ electron/
 | Window config / security    | `src/main/index.ts`                         |
 | Packaging, extraResources   | `electron-builder.cjs`                      |
 | MCP discovery for clients   | `src/main/mcp-portfile.ts`, `src/mcp-shim/` |
+| Connecting Claude Code      | `src/main/claude-code-setup.ts`, `mcp-launcher.ts` |
 
 ## CONVENTIONS
 
@@ -71,4 +74,6 @@ electron/
 - Do NOT put business logic here — it belongs in `src/modules/*`.
 - Do NOT ship an executable inside `app.asar` (it cannot be spawned); use
   `extraResources`, as the MCP shim does.
+- Do NOT give an MCP client a path into the app bundle or `process.resourcesPath`;
+  it is gone after an update or, for an AppImage, after quitting.
 - Do NOT hardcode the backend port.

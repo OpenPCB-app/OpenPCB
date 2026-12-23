@@ -367,11 +367,18 @@ which owns the registry, `ContextResolver`, proposals and the write policy.
 - **Security:** bearer token from `OPENPCB_MCP_TOKEN` (generated per launch by Electron main) plus a
   loopback-only Origin check. Discovery via `<APP_DATA_DIR>/mcp.json` at mode 0600; the backend port
   is ephemeral, so there is nothing to hardcode.
-- **stdio clients** use the bundled shim (`electron/src/mcp-shim/`), launched by
-  `build/mcp/openpcb-mcp{,.cmd}` via `ELECTRON_RUN_AS_NODE` on the app's own Electron binary — no
-  system Node needed. It ships through `extraResources` because nothing inside `app.asar` is
-  spawnable. The app must be running for tool calls; there is no headless fallback (one SQLite
-  writer).
+- **stdio clients** use the shim (`electron/src/mcp-shim/`) via `ELECTRON_RUN_AS_NODE` on the app's
+  own Electron binary — no system Node needed. It ships through `extraResources`; on every launch
+  `mcp-launcher.ts` copies it to `<APP_DATA_DIR>/mcp/shim.cjs` and, on macOS and Linux, writes the
+  launcher `<APP_DATA_DIR>/mcp/openpcb-mcp` next to it. Clients name that launcher, never a path
+  into the app, which changes (AppImage mounts, macOS translocation, reinstalls). Windows clients
+  name the app's exe and the copied shim, without a `.cmd`. A Windows portable build cannot be
+  connected: its wrapper does not pass stdio on. The app must be running for tool calls; there is
+  no headless fallback (one SQLite writer).
+- **One-click Connect** (Settings → Assistant) runs the user's own `claude` CLI from Electron main
+  (`claude-code-setup.ts`), behind the trusted-sender check. It replaces or removes a registration
+  only when that is exactly what the app would register now, or what it recorded in
+  `<APP_DATA_DIR>/mcp/claude-code.json`; any other server named `openpcb` belongs to the user.
 - **The shim owns its MCP session with the app** (`upstream.ts`), because the app drops sessions on
   restart, on every settings change and after 30 idle minutes. It answers `initialize` itself, so
   clients register it while the app is closed; pings to notice changes and sends `list_changed`; and

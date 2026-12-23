@@ -254,8 +254,9 @@ Inbound MCP is served by AgentKit's `createMcpServerHandler` from the assistant 
 `clientKey` sessions are gone (cutover b3a4b70). Shape and security model: `CLAUDE.md` § MCP server.
 Tracked in Plane OPENPCB-121 (M09) and OPENPCB-124 (M12 packaged qualification).
 
-- [ ] **Packaged stdio shim** — run `build/mcp/openpcb-mcp` + `mcp.json` discovery from a packaged
-      `.app` (blocked on published AgentKit/contracts pins, OPENPCB-124).
+- [ ] **Packaged stdio shim** — run `<APP_DATA_DIR>/mcp/openpcb-mcp` + `mcp.json` discovery and
+      Settings → Connect from a packaged `.app`, an AppImage and a Windows install (blocked on
+      published AgentKit/contracts pins, OPENPCB-124).
 - [ ] **Owner-run real-client smoke** (Claude Code over stdio and HTTP: list, read, edit, undo,
       approved delete).
 - [ ] **`resources/templates/list`** is not advertised — AgentKit 0.6.0 has no template hook.
