@@ -179,6 +179,16 @@ structural, severity error, overridable — waiving it does not remove an airwir
 "Net "N" is assigned to a non-plated pad … — use a plated pad". Unplated copper on exactly one
 layer needs no report. No copper is manufactured differently by this rule.
 
+### 2.5 A pad on several layers without a hole
+
+`padDrillFields` reads an undrilled pad as plated (there is no hole to leave bare), so a `*.Cu`
+pad whose drill is missing used to count as a through-hole barrel: a front trace and a back trace
+on it were one net, while the Excellon file had no hole. Conduction between faces now needs a
+drill AND plating (`PadCopperRecord.barrel`). Without a barrel, copper on two or more layers is
+split into one null-net item per layer exactly as in §2.4, the airwire stays, and the structural
+check emits `TH_PAD_WITHOUT_HOLE` (structural, error, **non-overridable**: the board that would be
+built is not the board on screen). Copper on one layer is an ordinary SMD pad and is not affected.
+
 ## 3. The annular ring
 
 ### 3.1 Definition
@@ -487,7 +497,7 @@ mapping, the §7 disc policy (now applied at hydration too), the single `freePad
 | 1 | `discOf` for every circle while the ring stayed the `heightMm` ellipse — `ring`/`bounds`/`disc` disagreed for an unequal circle | **accepted, major** — the ring builder emits the disc of `widthMm` | §7, `pad-outline.ts` |
 | 2 | `copperInsideDrill`'s circle bound ignored `heightMm` — an ellipse record removed whole | accepted, major — same root cause; resolved by #1 | §2.3 |
 | 3 | Free-pad slot: `drillMm` (row) ≠ `slot.widthMm` (tool) — fab row and `DRILL_SIZE_MIN` judged the wrong number | **accepted, major** — `freePadDrill` reports the slot width as the tool | §1.2 |
-| 4 | `plated: false` honoured on an undrilled pad — its net vanished from connectivity | accepted, minor — `padDrillFields` reads an undrilled pad as plated | §2.1 |
+| 4 | `plated: false` honoured on an undrilled pad — its net vanished from connectivity | accepted, minor — `padDrillFields` reads an undrilled pad as plated; since §2.5 it still has no barrel | §2.1, §2.5 |
 | 5 | NaN ring fell into the breakout arm | accepted, minor — non-finite ring: no verdict | §3.3 |
 | 6 | Pour still carves a thermal knockout for an unplated ring it can never join; an island whose only pad is that ring reads isolated | accepted, minor — pour membership skips unplated records (WP4) | §2.4 |
 | 7 | §3.2 overstated the Gerber clamp (writer unclamped; macro name keyed on the unclamped value) | accepted (doc + WP4: shared `roundrectRadiusMm`, name keyed on the clamped radius) | §3.2, §6.2 |

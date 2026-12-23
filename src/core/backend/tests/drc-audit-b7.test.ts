@@ -410,7 +410,7 @@ describe("S13 §4 — effective nets for unassigned copper", () => {
   });
 });
 
-describe("S13 §4.1 — an unplated hole does not conduct between faces", () => {
+describe("S13 §4.1 — a pad without a barrel does not conduct between faces", () => {
   // 10 §2.4: two rings, no barrel. §4.1's "a via or a THROUGH pad joins every
   // layer it exists on" is a claim about a PLATED barrel, so the kernel splits
   // an unplated pad into one node per face — otherwise a back-side stub
@@ -422,7 +422,9 @@ describe("S13 §4.1 — an unplated hole does not conduct between faces", () => 
   ];
   const netNames = { hv1: "HV1" };
 
-  function parts(plated: boolean) {
+  type Hole = { drillDiameterMm?: number; plated?: boolean; layer?: "*.Cu" };
+
+  function parts(hole: Hole) {
     return {
       board: boardWithRules({
         netClasses: HV,
@@ -432,7 +434,7 @@ describe("S13 §4.1 — an unplated hole does not conduct between faces", () => 
       placements: [
         placement("U1", {
           pads: [
-            pad("1", { x: 0, y: 0 }, 2, 2, { drillDiameterMm: 0.8, plated }),
+            pad("1", { x: 0, y: 0 }, 2, 2, hole),
           ],
         }),
       ],
@@ -462,8 +464,11 @@ describe("S13 §4.1 — an unplated hole does not conduct between faces", () => 
         v.anchors.some((a) => a.kind === "trace" && a.traceId === "h"),
     );
 
-  test("the back-side stub keeps the null tier, so the 230 V row stands", () => {
-    const p = parts(false);
+  test.each<[string, Hole]>([
+    ["an unplated hole", { drillDiameterMm: 0.8, plated: false }],
+    ["no hole at all", { layer: "*.Cu" }],
+  ])("%s: the back-side stub keeps the null tier, so the 230 V row stands", (_name, hole) => {
+    const p = parts(hole);
     const ctx = buildDrcItems(projection(p));
     expect(ctx.tierNetOf(ctx.traces.find((t) => t.id === "x")!)).toBeNull();
 
@@ -486,7 +491,7 @@ describe("S13 §4.1 — an unplated hole does not conduct between faces", () => 
   });
 
   test("a PLATED pad of the same geometry still joins the faces", () => {
-    const p = parts(true);
+    const p = parts({ drillDiameterMm: 0.8, plated: true });
     const ctx = buildDrcItems(projection(p));
     expect(ctx.tierNetOf(ctx.traces.find((t) => t.id === "x")!)).toBe("hv1");
     // Same tier as `h` ⇒ one conductor ⇒ no constituent at all.

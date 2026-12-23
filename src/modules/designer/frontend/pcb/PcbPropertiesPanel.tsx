@@ -183,6 +183,7 @@ export function PcbPropertiesPanel({
             />
             <FreePadPanel
               pad={inspectorSelection.pad}
+              layerCount={projection.board.layerCount}
               onUpdate={(patch) =>
                 onUpdateFreePad(inspectorSelection.pad.id, patch)
               }

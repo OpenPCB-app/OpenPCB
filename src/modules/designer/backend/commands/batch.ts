@@ -62,6 +62,20 @@ export function commandTouchesPcb(command: DesignerCommand): boolean {
   return command.type.startsWith("pcb_");
 }
 
+const VIEW_ONLY: ReadonlySet<string> = new Set([
+  "pcb_set_view_state",
+  "pcb_set_active_layer",
+  "pcb_set_visible_layers",
+]);
+
+/** Whether the command changes only what the board view shows. */
+export function isViewOnlyCommand(command: DesignerCommand): boolean {
+  if (command.type === "batch_commands") {
+    return command.commands.every(isViewOnlyCommand);
+  }
+  return VIEW_ONLY.has(command.type);
+}
+
 export type BatchStepExecutor = (step: {
   tx: DbClient;
   command: DesignerBatchableCommand;

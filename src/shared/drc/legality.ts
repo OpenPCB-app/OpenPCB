@@ -28,6 +28,7 @@ import { currentItems } from "./checks/electrical";
 import { keepoutItems } from "./checks/keepouts";
 import { manufacturabilityItems } from "./checks/manufacturability";
 import { netClassItems } from "./checks/netclass";
+import { unassignedPadDrafts } from "./checks/unassigned-pad";
 import {
   itemsFromRecords,
   type DrcItems,
@@ -132,6 +133,9 @@ export const LIVE_CODES: ReadonlySet<DrcRuleCode> = new Set<DrcRuleCode>([
   // refusal: a narrow trace is legal copper the fabricator will build, and the
   // rise it will actually see is not something this formula establishes.
   "TRACE_CURRENT_WIDTH",
+  // The route reached a part pad that has no net (13 §4.6): legal copper, and
+  // most likely a pin map to check, so it is said and not refused.
+  "PAD_NET_UNASSIGNED_CONTACT",
 ]);
 
 /** Codes an invalid outline downgrades to "report": rerouting cannot fix one. */
@@ -353,6 +357,12 @@ export function checkPendingCopper(
   // A conflict component the pending copper created (§4.3): the route's short,
   // not the board's.
   chainShortDrafts(octx, overlay.newChainShorts, drafts);
+  // Contacts with a pad that has no net, by the same rule: only the ones the
+  // pending copper made (13 §4.6).
+  const known = new Set(unassignedPadDrafts(ctx).map(computeViolationId));
+  for (const draft of unassignedPadDrafts(octx)) {
+    if (!known.has(computeViolationId(draft))) drafts.push(draft);
+  }
 
   const viewState = ctx.board.viewState;
   return finalizeReport(drafts, {

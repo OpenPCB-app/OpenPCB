@@ -164,6 +164,21 @@ describe("read-only board and unsynced physical inputs", () => {
     expect(rawRows(sqlite)).toBe(before);
   });
 
+  test("a drawn outline with a stale stored size is still trusted board geometry", () => {
+    const [start, ...rest] = [{ x: 0, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 30 }, { x: 0, y: 30 }];
+    const size = { widthMm: 7, heightMm: 7, centerMm: { x: 1, y: 1 } };
+    const segments = [...rest, start].map((to) => ({ type: "line", to }));
+    const { db } = makeDb();
+    board(db, {
+      outline: { kind: "polygon", ...size, pointsMm: [start, ...rest] },
+      cutouts: [{ id: "cut", shape: { kind: "contour", ...size, start, segments } }],
+    });
+    const result = readNetIdentityMigrationSource(db, "d1", TS);
+    expect(result.board.settings.outline).toMatchObject({ widthMm: 40, heightMm: 30, centerMm: { x: 20, y: 15 } });
+    expect(result.diagnostics).toEqual([]);
+    expect(result.allowPourEvidence).toBe(true);
+  });
+
   test("valid parser inputs allow evidence; unknown extension keys and createdAt remain raw", () => {
     const { db, sqlite } = makeDb();
     board(db, { futureBoard: { keep: true } });

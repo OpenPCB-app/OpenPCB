@@ -9,6 +9,7 @@ import type {
   PcbViaProtection,
 } from "../../../../../sdks";
 import { DEFAULT_BOARD_THICKNESS_MM } from "../../../../../sdks";
+import { boardContentBoundsMm, type BoardBoundsMm } from "../../pcb/board-fit";
 import { collectDrills } from "../../pcb/pcb-drills";
 import { graphicStrokeSegments } from "../../../../../shared/frontend/canvas/preview/geometry";
 import { flattenOutline } from "../../../backend/pcb/outline-geometry";
@@ -40,13 +41,6 @@ export interface TraceMeshSegmentInput {
   startMm: PcbPointMm;
   endMm: PcbPointMm;
   widthMm: number;
-}
-
-export interface BoardBoundsMm {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
 }
 
 export interface CopperTraceMeshInput extends TraceMeshSegmentInput {
@@ -382,56 +376,16 @@ export function placementTransform(
   };
 }
 
-export function fallbackBoardBoundsFromProjection(
+/** The content's box when a projection carries no outline to draw. */
+function fallbackBoardBoundsFromProjection(
   projection: DesignerPcbProjection,
-  paddingMm = DEFAULT_BOARD_PADDING_MM,
 ): BoardBoundsMm {
-  const bounds: BoardBoundsMm = {
-    minX: Number.POSITIVE_INFINITY,
-    minY: Number.POSITIVE_INFINITY,
-    maxX: Number.NEGATIVE_INFINITY,
-    maxY: Number.NEGATIVE_INFINITY,
-  };
-
-  const includePoint = (point: PcbPointMm): void => {
-    bounds.minX = Math.min(bounds.minX, point.x);
-    bounds.minY = Math.min(bounds.minY, point.y);
-    bounds.maxX = Math.max(bounds.maxX, point.x);
-    bounds.maxY = Math.max(bounds.maxY, point.y);
-  };
-
-  for (const placement of projection.placements) {
-    const footprintBounds = placement.footprint.preview?.bounds;
-    if (footprintBounds) {
-      includePoint({
-        x: placement.positionMm.x + footprintBounds.minX,
-        y: placement.positionMm.y + footprintBounds.minY,
-      });
-      includePoint({
-        x: placement.positionMm.x + footprintBounds.maxX,
-        y: placement.positionMm.y + footprintBounds.maxY,
-      });
-    } else {
-      includePoint(placement.positionMm);
-    }
-  }
-  for (const trace of projection.traces) {
-    for (const point of trace.pointsNm) {
-      includePoint({ x: nmToMm(point.x), y: nmToMm(point.y) });
-    }
-  }
-  for (const via of projection.vias) {
-    includePoint(via.centerMm);
-  }
-
-  if (!Number.isFinite(bounds.minX)) {
-    return { minX: -40, minY: -28, maxX: 40, maxY: 28 };
-  }
-
+  const content = boardContentBoundsMm(projection);
+  if (!content) return { minX: -40, minY: -28, maxX: 40, maxY: 28 };
   return {
-    minX: bounds.minX - paddingMm,
-    minY: bounds.minY - paddingMm,
-    maxX: bounds.maxX + paddingMm,
-    maxY: bounds.maxY + paddingMm,
+    minX: content.minX - DEFAULT_BOARD_PADDING_MM,
+    minY: content.minY - DEFAULT_BOARD_PADDING_MM,
+    maxX: content.maxX + DEFAULT_BOARD_PADDING_MM,
+    maxY: content.maxY + DEFAULT_BOARD_PADDING_MM,
   };
 }

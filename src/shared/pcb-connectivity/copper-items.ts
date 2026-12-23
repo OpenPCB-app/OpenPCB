@@ -24,11 +24,12 @@ import type {
  * pad literally numbered `1#2` would otherwise collide with the second shape of
  * pad `1`, and a separator character can appear in a placement id too.
  *
- * An UNPLATED pad's shape is keyed by a FOUR-tuple, one item per copper layer
- * (manufacturability contract 10 §2.4): an unplated ring never conducts between
- * faces, so a front trace and a back trace touching the two rings of one hole
- * must land in two components. The DRC pad item and the violation-id anchor
- * stay per pad — only the kernel splits.
+ * A multi-layer pad with no plated barrel (an unplated hole, or no hole at all)
+ * is keyed by a FOUR-tuple, one item per copper layer (manufacturability
+ * contract 10 §2.4): such rings never conduct between faces, so a front trace
+ * and a back trace touching the two rings of one hole must land in two
+ * components. The DRC pad item and the violation-id anchor stay per pad — only
+ * the kernel splits.
  */
 export const padItemKey = (
   placementId: string,
@@ -158,6 +159,24 @@ function uniqueKey(base: string, used: Set<string>): string {
   return key;
 }
 
+/**
+ * Every graph key of one pad shape: one per copper layer when no barrel joins
+ * its layers, else the single record key.
+ */
+export function padRecordItemKeys(record: PadCopperRecord): string[] {
+  return isSplitByLayer(record)
+    ? record.resolvedLayers.map((layer) => padRecordKey(record, layer))
+    : [padRecordKey(record)];
+}
+
+function isSplitByLayer(record: PadCopperRecord): boolean {
+  return (
+    !record.barrel &&
+    !record.declaredLayerInvalid &&
+    record.resolvedLayers.length >= 2
+  );
+}
+
 /** Twice the absolute polygon area (shoelace) — zero for a degenerate ring. */
 function ringDoubleArea(ring: readonly PcbPointMm[]): number {
   let sum = 0;
@@ -190,7 +209,7 @@ export function toCopperItems(records: CopperRecords): CopperItem[] {
       center: pad.center,
       anchor: pad.anchor,
     };
-    if (!pad.plated && layers.length >= 2) {
+    if (isSplitByLayer(pad)) {
       // One NULL-net item per copper layer (contract 10 §2.4). The ring may
       // still be an unassigned extension of copper it touches on ITS layer
       // (01 §2), but two rings on different faces are never one node — the

@@ -130,11 +130,11 @@ interface Node {
   kind: ItemKind;
   item: EffectiveNetItem;
   /**
-   * Set for ONE FACE of an unplated pad. `layers` on the item names every layer
-   * the pad's copper exists on, which for a plated pad or a via is also every
-   * layer it CONDUCTS between — but an unplated hole is two rings and no barrel
-   * (manufacturability contract 10 §2.4), so each ring is its own node and a
-   * contact on `B.Cu` cannot reach what the `F.Cu` ring touches.
+   * Set for ONE FACE of a pad with no plated barrel. `layers` on the item names
+   * every layer the pad's copper exists on, which for a plated hole or a via is
+   * also every layer it CONDUCTS between — but without a barrel each layer is a
+   * ring of its own (manufacturability contract 10 §2.4), so each is its own
+   * node and a contact on `B.Cu` cannot reach what the `F.Cu` ring touches.
    */
   layer?: PcbCopperLayerId;
   key: string;
@@ -269,9 +269,9 @@ function buildNodes(items: EffectiveNetItems): {
   for (const t of items.traces) push("trace", "traces", t);
   for (const p of items.pads) {
     // §4.1's "a via or a THROUGH pad joins every layer it exists on" is a claim
-    // about a plated BARREL. An unplated hole has none, so its rings are one
-    // node per face; a plated pad, an undrilled pad and every via stay one node.
-    push("pad", "pads", p, !p.plated && p.layers.length >= 2 ? p.layers : undefined);
+    // about a plated BARREL. A pad without one (an unplated hole, or no hole at
+    // all) is one node per face; a plated pad and every via stay one node.
+    push("pad", "pads", p, !p.barrel && p.layers.length >= 2 ? p.layers : undefined);
   }
   for (const v of items.vias) push("via", "vias", v);
   return { nodes, nodeOf };

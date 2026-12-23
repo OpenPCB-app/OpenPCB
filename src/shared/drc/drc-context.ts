@@ -209,6 +209,8 @@ export interface DrcPad {
    * connectivity — `checks/structural.ts` reports a net bound to such a pad.
    */
   plated: boolean;
+  /** A plated hole joins the pad's faces; see `PadCopperRecord.barrel`. */
+  barrel: boolean;
 }
 
 export interface DrcViaGeom {

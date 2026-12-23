@@ -93,6 +93,8 @@ import {
   loadPcbVias,
   loadPcbZones,
   migrateLegacyBoardFill,
+  onePlacementPerPart,
+  pruneDeletedPartPlacements,
   replacePcbBoardSettings,
   replacePcbFreeHoles,
   replacePcbFreePads,
@@ -133,7 +135,7 @@ import {
   parseDispatchResultJson,
   replayLoggedResult,
 } from "./results";
-import { commandTouchesPcb } from "./commands/batch";
+import { commandTouchesPcb, isViewOnlyCommand } from "./commands/batch";
 import {
   listBomOverrides,
   resolveBomPartId,
@@ -527,6 +529,10 @@ export function createDesignerStore(
       applyPatches(world, patches);
       const identityReplay = identity.mode === "durable" ? historyIdentityBinding(tx, identity.state!) : null;
       const next = combinedStateFromWorld(designId, nextRevision, world, identityReplay?.binder);
+      const storedIds = new Set(placements.map((placement) => placement.id));
+      const restoredIds = new Set(
+        next.placements.map((placement) => placement.id).filter((id) => !storedIds.has(id)),
+      );
       replaceSchematicProjection(tx, designId, next.schematic, timestamp);
       // viewState / activeLayer / visibleLayers are intentionally stripped
       // from the world snapshot (see combinedStateToWorld) so undo never
@@ -545,7 +551,12 @@ export function createDesignerStore(
         },
         timestamp,
       );
-      replacePcbPlacements(tx, designId, next.placements, timestamp);
+      replacePcbPlacements(
+        tx,
+        designId,
+        onePlacementPerPart(next.placements, next.pcb.outline, restoredIds),
+        timestamp,
+      );
       replacePcbTraces(tx, designId, next.traces, timestamp);
       replacePcbVias(tx, designId, next.vias, timestamp);
       replacePcbFreeHoles(tx, designId, next.freeHoles, timestamp);
@@ -1272,11 +1283,12 @@ export function createDesignerStore(
             if (merge) throw new NetMergeRefusal(merge.nets);
           }
 
-          // View-only commands mutate display state in board_settings.viewState
-          // but are not undoable — debounced slider drags would otherwise spam
-          // the undo stack. Skip patch capture; the command still bumps the
-          // revision so the projection refreshes.
-          const isViewOnlyCommand = command.type === "pcb_set_view_state";
+          // View-only commands change how the board is shown, not the board.
+          // Undo keeps the live view, so a recorded entry could only be a step
+          // that does nothing, and recording it would throw away the redo
+          // stack. The command still bumps the revision so the projection
+          // refreshes.
+          const viewOnly = isViewOnlyCommand(command);
 
           if (result.ok && isNetRebind) {
             if (!rebindDelta.current) throw new Error("Successful net rebind did not return its raw delta");
@@ -1285,9 +1297,14 @@ export function createDesignerStore(
               revision: result.revision, createdEntityId: result.createdEntityId, ...patchSet,
             };
           }
-          if (result.ok && !isViewOnlyCommand && !isNetRebind) {
+          let partIdsAfterDelete: Set<string> | null = null;
+          if (result.ok && !viewOnly && !isNetRebind) {
             const nextProjection = loadSchematicProjection(tx, designId);
             if (nextProjection) {
+              const partIds = new Set(nextProjection.parts.map((part) => part.id));
+              if (projection.parts.some((part) => !partIds.has(part.id))) {
+                partIdsAfterDelete = partIds;
+              }
               if (pcbBefore_) {
                 const pcbAfter = ensurePcbBoardSettings(
                   tx,
@@ -1389,6 +1406,9 @@ export function createDesignerStore(
             persistSessionHistorySnapshot({
               db: tx, designId, sessionId: envelope.sessionId, history, timestamp,
             });
+            if (partIdsAfterDelete) {
+              pruneDeletedPartPlacements(tx, designId, partIdsAfterDelete);
+            }
           }
 
           if (result.ok && result.revision !== head.revision)

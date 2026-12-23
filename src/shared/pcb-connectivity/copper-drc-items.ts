@@ -91,6 +91,7 @@ export function copperDrcItems(
       exactShape: p.exactShape,
       declaredLayerInvalid: p.declaredLayerInvalid,
       plated: p.plated,
+      barrel: p.barrel,
     };
   });
 

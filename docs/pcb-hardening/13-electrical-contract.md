@@ -391,6 +391,21 @@ Labels are collected from the sorted snapshot; the union-find visits items in an
 chain drafts are sorted like every other draft. Reversing any input array leaves the components,
 the effective nets and the report byte-identical (06 §7).
 
+### 4.6 A part pad with no net
+
+Inheriting the tier is right for a loose trace, a test pad or a mounting pad. On a numbered, plated
+pad of a placed part it would hide a mistake: a trace crossing an exposed pad the symbol has no pin
+for, or a wrong pin map, would leave no row at all. So every such pad whose component carries
+exactly one net is reported as `PAD_NET_UNASSIGNED_CONTACT` (warning, waivable; anchors: the pad and
+the net). The tier is unchanged. A component with two or more nets is a `NET_SHORT_CIRCUIT` already
+and gets no second row; free pads, unnumbered pads and unplated pads are silent.
+
+The live gate runs the same function on the overlay and drops the rows the board had before, so a
+route is told only about the contacts it makes. It never refuses for this code: routing out of an
+unused pin is legal.
+
+Limit: a `custom` or `trapezoid` pad is never a proven contact (§4.1), so it is not reported here.
+
 ## 5. Current versus width
 
 For each trace item with a class current on its tier net:

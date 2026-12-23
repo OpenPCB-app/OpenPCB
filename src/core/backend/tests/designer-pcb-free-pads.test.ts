@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import os from "node:os";
 import path from "node:path";
-import type { DesignerCommandEnvelope, DesignerSDK } from "../../../sdks";
+import type {
+  DesignerCommandEnvelope,
+  DesignerPcbUpdateFreePadCommand,
+  DesignerSDK,
+} from "../../../sdks";
 import { MODULE_SDK_TOKENS } from "../../../sdks";
-import { resetSharedSqliteForTesting } from "../db/sqlite-client";
+import {
+  getSharedSqlite,
+  resetSharedSqliteForTesting,
+} from "../db/sqlite-client";
 import { DiagnosticsStore } from "../diagnostics/diagnostics-store";
 import { createHttpServer } from "../http/create-http-server";
 import { ModuleRuntime } from "../modules/module-loader";
@@ -262,6 +269,78 @@ describe("designer PCB free pads + manual vias (F5)", () => {
     const proj4 = await sdk.getPcbProjection(design.id);
     expect(proj4?.freePads[0]?.widthMm).toBe(3);
     expect(proj4?.freePads[0]?.heightMm).toBe(3);
+  });
+
+  test("editing a free pad keeps it to the rules of adding one", async () => {
+    isolateTestDb("free-pad-edit-rules");
+    const { moduleRuntime } = await createRuntime();
+    const sdk = moduleRuntime
+      .getSdkRegistry()
+      .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+    const design = await sdk.createDesign({ name: "Edit rules" });
+    const send = async (command: DesignerCommandEnvelope["command"]) => {
+      const revision = (await sdk.getPcbProjection(design.id))!.revision;
+      return sdk.dispatchCommand(
+        design.id,
+        envelope(design.id, crypto.randomUUID(), SESSION, revision, command),
+      );
+    };
+    const newPad = {
+      type: "pcb_add_free_pad",
+      centerMm: { x: 0, y: 0 },
+      rotationDeg: 0,
+      padType: "smd",
+      shape: "rect",
+      widthMm: 2,
+      heightMm: 2,
+      layer: "F.Cu",
+    } as const;
+    expect(await send({ ...newPad, layer: "In5.Cu" })).toMatchObject({
+      ok: false,
+      detail: "this board has 2 copper layers and no In5.Cu",
+    });
+    const added = await send(newPad);
+    if (!added.ok) throw new Error(added.code);
+    const freePadId = added.createdEntityId!;
+    const pad = async () => (await sdk.getPcbProjection(design.id))!.freePads[0]!;
+    const edit = (patch: Partial<DesignerPcbUpdateFreePadCommand>) =>
+      send({ type: "pcb_update_free_pad", freePadId, ...patch });
+    const refused = async (patch: Partial<DesignerPcbUpdateFreePadCommand>, detail: string) => {
+      const before = await pad();
+      expect(await edit(patch)).toMatchObject({
+        ok: false,
+        code: "INVALID_PCB_FREE_PAD",
+        detail,
+      });
+      expect(await pad()).toEqual(before);
+    };
+
+    await refused({ padType: "std" }, "a through-hole pad needs a drill size");
+    await refused({ drillMm: 1 }, "only a through-hole pad or a hole has a drill");
+    await refused({ layer: "In5.Cu" }, "this board has 2 copper layers and no In5.Cu");
+    expect((await edit({ padType: "std", drillMm: 1 })).ok).toBe(true);
+    await refused({ drillMm: null }, "a through-hole pad needs a drill size");
+    await refused({ drillMm: 5 }, "the drill must be smaller than the pad");
+    await refused({ widthMm: 0.8 }, "the drill must be smaller than the pad");
+    expect((await edit({ padType: "smd" })).ok).toBe(true);
+    expect(await pad()).toMatchObject({ padType: "smd", drillMm: null, drillSlot: null });
+
+    const store = (assignments: string) =>
+      getSharedSqlite()
+        .query(`update designer_pcb_entities set payload_json = json_set(payload_json, ${assignments}) where id = ?`)
+        .run(freePadId);
+    // A stored test point with a probe hole keeps the hole when it is moved.
+    store("'$.drillMm', 0.5");
+    expect((await edit({ centerMm: { x: 1, y: 0 } })).ok).toBe(true);
+    expect(await pad()).toMatchObject({ padType: "smd", drillMm: 0.5, centerMm: { x: 1, y: 0 } });
+
+    // A pad stored before the rules can still be moved, and mended.
+    store("'$.drillMm', null, '$.padType', 'std', '$.layer', 'In5.Cu'");
+    expect(await pad()).toMatchObject({ padType: "std", drillMm: null });
+    expect((await edit({ centerMm: { x: 3, y: 0 } })).ok).toBe(true);
+    expect((await edit({ drillMm: 1 })).ok).toBe(true);
+    expect((await edit({ layer: "B.Cu" })).ok).toBe(true);
+    expect(await pad()).toMatchObject({ drillMm: 1, layer: "B.Cu", centerMm: { x: 3, y: 0 } });
   });
 
   test("delete free pad removes from projection", async () => {

@@ -64,6 +64,9 @@ export const EMIT_SITE_BY_CODE: Record<DrcRuleCode, { checks: readonly string[] 
   OUTLINE_SLOT_WIDTH: { checks: ["manufacturability"] },
   // connectivity / pours
   UNCONNECTED_NET: { checks: ["connectivity"] },
+  PIN_PADS_NOT_JOINED: { checks: ["connectivity"] },
+  // Runs with the clearance stage: it reads the effective nets built there.
+  PAD_NET_UNASSIGNED_CONTACT: { checks: ["unassigned-pad"] },
   NET_ORPHANED_COPPER: { checks: ["net-binding"] },
   ISOLATED_COPPER_ISLAND: { checks: ["copper-pour"] },
   ZONE_INVALID: { checks: ["zones"] },
@@ -85,6 +88,8 @@ export const EMIT_SITE_BY_CODE: Record<DrcRuleCode, { checks: readonly string[] 
   // structural / rule validity
   PLACED_PART_MISSING_FOOTPRINT: { checks: ["structural"] },
   NPTH_PAD_NET: { checks: ["structural"] },
+  TH_PAD_WITHOUT_HOLE: { checks: ["structural"] },
+  NET_PIN_WITHOUT_PAD: { checks: ["structural"] },
   // The resolver's refusals (`rules`) plus the diff-pair table's own: a pair
   // whose two classes disagree about the gap, or whose base name matches two
   // positives, is a rule that cannot be applied / has no effect, and the SI

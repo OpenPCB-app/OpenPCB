@@ -482,24 +482,25 @@ describe("designer PCB batch operations — one-undo invariant", () => {
     expect(result.ok).toBe(false);
   });
 
-  test("pcb_delete_placement restores the same placement with one undo", async () => {
+  test("pcb_delete_placement is refused and leaves the board as it was", async () => {
     const { sdk, designId, projection, revision } =
       await setupPcbWithPlacements("pcb-txn-delete-placement");
     const before = placementSnapshot(projection.placements);
-    const deletedPlacementId = projection.placements[0]!.id;
+    const placementId = projection.placements[0]!.id;
 
     const result = await sdk.dispatchCommand(
       designId,
       envelope(designId, "cmd-delete-placement", revision, {
         type: "pcb_delete_placement",
-        placementId: deletedPlacementId,
+        placementId,
       }),
     );
-    expect(result.ok).toBe(true);
-
-    const undo = await sdk.undo(designId, SESSION);
-    expect(undo.ok).toBe(true);
-    const afterUndo = await sdk.getPcbProjection(designId);
-    expect(placementSnapshot(afterUndo?.placements ?? [])).toEqual(before);
+    expect(result).toMatchObject({
+      ok: false,
+      code: "PCB_PLACEMENT_IN_SCHEMATIC",
+      placementId,
+    });
+    const after = await sdk.getPcbProjection(designId);
+    expect(placementSnapshot(after?.placements ?? [])).toEqual(before);
   });
 });

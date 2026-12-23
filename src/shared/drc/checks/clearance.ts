@@ -18,6 +18,7 @@ import {
 import type { DrcViolationDraft } from "../types";
 import { anchorKey } from "../violation-id";
 import { chainShortDrafts } from "./chain-short";
+import { unassignedPadDrafts } from "./unassigned-pad";
 import {
   bridgeDraft,
   createPairJudge,
@@ -51,6 +52,7 @@ export function checkClearance(ctx: DrcContext): DrcViolationDraft[] {
   // enumerations, so the frozen S9 oracle below keeps its bytes (08 §3); the
   // report is sorted by (code, id) anyway, so the position is free.
   chainShortDrafts(ctx, ctx.chainShorts, out);
+  out.push(...unassignedPadDrafts(ctx));
   return out;
 }
 

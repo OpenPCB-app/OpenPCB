@@ -845,6 +845,39 @@ describe("designer PCB view-state persistence", () => {
     expect(projection?.board.viewState?.viewSide).toBe("bottom");
   });
 
+  test("layer switches add no undo step and keep what can be redone", async () => {
+    const { sdk, designId } = await createDesignerSdk("pcb-view-history");
+    const send = async (command: DesignerCommandEnvelope["command"]) => {
+      const revision = (await sdk.getPcbProjection(designId))!.revision;
+      const result = await sdk.dispatchCommand(
+        designId,
+        envelope(designId, crypto.randomUUID(), revision, command),
+      );
+      if (!result.ok) throw new Error(result.code);
+    };
+    const holes = async () => (await sdk.getPcbProjection(designId))!.freeHoles.length;
+    const switchLayers = async () => {
+      await send({ type: "pcb_set_active_layer", layer: "B.Cu" });
+      await send({
+        type: "batch_commands",
+        commands: [{ type: "pcb_set_active_layer", layer: "F.Cu" }],
+      });
+      await send({ type: "pcb_set_visible_layers", visibleLayers: ["F.Cu"] });
+    };
+
+    await send({ type: "pcb_add_free_hole", centerMm: { x: 0, y: 0 }, drillMm: 3 });
+    await switchLayers();
+    expect((await sdk.undo(designId, SESSION)).ok).toBe(true);
+    expect(await holes()).toBe(0);
+    await switchLayers();
+    expect(await sdk.redo(designId, SESSION)).toMatchObject({
+      ok: true,
+      history: { undoDepth: 1, redoDepth: 0 },
+    });
+    expect(await holes()).toBe(1);
+    expect((await sdk.getPcbProjection(designId))!.board.visibleLayers).toEqual(["F.Cu"]);
+  });
+
   test("partial patches merge displayMode and viewSide across commands", async () => {
     const { sdk, designId } = await createDesignerSdk("pcb-view-state-merge");
     const first = await sdk.dispatchCommand(

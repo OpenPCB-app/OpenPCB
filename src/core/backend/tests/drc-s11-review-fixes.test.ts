@@ -107,7 +107,7 @@ describe("S11 R1 #3 — a free-pad slot's tool is the slot width", () => {
 });
 
 describe("S11 R1 #4 — `plated: false` is meaningless without a drill", () => {
-  test("an undrilled `*.Cu` pad keeps its net and one connectivity item", () => {
+  test("an undrilled `*.Cu` pad is a pad without a hole, not a non-plated one", () => {
     const p: FootprintRenderSourcePad & { plated?: boolean } = {
       ...pad("1", { x: 0, y: 0 }, 1, 1, { layer: "*.Cu" }),
       plated: false,
@@ -128,8 +128,9 @@ describe("S11 R1 #4 — `plated: false` is meaningless without a drill", () => {
     expect(records.pads).toHaveLength(1);
     expect(records.pads[0]!.plated).toBe(true);
     const items = toCopperItems(records).filter((i) => i.kind === "pad");
-    expect(items).toHaveLength(1);
-    expect(items[0]!.netId).toBe("n1");
+    // No barrel, so no connection between the faces: one unassigned item each.
+    expect(items.map((i) => i.netId)).toEqual([null, null]);
+    expect(codes(runDrc(proj))).toContain("TH_PAD_WITHOUT_HOLE");
     expect(codes(runDrc(proj))).not.toContain("NPTH_PAD_NET");
   });
 });

@@ -69,9 +69,14 @@ back during undo, restore or re-migration.
 - The stable pad address remains `` `${placement.id}|${pad.number}` ``. Resolve it through
   `padNets`; pin IDs retain the `` `${partId}:${originPinKey}` `` convention.
 - `placement.id` is a `crypto.randomUUID()` minted once and matched on re-sync by `partId`. It is
-  **stable across re-annotation and re-sync** and dies only with its schematic part.
-- `pad.number` is library-defined and refdes-independent. The correlation convention is that the
-  symbol's `pin.number` equals the footprint's `pad.number` on the same placement.
+  **stable across re-annotation and re-sync**. The board shows one placement per schematic part.
+  When a part is deleted its row stays in the database, hidden, for as long as a stored undo or redo
+  entry names the part, so undo and redo in the schematic bring it back where the board had it.
+  `loadPcbPlacements` returns those rows too; read placements through the projection.
+- `pad.number` is library-defined and refdes-independent. Which pads a pin lands on is decided by
+  `pinPadResolver` (`src/shared/pcb-connectivity/pin-pads.ts`) from the footprint snapshot's
+  `pinMap`: one pin can own several pads, and a pin the map does not list falls back to the pad
+  with the same number. Never compare `pin.number` with `pad.number` yourself.
 - History patches carry full `designer.net_identity` records, including display overrides.
   Replay reconciles patched membership against prior DB ownership and counts dependents from
   the patched PCB state. Contested history records are sanitized; contested persisted ownership
@@ -492,7 +497,8 @@ cross-repo parity checks instead of standing up a runtime.
 - Do **NOT** treat apply-time DRC as a gate. It reports; it does not reject.
 - Do **NOT** add a `DrcRuleClass` value without auditing every consumer of the eight-value union.
 - Do **NOT** add a command field without adding its parser in `routes.ts` — unparsed fields are
-  silently dropped over HTTP, with no error.
+  silently dropped over HTTP, with no error. `designer-command-parser.test.ts` stops compiling until
+  a new field is added to its table, and then fails until the parser keeps it.
 - Do **NOT** add a designer command without extending the `DesignerCommand` union in
   `src/sdks/designer/types.ts`.
 - Do **NOT** import `core/backend/*` or `core/frontend/*` from here, and do not put business logic

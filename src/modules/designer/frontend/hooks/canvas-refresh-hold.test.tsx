@@ -375,6 +375,41 @@ it.each([
   }
 });
 
+it.each([
+  ["an empty board is left alone", { freeHoles: [], vias: [] }, null],
+  [
+    "a drawn outline becomes a rectangle around the content",
+    {
+      vias: [],
+      board: {
+        ...board.board,
+        outline: { ...board.board.outline, kind: "polygon", pointsMm: [{ x: -50, y: -40 }, { x: 50, y: -40 }, { x: 0, y: 40 }] },
+      },
+    },
+    { type: "pcb_set_board_outline", outline: { kind: "rect", widthMm: 7, heightMm: 7, centerMm: { x: 10, y: 10 } } },
+  ],
+])("pcb: Fit to parts: %s", async (_name, over, command) => {
+  const propertiesTarget = document.createElement("div");
+  host.append(propertiesTarget);
+  const dispatchCommand = vi.fn(async () => ({ revision: 2 }) as never);
+  api.getPcbProjection.mockResolvedValue({ ...board, ...over } as never);
+  await act(async () =>
+    root.render(
+      <PcbCanvas moduleId="designer" designId="a" dispatchCommand={dispatchCommand} propertiesTarget={propertiesTarget} />,
+    ),
+  );
+  await settle();
+  await act(async () =>
+    [...propertiesTarget.querySelectorAll("button")].find((node) => node.textContent?.includes("Fit to parts"))!.click(),
+  );
+  await settle();
+  if (command) expect(dispatchCommand).toHaveBeenCalledWith(command);
+  else {
+    expect(dispatchCommand).not.toHaveBeenCalled();
+    expect(propertiesTarget.textContent).toContain("Nothing to fit yet");
+  }
+});
+
 it("pcb: a retained fit that is applied later leaves no typed size behind", async () => {
   const propertiesTarget = document.createElement("div");
   host.append(propertiesTarget);

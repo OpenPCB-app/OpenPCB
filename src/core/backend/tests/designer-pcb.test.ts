@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import os from "node:os";
 import path from "node:path";
-import type { DesignerCommandEnvelope, DesignerSDK } from "../../../sdks";
+import type {
+  DesignerCommand,
+  DesignerCommandEnvelope,
+  DesignerSDK,
+  PcbBoardOutline,
+} from "../../../sdks";
 import { MODULE_SDK_TOKENS } from "../../../sdks";
 import {
   getSharedSqlite,
@@ -365,6 +370,78 @@ describe("designer PCB custom board shapes", () => {
     expect(outline?.heightMm).toBe(20);
     expect(projection?.board.cutouts?.length).toBe(1);
     expect(projection?.board.cutouts?.[0]?.shape.kind).toBe("circle");
+  });
+
+  test("a drawn outline has no width and height to set, and its stored box is its own", async () => {
+    isolateTestDb("designer-pcb-drawn-outline-size");
+    const { moduleRuntime } = await createRuntime();
+    const designerSdk = moduleRuntime
+      .getSdkRegistry()
+      .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+    const design = await designerSdk.createDesign({ name: "Drawn outline" });
+    const corners = [
+      { x: -30, y: -20 },
+      { x: 30, y: -20 },
+      { x: 30, y: 20 },
+      { x: -30, y: 20 },
+    ];
+    const box = { widthMm: 60, heightMm: 40, centerMm: { x: 0, y: 0 } };
+    const drawn = [
+      { kind: "polygon", ...box, pointsMm: corners },
+      {
+        kind: "contour",
+        ...box,
+        start: corners[0]!,
+        segments: [1, 2, 3, 0].map((i) => ({ type: "line", to: corners[i]! })),
+      },
+    ] as PcbBoardOutline[];
+    let revision = 0;
+    const dispatch = (command: DesignerCommand) =>
+      designerSdk.dispatchCommand(design.id, {
+        commandId: crypto.randomUUID(),
+        sessionId: "pcb-test",
+        aggregateId: design.id,
+        baseRevision: revision,
+        issuedAt: Date.now(),
+        command,
+      });
+    const storedPayload = () =>
+      (
+        getSharedSqlite()
+          .query(
+            "select payload_json from designer_pcb_entities where design_id = ? and kind = 'board_settings'",
+          )
+          .get(design.id) as { payload_json: string }
+      ).payload_json;
+
+    for (const outline of drawn) {
+      const set = await dispatch({ type: "pcb_set_board_outline", outline });
+      if (!set.ok) throw new Error(set.code);
+      revision = set.revision;
+      const before = storedPayload();
+      const resized = await dispatch({
+        type: "pcb_set_board_settings",
+        widthMm: 8.1,
+        heightMm: 6.6,
+      });
+      expect(resized).toMatchObject({
+        ok: false,
+        code: "INVALID_PCB_BOARD_SETTINGS",
+        detail: expect.stringContaining("reset it to a rectangle"),
+      });
+      expect(storedPayload()).toBe(before);
+
+      // What older builds left behind: the box no longer matches the points.
+      const damaged = JSON.parse(before);
+      Object.assign(damaged.outline, { widthMm: 8.1, heightMm: 6.6, centerMm: { x: 3, y: 3 } });
+      getSharedSqlite()
+        .query(
+          "update designer_pcb_entities set payload_json = ? where design_id = ? and kind = 'board_settings'",
+        )
+        .run(JSON.stringify(damaged), design.id);
+      const healed = await designerSdk.getPcbProjection(design.id);
+      expect(healed!.board.outline).toMatchObject(box);
+    }
   });
 
   test("rejects an outline larger than the 2000mm cap", async () => {

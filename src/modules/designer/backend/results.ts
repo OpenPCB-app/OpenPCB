@@ -174,6 +174,13 @@ const FAILURE_PARSERS: {
       ? { ok: false, code: "PCB_PLACEMENT_NOT_FOUND", placementId }
       : null;
   },
+  PCB_PLACEMENT_IN_SCHEMATIC: (rec) => {
+    const placementId = text(rec, "placementId");
+    const detail = text(rec, "detail");
+    return placementId && detail
+      ? { ok: false, code: "PCB_PLACEMENT_IN_SCHEMATIC", placementId, detail }
+      : null;
+  },
   INVALID_PCB_TRACE: (rec) => {
     const detail = text(rec, "detail");
     return detail ? { ok: false, code: "INVALID_PCB_TRACE", detail } : null;

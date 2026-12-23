@@ -87,12 +87,12 @@ only for the memoised context (rules and areas first because they contextualise 
 | `outline` | `BOARD_OUTLINE_INVALID` | region rings | `ringSelfIntersects`, `ringStrictlyInside`, `ringsIntersect`, `ringSignedArea` | degenerate area `DEGENERATE_AREA_MM2` |
 | `zones` | `ZONE_INVALID`, `ZONE_EMPTY_FILL` (net reasons), `ZONE_OVERLAP` | effective zones / keepouts + derivation warnings | `ringsOverlapPositiveArea` | inclusive overlap |
 | `constraints` | `TRACE_LAYER_MISMATCH`, `PAD_LAYER_MISMATCH`, `VIA_LAYER_SPAN` | traces, pads, vias | — | — |
-| `structural` | `PLACED_PART_MISSING_FOOTPRINT` | placements | — | — |
+| `structural` | `PLACED_PART_MISSING_FOOTPRINT`, `NPTH_PAD_NET`, `NET_PIN_WITHOUT_PAD` (01 §2), `TH_PAD_WITHOUT_HOLE` (10 §2.5) | placements, pad records, `projection.unmatchedNetPins` | — | — |
 | `manufacturability` | `TRACE_WIDTH_MIN`, `VIA_DIAMETER_MIN`, `VIA_DRILL_MIN`, `ANNULAR_RING_MIN`, `DRILL_SIZE_MIN`, `VIA_ASPECT_RATIO`, `FAB_TRACE_WIDTH`, `FAB_DRILL`, `FAB_PAD`, `FAB_ANNULAR_RING`, `OUTLINE_INTERNAL_RADIUS`, `OUTLINE_SLOT_WIDTH` | traces, vias, holes, outline **and cutouts** (S7) | resolver scalars; `findSmallInternalRadii`, `findNarrowestSlot` | minimums `below`; fab `below`; aspect `exceeds` |
 | `netclass` | `NETCLASS_TRACE_WIDTH`, `NETCLASS_VIA_DIAMETER`, `NETCLASS_VIA_DRILL` | traces, vias (intent-gated nets) | resolver class | minimums |
-| `clearance` | six `*_CLEARANCE`, `NET_SHORT_CIRCUIT`, `FAB_CLEARANCE` | traces, pads, vias — every different-net pair on a shared layer | `pair-gap.ts` (S2 kernels), resolver `clearance` / `clearanceBound`, `splitSegmentAtRings` | short inclusive; clearance `clearanceViolated`; fab `below` |
+| `clearance` | six `*_CLEARANCE`, `NET_SHORT_CIRCUIT`, `FAB_CLEARANCE`, `PAD_NET_UNASSIGNED_CONTACT` (13 §4.6) | traces, pads, vias — every different-net pair on a shared layer | `pair-gap.ts` (S2 kernels), resolver `clearance` / `clearanceBound`, `splitSegmentAtRings` | short inclusive; clearance `clearanceViolated`; fab `below` |
 | `copper-to-hole` (S7) | `COPPER_TO_HOLE` | traces, pads, vias × non-plated holes | `pair-gap.ts` `copperHoleGap`, `copperToHoleClearanceMm` | clearance |
-| `connectivity` | `UNCONNECTED_NET` | the engine's own ratsnest (§1) | `ratsnestFromConnectivity` | — |
+| `connectivity` | `UNCONNECTED_NET`, `PIN_PADS_NOT_JOINED` (01 §2) | the engine's own ratsnest (§1), connectivity components | `ratsnestFromConnectivity` | — |
 | `copper-pour` | `ZONE_FILL_FAILED`, `ZONE_EMPTY_FILL` (no island), `ISOLATED_COPPER_ISLAND` | pour results, connectivity components | S5 kernel | — |
 | `dangling` | `TRACK_DANGLING`, `VIA_DANGLING` | connectivity contact records | S1 kernel | — |
 | `electrical` | `TRACE_CURRENT_WIDTH` (per trace, tier net's class current, inner / outer copper weight — 13 §5) | traces | `ipc2221-spacing.ts` | minimums |
@@ -204,7 +204,7 @@ so it cannot skip a violating pair.
 - Class and severity come from the tables; `override → matched rule → default`; the
   non-overridable set is `NET_SHORT_CIRCUIT`, `VIA_LAYER_SPAN`, `PAD_LAYER_MISMATCH`,
   `TRACE_LAYER_MISMATCH` (S7), `BOARD_OUTLINE_INVALID`, `ZONE_INVALID`, `ZONE_FILL_FAILED`,
-  `DRC_RULE_INVALID`.
+  `DRC_RULE_INVALID`, `NET_ORPHANED_COPPER`, `TH_PAD_WITHOUT_HOLE`.
 - Rule-class ignores persist for every class (`DRC_RULE_CLASSES` is derived from the union; the
   store used to drop `dfm`, `electrical` and `signal-integrity` silently).
 - `measuredMm` is signed for `COPPER_TO_BOARD_EDGE`: negative when the copper is not inside the

@@ -1,6 +1,6 @@
 import { isValidViaSpan } from "../../../../sdks/designer";
 import { boardCopperRecords } from "../../../../shared/pcb-connectivity/board-connectivity";
-import { computeConnectivity, padRecordKey, toCopperItems, traceItemKey, viaItemKey, type CopperItem, type CopperRecords } from "../../../../shared/pcb-connectivity";
+import { computeConnectivity, padRecordItemKeys, toCopperItems, traceItemKey, viaItemKey, type CopperItem, type CopperRecords } from "../../../../shared/pcb-connectivity";
 import { compareEvidenceText, copperReferenceKey, EVIDENCE_GRAPH_NET, evidenceSet, type CopperIsland, type DirectEvidenceGraph, type LegacyContactEvidenceInput } from "./evidence-types";
 
 const finitePoint = (point: { x: number; y: number }): boolean => Number.isFinite(point.x) && Number.isFinite(point.y);
@@ -41,11 +41,7 @@ function exactRecords(records: CopperRecords, input: LegacyContactEvidenceInput)
 function unambiguousItems(records: CopperRecords): CopperItem[] {
   const counts = new Map<string, number>();
   const add = (key: string): void => { counts.set(key, (counts.get(key) ?? 0) + 1); };
-  for (const pad of records.pads) {
-    if (!pad.plated && pad.resolvedLayers.length >= 2) {
-      for (const layer of pad.resolvedLayers) add(padRecordKey(pad, layer));
-    } else add(padRecordKey(pad));
-  }
+  for (const pad of records.pads) for (const key of padRecordItemKeys(pad)) add(key);
   for (const trace of records.traces) add(traceItemKey(trace.id));
   for (const via of records.vias) add(viaItemKey(via.via.id));
   const padByRing = new Map(records.pads.map((pad) => [pad.ring, pad]));
@@ -53,7 +49,7 @@ function unambiguousItems(records: CopperRecords): CopperItem[] {
   return toCopperItems(records).filter((item) => {
     const pad = item.kind === "pad" ? padByRing.get(item.ring as typeof records.pads[number]["ring"]) : undefined;
     const base = item.kind === "trace" ? traceItemKey(item.id) : item.kind === "via" ? viaItemKey(item.id) :
-      pad ? padRecordKey(pad, !pad.plated && pad.resolvedLayers.length >= 2 ? (item.kind === "pad" ? item.layers[0] : undefined) : undefined) : null;
+      pad ? padRecordItemKeys(pad).find((key) => key === item.key) ?? null : null;
     return base !== null && item.key === base && counts.get(base) === 1;
   })
     .sort((a, b) => compareEvidenceText(a.key, b.key));
@@ -67,11 +63,9 @@ function referenceOf(item: CopperItem): string | null {
 
 function sourceLabels(records: CopperRecords, items: readonly CopperItem[]): Map<string, string> {
   const retained = new Set(items.map((item) => item.key));
-  return new Map(records.pads.flatMap((pad) => {
-    const key = padRecordKey(pad);
-    return pad.anchor.kind === "pad" && pad.plated && pad.netId && retained.has(key)
-      ? [[key, pad.netId] as const] : [];
-  }));
+  return new Map(records.pads.flatMap((pad) => pad.anchor.kind === "pad" && pad.plated && pad.netId
+    ? padRecordItemKeys(pad).filter((key) => retained.has(key)).map((key) => [key, pad.netId!] as const)
+    : []));
 }
 
 function physicalIslands(graph: Omit<DirectEvidenceGraph, "islands" | "islandOf">): CopperIsland[] {

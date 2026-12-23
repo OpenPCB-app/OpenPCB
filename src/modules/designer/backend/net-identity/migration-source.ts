@@ -97,7 +97,12 @@ function knownKeys(path: string, raw: Record<string, unknown>, parsed: Record<st
   if (["board_settings.perNetClassAssignments", "board_settings.drcSeverityOverrides", "board_settings.viewState.perLayerOpacity"].includes(path)) {
     return new Set([...Object.keys(raw), ...Object.keys(parsed)]);
   }
-  return new Set(Object.keys(parsed));
+  const keys = new Set(Object.keys(parsed));
+  // The reader derives the size of a drawn outline from its points, whatever the row says.
+  if (parsed.kind === "polygon" || parsed.kind === "contour") {
+    for (const key of ["widthMm", "heightMm", "centerMm"]) keys.delete(key);
+  }
+  return keys;
 }
 
 /** Compare declared known fields to the canonical reader; unknown extensions are retained raw. */

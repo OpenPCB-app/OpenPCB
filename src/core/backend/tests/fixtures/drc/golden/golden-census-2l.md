@@ -7,8 +7,8 @@ exists ONLY to make the emit census a machine gate: together with
 and `golden-rules-2l`, the union of every emitted code across all six equals
 every `DrcRuleCode` member except `ZONE_FILL_FAILED` (documented exception
 below). Fabricator `jlcpcb_2l`, 2-layer, ≥ 80 primitives, ≥ 10 violations
-(the golden-suite non-triviality gates), 105 violations / 41 codes in this
-fixture alone since H08 (85 / 40 since S14; 87 / 39 from S11 to S13;
+(the golden-suite non-triviality gates), 109 violations / 45 codes in this
+fixture alone (105 / 41 before the pin and pad codes; 85 / 40 since S14; 87 / 39 from S11 to S13;
 82 / 37 from S8 to S10;
 84 / 38 until S8: the bridge trace's two overlap rows left when touching
 unassigned copper became an extension — contract 06 §4; S11 added the two fab
@@ -127,6 +127,14 @@ Deliberate violation-bearing items, by region (all F.Cu unless noted):
   `t_island_a`/`t_island_b`, a two-segment L on net `island1` with no pad or
   via anywhere on that net -> both ends dangle too (adds to the same codes;
   already pinned by the other five goldens, kept here for routing realism).
+- **Pins and pads (y=5..8, x=-45..-33):** `P_TWIN` has two pads numbered `1`
+  on net `twin`; `t_twin` reaches one of them (and `P_TWIN_B.1`), the other
+  stays bare -> `PIN_PADS_NOT_JOINED`. The same trace crosses `P_TWIN.9`, a pad
+  with no net -> `PAD_NET_UNASSIGNED_CONTACT`. `P_NOHOLE.1` is declared `*.Cu`
+  with no drill -> `TH_PAD_WITHOUT_HOLE`. The fixture's `unmatchedNetPins` row
+  says pin 2 of `P_NOHOLE` is on `twin` and has no pad ->
+  `NET_PIN_WITHOUT_PAD`. These four items added 4 rows (2 errors, 2 warnings)
+  and moved no other row.
 - **Rules (`board.drcRules`):** `fab-clr-relax` (net + pairKind scope, see
   above, effective). `bad-area` — a ~0 mm² `area` scope polygon -> excluded
   from resolution -> `DRC_RULE_INVALID`. `ghost-net` — a `net` scope naming

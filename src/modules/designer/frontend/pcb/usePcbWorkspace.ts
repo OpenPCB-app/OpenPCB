@@ -40,7 +40,7 @@ function rejectedCommit(
   err.dispatchResult = result;
   return err;
 }
-import { fallbackBoardBoundsFromProjection } from "../three-d/primitives/geometry-utils";
+import { fitOutlineToContent } from "./board-fit";
 import { useDesignerHighlight } from "../useDesignerHighlight";
 import { syncLayerPresetFromVisible, usePcbViewStore } from "./pcb-view-store";
 
@@ -253,32 +253,6 @@ export function usePcbWorkspace(params: {
     };
   }, [designId, flushView]);
 
-  const updateBoardSize = useCallback(
-    async (widthMm: number, heightMm: number, centerMm?: PcbPointMm) => {
-      setSaving(true);
-      setError(null);
-      try {
-        await dispatchCommand({
-          type: "pcb_set_board_settings",
-          widthMm,
-          heightMm,
-          ...(centerMm ? { centerMm } : {}),
-        });
-        await refresh();
-        await refreshHistory();
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Failed to save PCB board settings",
-        );
-      } finally {
-        setSaving(false);
-      }
-    },
-    [dispatchCommand, refresh, refreshHistory],
-  );
-
   /** Set the full board outline (any shape) and optionally its cutouts. */
   const updateBoardOutline = useCallback(
     async (outline: PcbBoardOutline, cutouts?: PcbBoardSettings["cutouts"]) => {
@@ -305,22 +279,16 @@ export function usePcbWorkspace(params: {
     [dispatchCommand, refresh, refreshHistory],
   );
 
-  /** Shrink-wrap the board outline tightly around all parts/traces. Uses a
-   * small fixed edge margin (the default 10mm camera-framing padding is far too
-   * generous for a board outline — leaves a huge gap around small layouts). */
+  /** Shrink-wrap the board outline around everything on the board. */
   const fitBoardToParts = useCallback(async () => {
     if (!projection) return;
-    const FIT_MARGIN_MM = 2;
-    const b = fallbackBoardBoundsFromProjection(projection, FIT_MARGIN_MM);
-    // Round up to the next 0.1mm so the margin is never shaved below the target.
-    const widthMm = Math.max(1, Math.ceil((b.maxX - b.minX) * 10) / 10);
-    const heightMm = Math.max(1, Math.ceil((b.maxY - b.minY) * 10) / 10);
-    const centerMm: PcbPointMm = {
-      x: (b.minX + b.maxX) / 2,
-      y: (b.minY + b.maxY) / 2,
-    };
-    await updateBoardSize(widthMm, heightMm, centerMm);
-  }, [projection, updateBoardSize]);
+    const fitted = fitOutlineToContent(projection);
+    if (!fitted) {
+      setError("Nothing to fit yet — place a part, a hole or a track first");
+      return;
+    }
+    await updateBoardOutline(fitted);
+  }, [projection, updateBoardOutline]);
 
   const historyInFlight = useRef<Promise<void> | null>(null);
   const changeHistory = useCallback(
@@ -1180,7 +1148,6 @@ export function usePcbWorkspace(params: {
     nets: pcbNets,
     refresh,
     refreshHistory,
-    updateBoardSize,
     updateBoardOutline,
     fitBoardToParts,
     setActiveLayer,

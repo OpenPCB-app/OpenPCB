@@ -45,3 +45,9 @@ count comfortably past the >=80 gate and contributes incidental realistic
 violations (`NETCLASS_TRACE_WIDTH`, `TRACK_DANGLING`, `VIA_DANGLING`,
 `ISOLATED_COPPER_ISLAND`) that are not part of this fixture's contract but are
 expected of a board this size.
+
+## Pads without a net that a named net touches
+
+The routing padding runs `SIG_1` over `U1.16` and `SIG_12` over `U1.8`, two pads
+the fixture gives no net. Since contract 13 §4.6 each contact is reported as a
+`PAD_NET_UNASSIGNED_CONTACT` warning: 31 -> 33 warnings, no other row moved.

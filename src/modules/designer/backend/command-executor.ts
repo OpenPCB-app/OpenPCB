@@ -108,7 +108,6 @@ import {
   deletePcbKeepout,
   deletePcbOverlayShape,
   deletePcbOverlayText,
-  deletePcbPlacement,
   deletePcbTrace,
   deletePcbVia,
   deletePcbZone,
@@ -380,6 +379,35 @@ function keepoutLayerError(
     }
   }
   return null;
+}
+
+/**
+ * Why a free pad cannot be drilled as described, or null. Its layer is checked
+ * apart, so a stored pad that breaks one rule can still be edited to meet it.
+ */
+function freePadDrillProblem(
+  pad: Pick<PcbFreePad, "padType" | "drillMm" | "widthMm" | "heightMm">,
+): string | null {
+  if (!freePadIsDrilled(pad.padType)) return null;
+  if (pad.drillMm === null || !(pad.drillMm > 0) || !Number.isFinite(pad.drillMm)) {
+    return "a through-hole pad needs a drill size";
+  }
+  return pad.drillMm >= Math.min(pad.widthMm, pad.heightMm)
+    ? "the drill must be smaller than the pad"
+    : null;
+}
+
+function freePadIsDrilled(padType: PcbFreePad["padType"]): boolean {
+  return padType === "hole" || padType === "std";
+}
+
+function freePadLayerProblem(
+  layer: PcbFreePad["layer"],
+  board: PcbBoardSettings,
+): string | null {
+  return copperLayersForCount(board.layerCount).includes(layer)
+    ? null
+    : `this board has ${board.layerCount} copper layers and no ${layer}`;
 }
 
 /**
@@ -1149,6 +1177,12 @@ export function executeDesignerCommand(
   }
   const gate = legalityFor({ ...params, command });
   if (command.type === "pcb_set_board_settings") {
+    const { kind } = ensurePcbBoardSettings(tx, designId, timestamp).outline;
+    if (kind === "polygon" || kind === "contour") {
+      return invalidPcbBoardSettings(
+        "a drawn outline has no width and height to set — edit its shape, or reset it to a rectangle first",
+      );
+    }
     if (command.widthMm <= 0 || command.heightMm <= 0) {
       return invalidPcbBoardSettings("board width and height must be positive");
     }
@@ -2020,9 +2054,16 @@ export function executeDesignerCommand(
 
   if (command.type === "pcb_delete_placement") {
     const existing = loadPcbPlacementById(tx, designId, command.placementId);
-    if (!existing) return pcbPlacementNotFound(command.placementId);
-    deletePcbPlacement(tx, command.placementId);
-    return okResult(bumpRevision(tx, designId, revision, timestamp), null);
+    const part = projection.parts.find((p) => p.id === existing?.partId);
+    if (!part) return pcbPlacementNotFound(command.placementId);
+    // The board shows exactly the parts of the schematic, so the next read
+    // would only put the part back beside the board, off its routed tracks.
+    return {
+      ok: false,
+      code: "PCB_PLACEMENT_IN_SCHEMATIC",
+      placementId: command.placementId,
+      detail: `Delete ${part.reference} in the schematic`,
+    };
   }
 
   if (command.type === "pcb_add_free_hole") {
@@ -2087,21 +2128,6 @@ export function executeDesignerCommand(
     if (!(command.widthMm > 0) || !(command.heightMm > 0)) {
       return invalidPcbFreePad("widthMm and heightMm must be positive");
     }
-    const needsDrill = command.padType === "hole" || command.padType === "std";
-    if (needsDrill) {
-      if (
-        command.drillMm === undefined ||
-        !(command.drillMm > 0) ||
-        !Number.isFinite(command.drillMm)
-      ) {
-        return invalidPcbFreePad(
-          `drillMm is required for ${command.padType} pads`,
-        );
-      }
-      if (command.drillMm >= Math.min(command.widthMm, command.heightMm)) {
-        return invalidPcbFreePad("drillMm must be smaller than pad");
-      }
-    }
     const pad = {
       id: crypto.randomUUID(),
       centerMm: command.centerMm,
@@ -2116,13 +2142,17 @@ export function executeDesignerCommand(
       ...(command.roundrectRatio !== undefined
         ? { roundrectRatio: command.roundrectRatio }
         : {}),
-      drillMm: needsDrill ? (command.drillMm ?? null) : null,
+      drillMm: freePadIsDrilled(command.padType) ? (command.drillMm ?? null) : null,
       layer: command.layer,
       netId: command.netId ?? null,
       solderMaskExpansionMm: command.solderMaskExpansionMm ?? null,
       solderPasteExpansionMm: command.solderPasteExpansionMm ?? null,
       lockedAt: null,
     };
+    const problem =
+      freePadDrillProblem(pad) ??
+      freePadLayerProblem(pad.layer, ensurePcbBoardSettings(tx, designId, timestamp));
+    if (problem) return invalidPcbFreePad(problem);
     insertPcbFreePad(tx, designId, pad, timestamp);
     return okResult(bumpRevision(tx, designId, revision, timestamp), pad.id);
   }
@@ -2176,6 +2206,31 @@ export function executeDesignerCommand(
     // against the MERGED pad: patching the shape to `circle`, or the width of
     // a pad that already is one, both have to collapse the height.
     if (next.shape === "circle") next.heightMm = next.widthMm;
+    if (!freePadIsDrilled(next.padType)) {
+      if (command.drillMm) {
+        return invalidPcbFreePad("only a through-hole pad or a hole has a drill");
+      }
+      // A stored one-layer pad can have a probe hole; only a type change ends it.
+      if (command.padType !== undefined) {
+        next.drillMm = null;
+        next.drillSlot = null;
+      }
+    }
+    const changesDrill =
+      command.padType !== undefined ||
+      command.shape !== undefined ||
+      command.widthMm !== undefined ||
+      command.heightMm !== undefined ||
+      command.drillMm !== undefined;
+    const problem =
+      (changesDrill ? freePadDrillProblem(next) : null) ??
+      (command.layer !== undefined
+        ? freePadLayerProblem(
+            command.layer,
+            ensurePcbBoardSettings(tx, designId, timestamp),
+          )
+        : null);
+    if (problem) return invalidPcbFreePad(problem);
     updatePcbFreePad(tx, next, timestamp);
     return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }

@@ -1,4 +1,5 @@
 import type { RatsnestSegment } from "../../../sdks/designer";
+import type { PadCopperItem } from "../../pcb-connectivity/copper-items";
 import {
   ratsnestFromConnectivity,
   ratsnestNetIds,
@@ -60,5 +61,89 @@ export function checkConnectivity(ctx: DrcContext): DrcViolationDraft[] {
       },
     });
   }
+  unjoinedPinPads(ctx, out);
   return out;
+}
+
+/** Total order on pad shapes, so the marker does not follow the input order. */
+function compareShapes(a: PadCopperItem, b: PadCopperItem): number {
+  return (
+    a.center.x - b.center.x ||
+    a.center.y - b.center.y ||
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+  );
+}
+
+/**
+ * Pads that share a number are ONE ratsnest node, because in most parts the
+ * lead frame joins them (contract 01 §2). The board then depends on the part:
+ * a regulator tab or a shield leg can stay bare without an airwire. This names
+ * such pads, once per part, as soon as copper reaches one of them; before that
+ * the pin is simply unrouted and UNCONNECTED_NET says so. Pads joined by a
+ * pour, or touching each other, are joined.
+ */
+function unjoinedPinPads(ctx: DrcContext, out: DrcViolationDraft[]): void {
+  const { components, componentOf } = ctx.connectivity();
+  const keysOf = new Map(components.map((c) => [c.id, c.itemKeys]));
+  const pins = new Map<
+    string,
+    { placementId: string; padNumber: string; shapes: PadCopperItem[] }
+  >();
+  for (const item of ctx.copperItems()) {
+    // Null-net items are unassigned pads, or the separate faces of a pad with
+    // no plated hole, which the structural check reports.
+    if (item.kind !== "pad" || item.netId === null) continue;
+    if (item.anchor.kind !== "pad") continue;
+    const { placementId, padNumber } = item.anchor;
+    const key = JSON.stringify([placementId, padNumber]);
+    const pin = pins.get(key) ?? { placementId, padNumber, shapes: [] };
+    pin.shapes.push(item);
+    pins.set(key, pin);
+  }
+
+  const byPlacement = new Map<
+    string,
+    { padNumbers: string[]; bare: PadCopperItem[]; shapes: PadCopperItem[] }
+  >();
+  for (const { placementId, padNumber, shapes } of pins.values()) {
+    const joined = new Set(shapes.map((s) => componentOf.get(s.key) ?? s.key));
+    if (joined.size < 2) continue;
+    const own = new Set(shapes.map((s) => s.key));
+    const isBare = (shape: PadCopperItem): boolean => {
+      const id = componentOf.get(shape.key);
+      return id === undefined || keysOf.get(id)!.every((key) => own.has(key));
+    };
+    const bare = shapes.filter(isBare);
+    if (bare.length === shapes.length) continue;
+    const part = byPlacement.get(placementId) ?? {
+      padNumbers: [],
+      bare: [],
+      shapes: [],
+    };
+    part.padNumbers.push(padNumber);
+    part.bare.push(...bare);
+    part.shapes.push(...shapes);
+    byPlacement.set(placementId, part);
+  }
+
+  for (const [placementId, part] of byPlacement) {
+    const reference =
+      ctx.placements.find((p) => p.id === placementId)?.reference ??
+      placementId;
+    const numbers = [...part.padNumbers].sort();
+    const at = [...(part.bare.length > 0 ? part.bare : part.shapes)].sort(
+      compareShapes,
+    )[0]!;
+    out.push({
+      code: "PIN_PADS_NOT_JOINED",
+      message: `Pads numbered ${numbers.join(", ")} of ${reference} are not all joined by copper — connect them, or waive this if the part joins them inside`,
+      anchors: [
+        { kind: "placement", placementId },
+        ...numbers.map(
+          (padNumber) => ({ kind: "pad", placementId, padNumber }) as const,
+        ),
+      ],
+      locationMm: at.center,
+    });
+  }
 }

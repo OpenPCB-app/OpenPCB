@@ -237,6 +237,19 @@ describe("legacy identity direct physical evidence", () => {
     expect(copperReferenceKey("trace", freePad.id)).not.toBe(copperReferenceKey("freePad", freePad.id));
   });
 
+  test("a pad on every layer without a hole is a source on each face", () => {
+    const base = bare();
+    const placement = structuredClone(base.placements[0]!);
+    const { drillDiameterMm: _drill, ...pad } = placement.footprint.preview!.pads[0]!;
+    placement.footprint.preview = { ...placement.footprint.preview!, pads: [{ ...pad, layer: "*.Cu" }] };
+    const input = { ...base, placements: [placement] };
+    for (const layer of ["F.Cu", "B.Cu"] as const) {
+      const trace = { ...traceAt(input), layer };
+      expect(legacyContactEvidence({ ...input, traces: [trace] }).evidenceByRef
+        .get(copperReferenceKey("trace", trace.id))!.padNets).toEqual(new Set([TARGET]));
+    }
+  });
+
   test("unplated mechanical pads do not become sources or conduct between faces", () => {
     const input = bare();
     const template = input.placements[0]!;

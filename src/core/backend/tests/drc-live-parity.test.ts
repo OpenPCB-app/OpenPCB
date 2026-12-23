@@ -91,6 +91,7 @@ const EXPECTED_WARNING_CODES = new Set<DrcRuleCode>([
   "NETCLASS_VIA_DRILL",
   "PAD_LAYER_MISMATCH",
   "TRACE_CURRENT_WIDTH",
+  "PAD_NET_UNASSIGNED_CONTACT",
 ]);
 
 test("LIVE_CODES is exactly REFUSE_CODES plus the expected warning codes (07 §3)", () => {
@@ -374,8 +375,14 @@ describe("leave-one-out stability over the golden corpus (07 §1 clause 2)", () 
       // (its touched-net count drops below 2, so no draft is emitted at
       // all), which is why an absent entry defaults to the empty set rather
       // than "not touched".
+      const minusIds = new Set(Rminus.map((v) => v.id));
+      const plusIds = new Set(Rplus.map((v) => v.id));
       const touchesPlus = (v: DrcViolation): boolean => {
         if (namesItem(v, item.id, item.kind)) return true;
+        // A contact with a pad that has no net belongs to the item only when
+        // the board did not have that contact already (13 §4.6). The row names
+        // the pad and the net, so its id says so by itself.
+        if (v.code === "PAD_NET_UNASSIGNED_CONTACT") return !minusIds.has(v.id);
         const info = bridgeInfo(v, P);
         // A BRIDGE keeps the ORIGINAL nets (electrical contract 13 §4.2), so
         // its appearance is governed by its net set alone, exactly as in S8 —
@@ -398,6 +405,12 @@ describe("leave-one-out stability over the golden corpus (07 §1 clause 2)", () 
         });
       };
       const replacedInMinus = (v: DrcViolation): boolean => {
+        // The item brought a second net to the pad: the short that now names
+        // the same pad replaces the contact row (13 §4.6).
+        if (v.code === "PAD_NET_UNASSIGNED_CONTACT") {
+          const padKey = anchorKey(v.anchors.find((a) => a.kind === "pad")!);
+          return !plusIds.has(v.id) && plusBridges.has(padKey);
+        }
         const info = bridgeInfo(v, Pminus);
         if (!info) return false;
         const after = plusBridges.get(info.ownKey) ?? new Set<string>();

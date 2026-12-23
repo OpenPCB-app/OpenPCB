@@ -111,6 +111,7 @@ never expects a live id to match a batch id, a waiver or a marker.
 | Areas | `KEEPOUT_VIOLATION` | `keepoutItems` |
 | Per item | `TRACE_LAYER_MISMATCH`, `VIA_LAYER_SPAN`, `TRACE_WIDTH_MIN`, `VIA_DIAMETER_MIN`, `VIA_DRILL_MIN`, `DRILL_SIZE_MIN`, `ANNULAR_RING_MIN`, `VIA_ASPECT_RATIO`, `FAB_TRACE_WIDTH`, `FAB_DRILL`, `FAB_ANNULAR_RING`, `FAB_PAD` (a via's pad diameter against the fab minimum), `NETCLASS_TRACE_WIDTH`, `NETCLASS_VIA_DIAMETER`, `NETCLASS_VIA_DRILL`, `TRACE_CURRENT_WIDTH` | per-item scalars |
 | Electrical | `CREEPAGE_DISTANCE` | `judgeCopperPairs` (a resolver constituent, 13 §3) |
+| Unassigned pad | `PAD_NET_UNASSIGNED_CONTACT` | `unassignedPadDrafts` on the overlay, minus the board's own rows (13 §4.6) — a warning, never a refusal |
 
 `L` is exported as `LIVE_CODES` from `legality.ts` (R2 #7). The one pad-only per-item code
 (`PAD_LAYER_MISMATCH`) is in the forms but never fires for pending copper (a route commits no
@@ -121,7 +122,8 @@ judge the gate already calls, and `TRACE_CURRENT_WIDTH` comes from the per-item 
 items the pending copper re-tiered (13 §4.4). Excluded, with owners:
 `DIFF_PAIR_*`, `NET_LENGTH_OUT_OF_RANGE` (S14); `TRACK_DANGLING`,
 `VIA_DANGLING`, `UNCONNECTED_NET`, `ISOLATED_COPPER_ISLAND`, `ZONE_*`, `BOARD_OUTLINE_INVALID`,
-`OUTLINE_*`, `PLACED_PART_MISSING_FOOTPRINT`, `DRC_RULE_*` (board-wide; routing legitimately
+`OUTLINE_*`, `PLACED_PART_MISSING_FOOTPRINT`, `NET_PIN_WITHOUT_PAD`, `TH_PAD_WITHOUT_HOLE`,
+`PIN_PADS_NOT_JOINED`, `DRC_RULE_*` (board-wide; routing legitimately
 creates dangling ends and splits islands mid-session).
 
 ## 4. Pending-copper semantics

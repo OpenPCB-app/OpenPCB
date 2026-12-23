@@ -1,6 +1,14 @@
 import { placementPads } from "../../pcb-geometry/pad-geometry";
+import type { DesignerUnmatchedNetPin } from "../../../sdks/designer";
 import type { DrcContext } from "../drc-context";
 import type { DrcViolationDraft } from "../types";
+
+function describeUnmatchedPin(pin: DesignerUnmatchedNetPin): string {
+  if (pin.pinNumber === null) return "a pin without a number has no pad";
+  return pin.reason === "pad-shared"
+    ? `pin ${pin.pinNumber} shares its pad with a pin on another net`
+    : `pin ${pin.pinNumber} has no pad`;
+}
 
 /** Each placed part must carry a footprint with at least one pad. */
 export function checkStructural(ctx: DrcContext): DrcViolationDraft[] {
@@ -14,6 +22,49 @@ export function checkStructural(ctx: DrcContext): DrcViolationDraft[] {
         locationMm: p.positionMm,
       });
     }
+  }
+
+  // A pin of a wired net that has no pad: the net is one terminal short on the
+  // board, so every other connectivity check would call it complete. Grouped by
+  // part and net, because one repair (the pin map or the footprint) fixes all.
+  const placementById = new Map(
+    ctx.projection.placements.map((p) => [p.id, p] as const),
+  );
+  const unmatched = new Map<string, DesignerUnmatchedNetPin[]>();
+  for (const pin of ctx.projection.unmatchedNetPins ?? []) {
+    const key = JSON.stringify([pin.placementId, pin.netId]);
+    unmatched.set(key, [...(unmatched.get(key) ?? []), pin]);
+  }
+  for (const pins of unmatched.values()) {
+    const { placementId, netId } = pins[0]!;
+    const placement = placementById.get(placementId);
+    if (!placement) continue;
+    const name = ctx.netNames[netId] ?? netId;
+    out.push({
+      code: "NET_PIN_WITHOUT_PAD",
+      message: `Net "${name}" is not complete: ${[...new Set(pins.map(describeUnmatchedPin))].sort().join(", ")} on ${placement.reference} — check the pin numbers of the symbol and the footprint`,
+      anchors: [
+        { kind: "placement", placementId },
+        { kind: "net", netId },
+      ],
+      locationMm: placement.positionMm,
+    });
+  }
+
+  // Copper on two or more layers and no drill. The faces are never joined
+  // (contract 10 §2.5), so a net that relies on the pad also keeps its airwire.
+  for (const record of ctx.copperRecords.pads) {
+    if (record.drillMm > 0 || record.resolvedLayers.length < 2) continue;
+    const what =
+      record.anchor.kind === "pad"
+        ? `Pad ${record.anchor.padNumber} of ${placementById.get(record.anchor.placementId)?.reference ?? "a part"}`
+        : "A free pad";
+    out.push({
+      code: "TH_PAD_WITHOUT_HOLE",
+      message: `${what} is on several copper layers but has no hole — give it a drill, or put it on one layer`,
+      anchors: [record.anchor],
+      locationMm: record.center,
+    });
   }
 
   // A net bound to a NON-PLATED footprint pad is a design error the report

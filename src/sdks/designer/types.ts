@@ -1377,7 +1377,25 @@ export interface DesignerPcbProjection {
    * readiness problem for routing and manufacturing export.
    */
   unresolvedFootprints: DesignerUnresolvedFootprint[];
+  /**
+   * Pins of wired nets that have no pad of their own, so the net is missing a
+   * terminal on the board. Parts without any pads are not listed here; they
+   * are in `unresolvedFootprints`. Absent on older projections.
+   */
+  unmatchedNetPins?: DesignerUnmatchedNetPin[];
   warnings: string[];
+}
+
+export interface DesignerUnmatchedNetPin {
+  netId: string;
+  placementId: string;
+  pinNumber: string | null;
+  /**
+   * `no-pad`: the footprint has no pad for the pin. `no-number`: the symbol pin
+   * carries no number to match. `pad-shared`: the pin's pad already belongs to
+   * a pin on another net.
+   */
+  reason: "no-pad" | "no-number" | "pad-shared";
 }
 
 export interface DesignerUnresolvedFootprint {
@@ -1990,9 +2008,9 @@ export interface DesignerPcbSetDesignRulesCommand {
 }
 
 /**
- * Delete a placement (component) from the PCB. Schematic-side reference is
- * unaffected — auto-sync will re-create the placement on next projection
- * unless the schematic part is also removed.
+ * Always refused (`PCB_PLACEMENT_IN_SCHEMATIC`): the board shows exactly the
+ * parts of the schematic, so a part is removed there (`delete_entity`). The
+ * command stays in the contract so that callers get this answer.
  */
 export interface DesignerPcbDeletePlacementCommand {
   type: "pcb_delete_placement";
@@ -2640,6 +2658,12 @@ export type DesignerDispatchResult =
     }
   | {
       ok: false;
+      code: "PCB_PLACEMENT_IN_SCHEMATIC";
+      placementId: string;
+      detail: string;
+    }
+  | {
+      ok: false;
       code: "INVALID_PCB_TRACE";
       detail: string;
     }
@@ -2871,6 +2895,16 @@ export type DrcRuleCode =
   // A schematic net bound to a NON-PLATED pad, whose copper rings are
   // mechanical and never conduct between faces (contract 10 §2.4).
   | "NPTH_PAD_NET"
+  // Copper on several layers with no hole through it: the board cannot be made
+  // as drawn, and nothing joins the faces (contract 10 §2.5).
+  | "TH_PAD_WITHOUT_HOLE"
+  // A pin of a wired net has no pad of its own on the board (contract 01 §2).
+  | "NET_PIN_WITHOUT_PAD"
+  // Pads that share a number and a net are joined only inside the part, not by
+  // copper on the board (contract 01 §2).
+  | "PIN_PADS_NOT_JOINED"
+  // Copper of a named net touches a part pad that has no net (contract 13 §4.6).
+  | "PAD_NET_UNASSIGNED_CONTACT"
   | "FAB_TRACE_WIDTH"
   | "FAB_CLEARANCE"
   | "FAB_ANNULAR_RING"

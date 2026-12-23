@@ -275,6 +275,7 @@ export function PcbBoardPanel({
                 variant="secondary"
                 size="sm"
                 disabled={workspace.saving || !canEdit}
+                title="Replace this outline with a rectangle around the parts"
                 onClick={onFitToParts}
               >
                 Fit to parts

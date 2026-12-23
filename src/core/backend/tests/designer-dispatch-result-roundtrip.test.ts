@@ -81,6 +81,7 @@ const FIXTURES: {
   PRIMITIVE_NOT_FOUND: { ok: false, code: "PRIMITIVE_NOT_FOUND", primitiveId: "prim" },
   INVALID_PCB_BOARD_SETTINGS: { ok: false, code: "INVALID_PCB_BOARD_SETTINGS", detail: "d" },
   PCB_PLACEMENT_NOT_FOUND: { ok: false, code: "PCB_PLACEMENT_NOT_FOUND", placementId: "pl" },
+  PCB_PLACEMENT_IN_SCHEMATIC: { ok: false, code: "PCB_PLACEMENT_IN_SCHEMATIC", placementId: "pl", detail: "d" },
   INVALID_PCB_TRACE: { ok: false, code: "INVALID_PCB_TRACE", detail: "d" },
   INVALID_PCB_VIA: { ok: false, code: "INVALID_PCB_VIA", detail: "d" },
   PCB_TRACE_NOT_FOUND: { ok: false, code: "PCB_TRACE_NOT_FOUND", traceId: "t" },

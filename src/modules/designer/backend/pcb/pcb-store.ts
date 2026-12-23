@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
   DrcRuleClass,
@@ -54,7 +54,7 @@ import {
   computeOutlineBboxMm,
   type OutlineBboxMm,
 } from "../../../../shared/pcb-geometry/outline-geometry";
-import { pcbEntities } from "../schema";
+import { pcbEntities, schematicParts, sessionHistories } from "../schema";
 import { asNumber, asRecord, asString } from "../value-guards";
 import { collectStoredRuleDiagnostics } from "./stored-rule-diagnostics";
 import { stageNewPlacements } from "./placement-staging";
@@ -950,6 +950,10 @@ function parsePointOrNull(value: unknown): { x: number; y: number } | null {
 /**
  * Parse any persisted outline shape, returning null when malformed. Mirrors the
  * discriminated union in `PcbBoardOutline`.
+ *
+ * Width, height and centre of a drawn outline are only a cache of its points.
+ * They are recomputed here, because older builds let them be overwritten and
+ * the board panel, the 3D view and the assistant read them as the board size.
  */
 function parseOutlineShape(value: unknown): PcbBoardSettings["outline"] | null {
   const outline = asRecord(value);
@@ -984,7 +988,7 @@ function parseOutlineShape(value: unknown): PcbBoardSettings["outline"] | null {
         if (p) pointsMm.push(p);
       }
       if (pointsMm.length < 3) return null;
-      return { kind: "polygon", widthMm, heightMm, centerMm, pointsMm };
+      return withOutlineBbox({ kind: "polygon", widthMm, heightMm, centerMm, pointsMm });
     }
     case "contour": {
       const start = parsePointOrNull(outline.start);
@@ -1005,11 +1009,15 @@ function parseOutlineShape(value: unknown): PcbBoardSettings["outline"] | null {
         }
       }
       if (segments.length < 3) return null;
-      return { kind: "contour", widthMm, heightMm, centerMm, start, segments };
+      return withOutlineBbox({ kind: "contour", widthMm, heightMm, centerMm, start, segments });
     }
     default:
       return null;
   }
+}
+
+function withOutlineBbox(outline: PcbBoardOutline): PcbBoardOutline {
+  return { ...outline, ...computeOutlineBboxMm(outline) };
 }
 
 function parseCutouts(value: unknown): PcbBoardSettings["cutouts"] {
@@ -1918,6 +1926,10 @@ function parsePlacement(value: unknown): PcbPlacedPart | null {
   };
 }
 
+/**
+ * Every stored placement, oldest row first. That is more than the board shows:
+ * the row of a deleted part is kept (see `syncPcbPlacementsFromSchematic`).
+ */
 export function loadPcbPlacements(
   db: DbClient,
   designId: string,
@@ -1931,6 +1943,7 @@ export function loadPcbPlacements(
         eq(pcbEntities.kind, PLACEMENT_KIND),
       ),
     )
+    .orderBy(asc(sql`rowid`))
     .all();
   const placements: PcbPlacedPart[] = [];
   for (const row of rows) {
@@ -1938,6 +1951,38 @@ export function loadPcbPlacements(
     if (parsed) placements.push(parsed);
   }
   return placements;
+}
+
+function isInsideOutline(
+  placement: PcbPlacedPart,
+  bbox: ReturnType<typeof toBbox>,
+): boolean {
+  const { x, y } = placement.positionMm;
+  return x >= bbox.minX && x <= bbox.maxX && y >= bbox.minY && y <= bbox.maxY;
+}
+
+/**
+ * One placement per part. A second row for the same part appears when undo
+ * brings back a row that had already been staged anew; unseen, it would still
+ * block routes. The row undo has just restored wins, then a row on the board
+ * over one in the staging strip beside it, then the newest.
+ */
+export function onePlacementPerPart(
+  placements: readonly PcbPlacedPart[],
+  outline: PcbBoardOutline | undefined,
+  restoredIds: ReadonlySet<string> = new Set(),
+): PcbPlacedPart[] {
+  const bbox = outline ? toBbox(computeOutlineBboxMm(outline)) : null;
+  const rank = (p: PcbPlacedPart): number =>
+    (restoredIds.has(p.id) ? 2 : 0) + (bbox && isInsideOutline(p, bbox) ? 1 : 0);
+  const byPart = new Map<string, PcbPlacedPart>();
+  for (const placement of placements) {
+    const held = byPart.get(placement.partId);
+    if (!held || rank(placement) >= rank(held)) {
+      byPart.set(placement.partId, placement);
+    }
+  }
+  return [...byPart.values()];
 }
 
 export function upsertPcbPlacement(
@@ -1976,8 +2021,37 @@ export function upsertPcbPlacement(
   }
 }
 
-export function deletePcbPlacement(db: DbClient, placementId: string): void {
+function deletePcbPlacement(db: DbClient, placementId: string): void {
   db.delete(pcbEntities).where(eq(pcbEntities.id, placementId)).run();
+}
+
+/**
+ * Drop the stored placements of deleted parts that no undo or redo entry names
+ * any more: those parts can never come back.
+ */
+export function pruneDeletedPartPlacements(
+  db: DbClient,
+  designId: string,
+  schematicPartIds: ReadonlySet<string>,
+): void {
+  const deleted = loadPcbPlacements(db, designId).filter(
+    (placement) => !schematicPartIds.has(placement.partId),
+  );
+  if (deleted.length === 0) return;
+  const histories = db
+    .select({
+      undo: sessionHistories.undoStackJson,
+      redo: sessionHistories.redoStackJson,
+    })
+    .from(sessionHistories)
+    .where(eq(sessionHistories.designId, designId))
+    .all()
+    .flatMap((row) => [row.undo, row.redo]);
+  for (const { id, partId } of deleted) {
+    if (!histories.some((json) => json.includes(partId))) {
+      deletePcbPlacement(db, id);
+    }
+  }
 }
 
 export function replacePcbPlacements(
@@ -2008,6 +2082,7 @@ export function replacePcbPlacements(
   }
 }
 
+/** The placement a command names, or null when the board does not show it. */
 export function loadPcbPlacementById(
   db: DbClient,
   designId: string,
@@ -2024,8 +2099,19 @@ export function loadPcbPlacementById(
       ),
     )
     .get();
-  if (!row) return null;
-  return parsePlacement(parsePayload(row.payloadJson));
+  const placement = row && parsePlacement(parsePayload(row.payloadJson));
+  if (!placement) return null;
+  const part = db
+    .select({ id: schematicParts.id })
+    .from(schematicParts)
+    .where(
+      and(
+        eq(schematicParts.designId, designId),
+        eq(schematicParts.id, placement.partId),
+      ),
+    )
+    .get();
+  return part ? placement : null;
 }
 
 export function movePcbPlacement(params: {
@@ -2110,6 +2196,15 @@ function toBbox(b: OutlineBboxMm): {
   };
 }
 
+/**
+ * Bring the stored placements in line with the schematic's parts and return the
+ * ones the board shows, one per part.
+ *
+ * The placement of a deleted part is NOT removed: the schematic and the board
+ * keep separate undo stacks, so undoing the deletion restores only the part,
+ * and it must find its position, rotation and side where the user left them.
+ * `pruneDeletedPartPlacements` drops the row once that can no longer happen.
+ */
 export function syncPcbPlacementsFromSchematic(params: {
   db: DbClient;
   designId: string;
@@ -2135,13 +2230,13 @@ export function syncPcbPlacementsFromSchematic(params: {
     defaultLayer = "F.Cu",
     timestamp,
   } = params;
-  const existing = loadPcbPlacements(db, designId);
+  const stored = loadPcbPlacements(db, designId);
+  const existing = onePlacementPerPart(stored, outline);
   const existingByPartId = new Map(existing.map((p) => [p.partId, p]));
   const schematicPartIds = new Set(schematicParts.map((p) => p.id));
 
-  // Delete placements for removed schematic parts
-  for (const placement of existing) {
-    if (!schematicPartIds.has(placement.partId)) {
+  for (const placement of stored) {
+    if (existingByPartId.get(placement.partId) !== placement) {
       deletePcbPlacement(db, placement.id);
     }
   }

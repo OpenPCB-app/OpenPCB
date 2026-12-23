@@ -16,6 +16,8 @@ import type {
   DesignerSchematicProjection,
   LibraryComponentPlacementDetail,
 } from "../../../../sdks";
+import { pinPadResolver } from "../../../../shared/pcb-connectivity/pin-pads";
+import { netIsConnected } from "../erc/erc-engine";
 import { schematicParts } from "../schema";
 import {
   componentNotFound,
@@ -28,12 +30,7 @@ type DbClient = BetterSQLite3Database<Record<string, unknown>>;
 function connectedPinIds(projection: DesignerSchematicProjection): Set<string> {
   const connected = new Set<string>();
   for (const net of projection.nets) {
-    const isConnected =
-      net.pinIds.length >= 2 ||
-      net.wireIds.length > 0 ||
-      net.labelIds.length > 0 ||
-      net.primitiveIds.length > 0;
-    if (!isConnected) continue;
+    if (!netIsConnected(net)) continue;
     for (const pinId of net.pinIds) connected.add(pinId);
   }
   return connected;
@@ -47,15 +44,17 @@ function missingPinNumbers(
   const padNumbers = new Set(
     (detail.footprint.preview?.pads ?? []).map((pad) => pad.number.trim()),
   );
-  const padFor = new Map<string, string>();
-  for (const entry of detail.footprint.pinMap ?? []) {
-    padFor.set(entry.pinNumber.trim(), entry.padNumber.trim());
-  }
+  const padsForPin = pinPadResolver(detail.footprint.pinMap);
   const missing: string[] = [];
   for (const pin of part.pins) {
     const number = pin.number?.trim();
     if (!number || !connected.has(pin.id)) continue;
-    if (!padNumbers.has(padFor.get(number) ?? number)) missing.push(number);
+    // Every mapped pad must exist: a pin that keeps its lead but loses its tab
+    // is still missing copper.
+    const pads = padsForPin(number);
+    if (pads.length === 0 || pads.some((pad) => !padNumbers.has(pad))) {
+      missing.push(number);
+    }
   }
   return missing;
 }

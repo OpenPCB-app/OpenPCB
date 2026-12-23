@@ -134,6 +134,7 @@ export type {
   RatsnestSegment,
   RatsnestEndpoint,
   DesignerPcbProjection,
+  DesignerUnmatchedNetPin,
   DesignerUnresolvedFootprint,
   DesignerPcbAddTraceCommand,
   DesignerPcbAddTraceViaCommand,

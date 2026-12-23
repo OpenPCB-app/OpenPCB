@@ -1,6 +1,6 @@
 // Pad geometry helpers — pure functions, mm units (PCB convention).
-// Convention: a part's symbol pin `number` MUST equal its footprint pad `number`.
-// Mismatches surface via warnings in net-pad-correlation, never silently dropped.
+// Which pads a schematic pin lands on is not decided here: see `pinPadResolver`
+// in `pcb-connectivity/pin-pads.ts`.
 
 import type { FootprintRenderSourcePad } from "../rendering/types";
 import type { PcbFreePad, PcbPlacedPart, PcbPointMm } from "../../sdks/designer";

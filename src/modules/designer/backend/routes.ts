@@ -678,7 +678,6 @@ function parsePlacePartCommand(
 
   const positionNm = parsePointNm(raw.positionNm, "command.positionNm");
   const rotation = raw.rotationDeg;
-  const mirrored = raw.mirrored;
   const rotationDeg = asNumber(rotation);
   if (
     rotation !== undefined &&
@@ -694,7 +693,7 @@ function parsePlacePartCommand(
     componentId,
     positionNm,
     rotationDeg: rotationDeg ?? undefined,
-    mirrored: mirrored === true,
+    mirrored: parseOptionalBoolean(raw.mirrored, "command.mirrored") ?? false,
     ...parseConfirmMerge(raw),
   };
 }
@@ -755,10 +754,14 @@ function parseMirrorPartCommand(
     throw new ValidationError("command.partId must be a string");
   }
 
+  if (typeof raw.mirrored !== "boolean") {
+    throw new ValidationError("command.mirrored must be a boolean");
+  }
+
   return {
     type: "mirror_part",
     partId,
-    mirrored: raw.mirrored === true,
+    mirrored: raw.mirrored,
     ...parseConfirmMerge(raw),
   };
 }
@@ -892,6 +895,47 @@ function parseOptionalRotationDeg(value: unknown): 0 | 90 | 180 | 270 {
   return rotationDeg as 0 | 90 | 180 | 270;
 }
 
+/** Absent and `null` mean "not given"; anything but a boolean is refused. */
+function parseOptionalBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") {
+    throw new ValidationError(`${field} must be a boolean`);
+  }
+  return value;
+}
+
+/** Absent and `null` both mean "no net"; anything but a string is refused. */
+function parseNetIdOrNull(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new ValidationError(`${field} must be a string or null`);
+  }
+  return value;
+}
+
+function parseNumberOrNull(value: unknown, field: string): number | null {
+  if (value === null) return null;
+  const n = asNumber(value);
+  if (n === null) {
+    throw new ValidationError(`${field} must be a number or null`);
+  }
+  return n;
+}
+
+/** The corners of a new wire. Absent or empty means "route it for me". */
+function parseWireCorners(
+  value: unknown,
+): Array<{ x: number; y: number }> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new ValidationError("command.pointsNm must be an array");
+  }
+  const points = value.map((point, index) =>
+    parsePointNm(point, `command.pointsNm[${index}]`),
+  );
+  return points.length > 0 ? points : undefined;
+}
+
 function parseConfirmMerge(
   raw: Record<string, unknown>,
 ): { confirmMerge?: boolean } {
@@ -1005,7 +1049,12 @@ function parseAutoArrangeSchematicCommand(
   if (raw.originNm !== undefined) {
     command.originNm = parsePointNm(raw.originNm, "command.originNm");
   }
-  if (raw.scope === "all") command.scope = "all";
+  if (raw.scope !== undefined && raw.scope !== null) {
+    if (raw.scope !== "all") {
+      throw new ValidationError("command.scope must be 'all'");
+    }
+    command.scope = "all";
+  }
   return command;
 }
 
@@ -1099,7 +1148,7 @@ function parseOutlineSegments(
         type: "arc",
         to,
         centerMm: parsePointMm(rec.centerMm, `${field}[${i}].centerMm`),
-        cw: rec.cw === true,
+        cw: parseOptionalBoolean(rec.cw, `${field}[${i}].cw`) ?? false,
       };
     }
     if (rec.type === "line") {
@@ -1365,16 +1414,11 @@ function parseCreateWireCommand(
     );
   }
 
-  const pointsRaw = Array.isArray(raw.pointsNm) ? raw.pointsNm : [];
-  const pointsNm = pointsRaw.map((point, index) =>
-    parsePointNm(point, `command.pointsNm[${index}]`),
-  );
-
   return {
     type: "create_wire",
     sourcePinId,
     targetPinId,
-    pointsNm: pointsNm.length > 0 ? pointsNm : undefined,
+    pointsNm: parseWireCorners(raw.pointsNm),
   };
 }
 
@@ -1393,17 +1437,12 @@ function parseCreateWireJunctionCommand(
     raw.targetPointNm,
     "command.targetPointNm",
   );
-  const pointsRaw = Array.isArray(raw.pointsNm) ? raw.pointsNm : [];
-  const pointsNm = pointsRaw.map((point, index) =>
-    parsePointNm(point, `command.pointsNm[${index}]`),
-  );
-
   return {
     type: "create_wire_junction",
     sourcePinId,
     wireId,
     targetPointNm,
-    pointsNm: pointsNm.length > 0 ? pointsNm : undefined,
+    pointsNm: parseWireCorners(raw.pointsNm),
   };
 }
 
@@ -1472,9 +1511,13 @@ function parseLegality(
   return { legality: legality as PcbCommitLegality };
 }
 
-function parsePcbAddTraceCommand(
+/**
+ * The fields of one trace. Every command that carries a trace takes them from
+ * here, so none of them can lose a field that the others keep.
+ */
+function parseTraceFields(
   raw: Record<string, unknown>,
-): DesignerPcbAddTraceCommand {
+): Omit<DesignerPcbAddTraceCommand, "type" | "legality"> {
   const layer = asString(raw.layer);
   if (!layer || !isCopperLayerId(layer)) {
     throw new ValidationError(
@@ -1501,37 +1544,32 @@ function parsePcbAddTraceCommand(
   const pointsNm = raw.pointsNm.map((point, i) =>
     parsePointNm(point, `command.pointsNm[${i}]`),
   );
-  const netIdRaw = raw.netId;
-  const netId =
-    netIdRaw === null || netIdRaw === undefined ? null : asString(netIdRaw);
-  if (netIdRaw !== null && netIdRaw !== undefined && netId === null) {
-    throw new ValidationError("command.netId must be a string or null");
-  }
+  const netId = parseNetIdOrNull(raw.netId, "command.netId");
   return {
-    type: "pcb_add_trace",
     layer: layer as PcbCopperLayerId,
     pointsNm,
     widthMm,
     netId,
     netClassId,
     segmentMode: segmentMode as PcbTraceSegmentMode,
-    ...parseLegality(raw),
   };
 }
 
-function parsePcbAddViaCommand(
+function parsePcbAddTraceCommand(
   raw: Record<string, unknown>,
-): DesignerPcbAddViaCommand {
+): DesignerPcbAddTraceCommand {
+  return { type: "pcb_add_trace", ...parseTraceFields(raw), ...parseLegality(raw) };
+}
+
+/** The fields of one via, shared for the same reason as the trace fields. */
+function parseViaFields(
+  raw: Record<string, unknown>,
+): Omit<DesignerPcbAddViaCommand, "type" | "legality"> {
   const netClassId = asString(raw.netClassId);
   if (!netClassId) {
     throw new ValidationError("command.netClassId must be a string");
   }
-  const netIdRaw = raw.netId;
-  const netId =
-    netIdRaw === null || netIdRaw === undefined ? null : asString(netIdRaw);
-  if (netIdRaw !== null && netIdRaw !== undefined && netId === null) {
-    throw new ValidationError("command.netId must be a string or null");
-  }
+  const netId = parseNetIdOrNull(raw.netId, "command.netId");
   const diameterRaw = raw.diameterMmOverride;
   let diameterMmOverride: number | undefined;
   if (diameterRaw !== undefined && diameterRaw !== null) {
@@ -1580,7 +1618,6 @@ function parsePcbAddViaCommand(
     }
   }
   return {
-    type: "pcb_add_via",
     centerMm: parsePointMm(raw.centerMm, "command.centerMm"),
     netId,
     netClassId,
@@ -1589,8 +1626,13 @@ function parsePcbAddViaCommand(
     ...(fromLayer !== undefined ? { fromLayer } : {}),
     ...(toLayer !== undefined ? { toLayer } : {}),
     ...(viaType !== undefined ? { viaType } : {}),
-    ...parseLegality(raw),
   };
+}
+
+function parsePcbAddViaCommand(
+  raw: Record<string, unknown>,
+): DesignerPcbAddViaCommand {
+  return { type: "pcb_add_via", ...parseViaFields(raw), ...parseLegality(raw) };
 }
 
 function parsePcbAddTraceViaCommand(
@@ -1604,28 +1646,12 @@ function parsePcbAddTraceViaCommand(
   if (!viaRecord) {
     throw new ValidationError("command.via must be an object");
   }
-  const parsedTrace = parsePcbAddTraceCommand(traceRecord);
-  const parsedVia = parsePcbAddViaCommand(viaRecord);
-  const trace = {
-    layer: parsedTrace.layer,
-    pointsNm: parsedTrace.pointsNm,
-    widthMm: parsedTrace.widthMm,
-    netId: parsedTrace.netId,
-    netClassId: parsedTrace.netClassId,
-    segmentMode: parsedTrace.segmentMode,
+  return {
+    type: "pcb_add_trace_via",
+    trace: parseTraceFields(traceRecord),
+    via: parseViaFields(viaRecord),
+    ...parseLegality(raw),
   };
-  const via = {
-    centerMm: parsedVia.centerMm,
-    netId: parsedVia.netId,
-    netClassId: parsedVia.netClassId,
-    ...(parsedVia.diameterMmOverride !== undefined
-      ? { diameterMmOverride: parsedVia.diameterMmOverride }
-      : {}),
-    ...(parsedVia.drillMmOverride !== undefined
-      ? { drillMmOverride: parsedVia.drillMmOverride }
-      : {}),
-  };
-  return { type: "pcb_add_trace_via", trace, via, ...parseLegality(raw) };
 }
 
 /** Sanity cap per array — a routing session never legitimately exceeds this. */
@@ -1657,45 +1683,22 @@ function parsePcbCommitRouteCommand(
     if (!record) {
       throw new ValidationError(`command.traces[${index}] must be an object`);
     }
-    const parsed = parsePcbAddTraceCommand(record);
-    return {
-      layer: parsed.layer,
-      pointsNm: parsed.pointsNm,
-      widthMm: parsed.widthMm,
-      netId: parsed.netId,
-      netClassId: parsed.netClassId,
-      segmentMode: parsed.segmentMode,
-    };
+    return parseTraceFields(record);
   });
   const vias = rawVias.map((entry, index) => {
     const record = asRecord(entry);
     if (!record) {
       throw new ValidationError(`command.vias[${index}] must be an object`);
     }
-    const parsed = parsePcbAddViaCommand(record);
-    return {
-      centerMm: parsed.centerMm,
-      netId: parsed.netId,
-      netClassId: parsed.netClassId,
-      ...(parsed.diameterMmOverride !== undefined
-        ? { diameterMmOverride: parsed.diameterMmOverride }
-        : {}),
-      ...(parsed.drillMmOverride !== undefined
-        ? { drillMmOverride: parsed.drillMmOverride }
-        : {}),
-      ...(parsed.fromLayer !== undefined ? { fromLayer: parsed.fromLayer } : {}),
-      ...(parsed.toLayer !== undefined ? { toLayer: parsed.toLayer } : {}),
-      ...(parsed.viaType !== undefined ? { viaType: parsed.viaType } : {}),
-    };
+    return parseViaFields(record);
   });
   return { type: "pcb_commit_route", traces, vias, ...parseLegality(raw) };
 }
 
 /**
  * Auto Layout candidate apply. Every nested field is parsed explicitly: an unparsed field
- * is silently DROPPED over HTTP with no error (the repo-wide rule; it already bit
- * pcb_add_trace_via's via-span fields), and here a dropped field means an operation that
- * quietly does less than the candidate promised.
+ * is silently DROPPED over HTTP with no error (the repo-wide rule), and here a dropped
+ * field means an operation that quietly does less than the candidate promised.
  *
  * Malformed operations are rejected HERE, as a 400 — not deep in the executor, where the
  * only honest response to an impossible payload is to abort the transaction.
@@ -2024,8 +2027,10 @@ function parsePcbSetDesignRulesCommand(
     command.diffPairs =
       raw.diffPairs as DesignerPcbSetDesignRulesCommand["diffPairs"];
   }
-  const thickness = asNumber(raw.boardThicknessMm);
-  if (thickness !== null) command.boardThicknessMm = thickness;
+  if (raw.boardThicknessMm !== undefined) {
+    // Shape-only forward; the executor refuses anything but a positive number.
+    command.boardThicknessMm = raw.boardThicknessMm as number;
+  }
   return command;
 }
 
@@ -2175,25 +2180,21 @@ function parsePcbAddFreePadCommand(
     out.drillMm = parsePositiveNumber(raw.drillMm, "command.drillMm");
   }
   if (raw.netId !== undefined) {
-    out.netId = raw.netId === null ? null : asString(raw.netId);
+    out.netId = parseNetIdOrNull(raw.netId, "command.netId");
   }
   if (raw.solderMaskExpansionMm !== undefined) {
-    const v = asNumber(raw.solderMaskExpansionMm);
-    if (v === null) {
-      throw new ValidationError(
-        "command.solderMaskExpansionMm must be a number",
-      );
-    }
-    out.solderMaskExpansionMm = v;
+    out.solderMaskExpansionMm =
+      parseNumberOrNull(
+        raw.solderMaskExpansionMm,
+        "command.solderMaskExpansionMm",
+      ) ?? undefined;
   }
   if (raw.solderPasteExpansionMm !== undefined) {
-    const v = asNumber(raw.solderPasteExpansionMm);
-    if (v === null) {
-      throw new ValidationError(
-        "command.solderPasteExpansionMm must be a number",
-      );
-    }
-    out.solderPasteExpansionMm = v;
+    out.solderPasteExpansionMm =
+      parseNumberOrNull(
+        raw.solderPasteExpansionMm,
+        "command.solderPasteExpansionMm",
+      ) ?? undefined;
   }
   return out;
 }
@@ -2251,19 +2252,19 @@ function parsePcbUpdateFreePadCommand(
     out.layer = parseCopperLayerOrThrow(raw.layer, "command.layer");
   }
   if (raw.netId !== undefined) {
-    out.netId = raw.netId === null ? null : asString(raw.netId);
+    out.netId = parseNetIdOrNull(raw.netId, "command.netId");
   }
   if (raw.solderMaskExpansionMm !== undefined) {
-    out.solderMaskExpansionMm =
-      raw.solderMaskExpansionMm === null
-        ? null
-        : asNumber(raw.solderMaskExpansionMm);
+    out.solderMaskExpansionMm = parseNumberOrNull(
+      raw.solderMaskExpansionMm,
+      "command.solderMaskExpansionMm",
+    );
   }
   if (raw.solderPasteExpansionMm !== undefined) {
-    out.solderPasteExpansionMm =
-      raw.solderPasteExpansionMm === null
-        ? null
-        : asNumber(raw.solderPasteExpansionMm);
+    out.solderPasteExpansionMm = parseNumberOrNull(
+      raw.solderPasteExpansionMm,
+      "command.solderPasteExpansionMm",
+    );
   }
   if (raw.locked !== undefined) {
     if (typeof raw.locked !== "boolean") {
@@ -2528,7 +2529,13 @@ function parsePcbAddOverlayTextCommand(
     throw new ValidationError("command.text must be a non-empty string");
   }
   const fontSizeMm = parsePositiveNumber(raw.fontSizeMm, "command.fontSizeMm");
-  const rotationDeg = asNumber(raw.rotationDeg) ?? 0;
+  const rotationDeg =
+    raw.rotationDeg === undefined || raw.rotationDeg === null
+      ? 0
+      : asNumber(raw.rotationDeg);
+  if (rotationDeg === null) {
+    throw new ValidationError("command.rotationDeg must be a number");
+  }
   const out: DesignerPcbAddOverlayTextCommand = {
     type: "pcb_add_overlay_text",
     layer: parseOverlayLayerOrThrow(raw.layer, "command.layer"),
@@ -2959,7 +2966,7 @@ function parseCommandEnvelope(body: unknown): DesignerCommandEnvelope {
   };
 }
 
-function parseCommand(
+export function parseCommand(
   commandRecord: Record<string, unknown>,
 ): DesignerCommandEnvelope["command"] {
   const type = asString(commandRecord.type);

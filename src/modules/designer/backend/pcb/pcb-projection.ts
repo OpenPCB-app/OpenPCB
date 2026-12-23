@@ -3,6 +3,7 @@ import type {
   DesignerPcbProjection,
   DesignerNetIdentitySummary,
   DesignerSchematicProjection,
+  DesignerUnmatchedNetPin,
   PcbBoardSettings,
   PcbFreeHole,
   PcbFreePad,
@@ -37,6 +38,7 @@ import {
   loadPcbZones,
   migrateLegacyBoardFill,
   readStoredPcbRuleDiagnostics,
+  onePlacementPerPart,
   syncPcbPlacementsFromSchematic,
 } from "./pcb-store";
 import { computeRatsnest } from "./ratsnest";
@@ -87,6 +89,8 @@ export interface PcbLegalityRows {
 export interface PcbLegalityAssembly extends LegalityInput {
   /** Always derived here, where the projection's field is optional. */
   padNets: Record<string, string>;
+  /** Wired schematic pins that found no pad; the structural DRC check reports them. */
+  unmatchedNetPins: DesignerUnmatchedNetPin[];
   warnings: string[];
   ambiguousZoneIds: Set<string>;
 }
@@ -107,35 +111,33 @@ export function assemblePcbLegalityInput(
   assertIdentityMode(identityMode);
   const { schematic, board } = rows;
   const netNames = netNamesFromSchematic(schematic);
+  // Stored rows hold more than the board shows: see `loadPcbPlacements`.
+  const partIds = new Set(schematic?.parts.map((part) => part.id));
+  const placements = schematic
+    ? onePlacementPerPart(rows.placements, board.outline).filter((placement) =>
+        partIds.has(placement.partId),
+      )
+    : rows.placements;
   const correlation = schematic
-    ? correlateNetPads(schematic, rows.placements)
-    : { netPads: new Map(), warnings: [] };
+    ? correlateNetPads(schematic, placements)
+    : { padNets: {}, unmatchedNetPins: [], warnings: [] };
 
   const binding = identityMode === "legacy"
     ? bindLegacyNetNames(schematic, rows)
     : { traces: rows.traces, vias: rows.vias, zones: rows.zones, warnings: [], ambiguousZoneIds: new Set<string>() };
 
-  // Flatten the schematic↔PCB pad correlation into a `${placementId}|${padNumber}`
-  // → netId map so a pure consumer (DRC, copper pour) can resolve a footprint
-  // pad's net without re-running correlation or touching the schematic.
-  const padNets: Record<string, string> = {};
-  for (const [netId, pads] of correlation.netPads) {
-    for (const pad of pads) {
-      padNets[`${pad.placementId}|${pad.padNumber}`] = netId;
-    }
-  }
-
   return {
     board,
-    placements: rows.placements,
+    placements,
     traces: binding.traces,
     vias: binding.vias,
     freeHoles: rows.freeHoles,
     freePads: rows.freePads,
     zones: binding.zones,
     keepouts: rows.keepouts,
-    padNets,
+    padNets: correlation.padNets,
     netNames: Object.fromEntries(netNames),
+    unmatchedNetPins: correlation.unmatchedNetPins,
     warnings: [...correlation.warnings, ...binding.warnings],
     ambiguousZoneIds: binding.ambiguousZoneIds,
   };
@@ -211,8 +213,12 @@ export function loadPcbProjection(params: {
 
   // Net binding + pad correlation live in the pure assembler, so the commit
   // gate's row-built context sees the same board this projection describes.
-  const { warnings: bindingWarnings, ambiguousZoneIds, ...legalityInput } =
-    assemblePcbLegalityInput(rows, params.identityMode);
+  const {
+    warnings: bindingWarnings,
+    ambiguousZoneIds,
+    unmatchedNetPins,
+    ...legalityInput
+  } = assemblePcbLegalityInput(rows, params.identityMode);
   const { traces, vias, freeHoles, freePads, zones, keepouts, padNets } =
     legalityInput;
 
@@ -276,6 +282,7 @@ export function loadPcbProjection(params: {
     ratsnest,
     netNames: Object.fromEntries(netNames),
     padNets,
+    unmatchedNetPins,
     unresolvedFootprints: collectUnresolvedFootprints(placements),
     warnings: [
       // Pad-correlation warnings, then the zone / keepout derivation ones (a

@@ -114,6 +114,13 @@ export interface PadCopperRecord {
    * two rings of one unplated hole are never one node (§2.4).
    */
   plated: boolean;
+  /**
+   * A plated hole joins the pad's copper from face to face. Copper on two or
+   * more layers without one is separate rings: a non-plated hole, or a pad
+   * drawn on every layer with no drill at all, which DRC reports as
+   * `TH_PAD_WITHOUT_HOLE`.
+   */
+  barrel: boolean;
 }
 
 export interface ViaCopperRecord {
@@ -244,6 +251,7 @@ function footprintPadRecords(
         heightMm: pad.heightMm,
         drillMm: drill,
         plated,
+        barrel: plated && drill > 0,
       });
     }
   }
@@ -267,6 +275,7 @@ function freePadRecords(
     // The ONE free-pad drill derivation (`freePadDrill`): a non-positive or
     // absent drill is no drill, whatever the pad type declares.
     const drill = freePadDrill(freePad);
+    const plated = !(drill && !drill.plated);
     out.push({
       anchor: { kind: "freePad", freePadId: freePad.id },
       occurrence: 0,
@@ -290,7 +299,8 @@ function freePadRecords(
       // pad that persists a drill: that hit reaches the fab non-plated
       // (contract 06 §2), so its copper is mechanical too. An undrilled pad —
       // and a `hole`, which never gets here — is plated by definition.
-      plated: !(drill && !drill.plated),
+      plated,
+      barrel: plated && drill !== null,
     });
   }
   return out;

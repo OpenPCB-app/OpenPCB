@@ -84,7 +84,8 @@
   "lg1": "LG1",
   "zov_a": "ZOV_A",
   "zov_b": "ZOV_B",
-  "lg2": "LG2"
+  "lg2": "LG2",
+  "twin": "TWIN"
  },
  "placements": [
   {
@@ -1036,6 +1037,97 @@
      "height": 0.5
     }
    ]
+  },
+  {
+   "id": "P_TWIN",
+   "reference": "P_TWIN",
+   "positionMm": {
+    "x": -45,
+    "y": 5
+   },
+   "pads": [
+    {
+     "id": "pad-1a",
+     "number": "1",
+     "shape": "rect",
+     "centerMm": {
+      "x": 0,
+      "y": 0
+     },
+     "widthMm": 0.8,
+     "heightMm": 0.8,
+     "rotationDeg": 0
+    },
+    {
+     "id": "pad-9",
+     "number": "9",
+     "shape": "rect",
+     "centerMm": {
+      "x": 3,
+      "y": 0
+     },
+     "widthMm": 0.8,
+     "heightMm": 0.8,
+     "rotationDeg": 0
+    },
+    {
+     "id": "pad-1b",
+     "number": "1",
+     "shape": "rect",
+     "centerMm": {
+      "x": 0,
+      "y": 3
+     },
+     "widthMm": 0.8,
+     "heightMm": 0.8,
+     "rotationDeg": 0
+    }
+   ]
+  },
+  {
+   "id": "P_TWIN_B",
+   "reference": "P_TWIN_B",
+   "positionMm": {
+    "x": -39,
+    "y": 5
+   },
+   "pads": [
+    {
+     "id": "pad-1",
+     "number": "1",
+     "shape": "rect",
+     "centerMm": {
+      "x": 0,
+      "y": 0
+     },
+     "widthMm": 0.8,
+     "heightMm": 0.8,
+     "rotationDeg": 0
+    }
+   ]
+  },
+  {
+   "id": "P_NOHOLE",
+   "reference": "P_NOHOLE",
+   "positionMm": {
+    "x": -33,
+    "y": 5
+   },
+   "pads": [
+    {
+     "id": "pad-1",
+     "number": "1",
+     "shape": "rect",
+     "centerMm": {
+      "x": 0,
+      "y": 0
+     },
+     "widthMm": 0.8,
+     "heightMm": 0.8,
+     "rotationDeg": 0,
+     "layer": "*.Cu"
+    }
+   ]
   }
  ],
  "padNets": {
@@ -1093,7 +1185,9 @@
   "P_LG_A|1": "lg1",
   "P_LG_B|1": "lg1",
   "P_LG2_A|1": "lg2",
-  "P_LG2_B|1": "lg2"
+  "P_LG2_B|1": "lg2",
+  "P_TWIN|1": "twin",
+  "P_TWIN_B|1": "twin"
  },
  "traces": [
   {
@@ -1437,6 +1531,22 @@
     [
      16000000,
      -20000000
+    ]
+   ]
+  },
+  {
+   "id": "t_twin",
+   "netId": "twin",
+   "layer": "F.Cu",
+   "widthMm": 0.25,
+   "pointsNm": [
+    [
+     -45000000,
+     5000000
+    ],
+    [
+     -39000000,
+     5000000
     ]
    ]
   }
@@ -2066,5 +2176,13 @@
    }
   }
  ],
- "computeRatsnest": true
+ "computeRatsnest": true,
+ "unmatchedNetPins": [
+  {
+   "netId": "twin",
+   "placementId": "P_NOHOLE",
+   "pinNumber": "2",
+   "reason": "no-pad"
+  }
+ ]
 }

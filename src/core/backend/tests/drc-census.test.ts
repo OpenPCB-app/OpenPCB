@@ -207,13 +207,14 @@ describe("DRC census — (d) NON_OVERRIDABLE includes the H08 orphan blocker", (
       "NET_ORPHANED_COPPER",
       "VIA_LAYER_SPAN",
       "PAD_LAYER_MISMATCH",
+      "TH_PAD_WITHOUT_HOLE",
       "TRACE_LAYER_MISMATCH",
       "BOARD_OUTLINE_INVALID",
       "ZONE_INVALID",
       "ZONE_FILL_FAILED",
       "DRC_RULE_INVALID",
     ]);
-    expect(NON_OVERRIDABLE.size).toBe(9);
+    expect(NON_OVERRIDABLE.size).toBe(10);
     expect([...NON_OVERRIDABLE].sort()).toEqual([...expected].sort());
   });
 

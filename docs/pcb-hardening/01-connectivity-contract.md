@@ -80,6 +80,22 @@ still appears as an isolated node and keeps its airwire (Astra 9.2 #4). Duplicat
 ids are de-duplicated deterministically in record order (`#2`, …); pour membership binds the
 first occurrence only (fail-safe; Astra 9.2 #2).
 
+That union trusts the part, and not every part keeps the promise: a tactile switch joins its two
+legs inside, a shield tab or a second connector contact may not. So when copper reaches one shape
+of a pin and the others are not joined to it — by a trace, a via, a pour, or their own overlap —
+DRC reports `PIN_PADS_NOT_JOINED` (warning, waivable, one row per part naming the pad numbers). A
+pin nothing reaches is an ordinary `UNCONNECTED_NET`.
+
+**Pins to pads.** `pinPadResolver` (`pin-pads.ts`) is the one rule. A pin owns EVERY pad the
+footprint's pin map gives it (a SOT-223 output is pads 2 and 4), and pads with different numbers
+are separate ratsnest nodes, so an unrouted tab keeps its airwire. A pin the map does not list
+falls back to the pad with its own number, unless the map gives that pad to another pin. A pad
+carries one net: nets something is attached to claim before the one-pin nets of untouched pins,
+and the first claim stands. A pin of an attached net that ends up without a pad — none in the
+footprint, no pin number, or a pad already owned by another net — is in
+`projection.unmatchedNetPins`, and DRC reports it as `NET_PIN_WITHOUT_PAD` (error, one row per
+part and net). Without that row the net would look complete: a missing terminal has no airwire.
+
 **Fill-kernel divergence — resolved in S5 (2026-09-08).** The fill kernel no longer has layer
 predicates of its own: it classifies the `buildCopperRecords` records of this contract (real
 `layerCount`, `resolvedLayers`, `declaredLayerInvalid`, `layerSpanInvalid`, the circumscribed
@@ -89,12 +105,13 @@ layer of the fill (no phantom merge, no short) — `04-copper-pour-contract.md` 
 `freePadOnLayer` is gone; `viaCrossesLayer` survives only for the canvas.
 
 **Plating (S11, `10-manufacturability-contract.md` §2).** A footprint pad carries `plated?`
-(absent = plated); a drilled footprint pad, a `*.Cu` pad and a `std` free pad are plated and
-conduct through the barrel. An UNPLATED pad (`plated: false`, KiCad `np_thru_hole`) whose copper
+(absent = plated). A pad conducts between faces only through a BARREL: a hole that is drilled and
+plated. An UNPLATED pad (`plated: false`, KiCad `np_thru_hole`) whose copper
 lies inside its drill has no copper record at all; one with a copper ring keeps a record but the
 kernel builds one NULL-net item per copper layer, so the rings never conduct between faces and a
-net bound to such a pad keeps a permanent airwire (`NPTH_PAD_NET` names the cause). An undrilled
-`*.Cu` pad without plating still cannot be expressed (recorded limit).
+net bound to such a pad keeps a permanent airwire (`NPTH_PAD_NET` names the cause). A pad on two or
+more layers with no drill is split the same way, and `TH_PAD_WITHOUT_HOLE` names that cause
+(contract 10 §2.5).
 
 ### Two layer policies, one geometry
 
@@ -234,7 +251,7 @@ proof" with 14 findings. Disposition after verification against source:
 | # | Finding (Astra) | Disposition | Evidence / action |
 |---|---|---|---|
 | 1 | ε = 1 µm turns designed sub-micron gaps into connections | **accepted** | ε → `1e-6` (float-noise only), §3 |
-| 2 | Layer occupancy ≠ vertical conduction (undrilled `*.Cu`, unplated drills) | **resolved in S11** (unplated drills: per-layer null-net items, contract 10 §2.4); undrilled `*.Cu` without plating stays a recorded limit | §2 "Plating" |
+| 2 | Layer occupancy ≠ vertical conduction (undrilled `*.Cu`, unplated drills) | **resolved in S11** (unplated drills: per-layer null-net items, contract 10 §2.4); undrilled `*.Cu` pads get the same split and `TH_PAD_WITHOUT_HOLE` (contract 10 §2.5) | §2 "Plating" |
 | 3 | NPTH / cutout voids can sever a trace the graph keeps whole | **rejected for S1**, filed | connectivity models designed copper; DRC's copper-over-NPTH check is `COPPER_TO_HOLE` (S7), which since S11 also sees non-plated FOOTPRINT drills (contract 10 §1.3); cutout crossing is B4-1 (S2) |
 | 4 | Point/corner contact has zero conductive neck | **rejected for S1**, closed in S12 | topological contact is connection; the neck width is `COPPER_CONNECTION_WIDTH` on the final copper (`11-dfm-contract.md` §5.3) |
 | 5 | Area-only island membership misses shared-edge contact | **accepted** | membership = positive-area intersection **or** edge distance ≤ ε, §3 |

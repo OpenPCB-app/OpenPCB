@@ -50,11 +50,17 @@ export const DEFAULT_SEVERITY_BY_CODE: Record<DrcRuleCode, DrcSeverity> = {
   VIA_LAYER_SPAN: "error",
   PLACED_PART_MISSING_FOOTPRINT: "error",
   NPTH_PAD_NET: "error",
+  TH_PAD_WITHOUT_HOLE: "error",
   BOARD_OUTLINE_INVALID: "error",
   OUTLINE_INTERNAL_RADIUS: "warning",
   OUTLINE_SLOT_WIDTH: "warning",
   // connectivity
   UNCONNECTED_NET: "error",
+  NET_PIN_WITHOUT_PAD: "error",
+  // Warnings, because both are often intended: a tactile switch joins its twin
+  // pads itself, and a mounting tab without a symbol pin is grounded on purpose.
+  PIN_PADS_NOT_JOINED: "warning",
+  PAD_NET_UNASSIGNED_CONTACT: "warning",
   NET_ORPHANED_COPPER: "error",
   ISOLATED_COPPER_ISLAND: "warning",
   // zones / keepouts (contract 03 §13.1)
@@ -128,6 +134,9 @@ export const NON_OVERRIDABLE = new Set<DrcRuleCode>([
   "NET_ORPHANED_COPPER",
   "VIA_LAYER_SPAN",
   "PAD_LAYER_MISMATCH",
+  // No plated barrel means no connection between the faces, and no board house
+  // can make the pad as drawn.
+  "TH_PAD_WITHOUT_HOLE",
   "BOARD_OUTLINE_INVALID",
   // A zone/keepout the derivation refused is a fail-OPEN hazard: a dropped
   // keepout stops protecting anything, so the code cannot be silenced (§13.1).
@@ -177,6 +186,9 @@ export const RULE_CLASS_BY_CODE: Record<DrcRuleCode, DrcRuleClass> = {
   ZONE_OVERLAP: "constraint",
   // connectivity
   UNCONNECTED_NET: "connectivity",
+  NET_PIN_WITHOUT_PAD: "connectivity",
+  PIN_PADS_NOT_JOINED: "connectivity",
+  PAD_NET_UNASSIGNED_CONTACT: "connectivity",
   NET_ORPHANED_COPPER: "connectivity",
   NET_SHORT_CIRCUIT: "connectivity",
   // manufacturability
@@ -198,6 +210,7 @@ export const RULE_CLASS_BY_CODE: Record<DrcRuleCode, DrcRuleClass> = {
   // structural
   PLACED_PART_MISSING_FOOTPRINT: "structural",
   NPTH_PAD_NET: "structural",
+  TH_PAD_WITHOUT_HOLE: "structural",
   ISOLATED_COPPER_ISLAND: "structural",
   ZONE_INVALID: "structural",
   ZONE_EMPTY_FILL: "structural",

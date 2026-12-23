@@ -173,14 +173,15 @@ export function FreeHolePanel({
 }
 
 const PAD_SHAPES = ["rect", "circle", "oval", "roundrect"] as const;
-const COPPER_LAYERS: PcbCopperLayerId[] = ["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"];
 
 export function FreePadPanel({
   pad,
+  layerCount,
   onUpdate,
   onDelete,
 }: {
   pad: PcbFreePad;
+  layerCount: PcbLayerCount;
   onUpdate: (patch: {
     widthMm?: number;
     heightMm?: number;
@@ -249,17 +250,20 @@ export function FreePadPanel({
             }
             className={FIELD_CLASS}
           >
-            {COPPER_LAYERS.map((l) => (
-              <option key={l} value={l}>
-                {l}
-              </option>
-            ))}
+            {/* A stored layer the board no longer has must still be shown. */}
+            {[...new Set([...copperLayersForCount(layerCount), pad.layer])].map(
+              (l) => (
+                <option key={l} value={l}>
+                  {l}
+                </option>
+              ),
+            )}
           </select>
         </PropertyRow>
         {pad.padType === "hole" || pad.padType === "std" ? (
           <NumericField
             label="Drill"
-            value={pad.drillMm ?? 0.8}
+            value={pad.drillMm ?? 0}
             unit="mm"
             min={0.1}
             step={0.1}

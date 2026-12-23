@@ -214,6 +214,9 @@ export function fixtureToProjection(fixture: any): DesignerPcbProjection {
     netNames: fixture.netNames ?? {},
     ...(Object.keys(padNets).length > 0 ? { padNets } : {}),
     unresolvedFootprints: [],
+    ...(fixture.unmatchedNetPins
+      ? { unmatchedNetPins: fixture.unmatchedNetPins }
+      : {}),
     warnings: [],
   };
 }
