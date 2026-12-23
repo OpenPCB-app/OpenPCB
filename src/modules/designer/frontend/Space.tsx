@@ -62,7 +62,7 @@ import { useDesignerWorkspace } from "./hooks/useDesignerWorkspace";
 import { useDesignerComments } from "./hooks/useDesignerComments";
 import { PcbCanvas } from "./pcb/PcbCanvas";
 import { Board3DCanvas } from "./three-d/Board3DCanvas";
-import { DesignerChatDock } from "../../assistant/frontend";
+import { DesignerChatDock, PendingApprovalsBadge } from "../../assistant/frontend";
 import { useDesignerTabsStore } from "./stores/designer-tabs-store";
 import { useActiveDesignSync } from "./hooks/useActiveDesignSync";
 import type {
@@ -1320,6 +1320,7 @@ function DesignerSpaceInner({
             >
               <Bot aria-hidden="true" className="h-3.5 w-3.5" />
               Assistant
+              {state.selectedDesignId ? <PendingApprovalsBadge designId={state.selectedDesignId} /> : null}
             </button>
             <IconButton
               label="Toggle side panel"

@@ -1,9 +1,10 @@
 import { ExternalLink } from "lucide-react";
-import { useState, type ReactElement } from "react";
+import { useId, useState, type ReactElement } from "react";
 import { useNavigationStore } from "../../../../core/frontend/src/stores/navigation-store";
+import { Button } from "../../../../shared/frontend/ui/button";
 import type { PresentedProposal } from "../agentkit-projections";
 import { useProposalActions } from "./ProposalActions";
-import { ProposalOutcome, RecoveringOutcome } from "./ProposalOutcome";
+import { ProposalNotice, ProposalOutcome, RecoveringOutcome } from "./ProposalOutcome";
 
 
 type GenericRiskLevel = "low" | "medium" | "high" | "destructive" | string;
@@ -83,9 +84,12 @@ export function GenericProposalCard({
     proposal.toolName ?? proposal.envelope?.toolName ?? proposal.kind;
   const isActionable = ["pending", "approved", "applying"].includes(localStatus) && Boolean(actions);
   const operationGroups = groupOperations(operations);
-  const operationLimit = compact ? 5 : 8;
-  const hiddenOperationCount = operationGroups.reduce(
-    (count, group) => count + Math.max(0, group.items.length - operationLimit),
+  const [showAll, setShowAll] = useState(false);
+  const titleId = useId();
+  const collapsedLimit = compact ? 5 : 8;
+  const operationLimit = showAll ? Infinity : collapsedLimit;
+  const surplusOperationCount = operationGroups.reduce(
+    (count, group) => count + Math.max(0, group.items.length - collapsedLimit),
     0,
   );
 
@@ -112,7 +116,7 @@ export function GenericProposalCard({
   return (
     <div className="max-w-full space-y-2 overflow-hidden rounded-lg border border-sky-300 bg-sky-50/80 p-3 text-xs text-slate-800 dark:border-sky-800/70 dark:bg-sky-950/25 dark:text-slate-200">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="break-words font-semibold text-sky-950 dark:text-sky-100">
+        <div id={titleId} className="break-words font-semibold text-sky-950 dark:text-sky-100">
           {title}
         </div>
         <span className="rounded-full bg-slate-900/10 px-2 py-0.5 text-[10px] uppercase tracking-wide text-slate-600 dark:bg-white/10 dark:text-slate-300">
@@ -179,10 +183,10 @@ export function GenericProposalCard({
           ))}
         </div>
       ) : null}
-      {hiddenOperationCount > 0 ? (
-        <div className="text-[11px] text-slate-500">
-          +{hiddenOperationCount} hidden operation(s)
-        </div>
+      {surplusOperationCount > 0 ? (
+        <Button size="sm" aria-expanded={showAll} aria-describedby={titleId} onClick={() => { actions?.guardClicks(); setShowAll((value) => !value); }}>
+          {showAll ? "Show fewer operations" : `Show all ${operations.length} operations`}
+        </Button>
       ) : null}
       {warnings.length > 0 ? (
         <div className="rounded bg-amber-100 p-2 text-[11px] text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
@@ -191,21 +195,24 @@ export function GenericProposalCard({
           ))}
         </div>
       ) : null}
+      <ProposalNotice proposal={proposal} />
       <div
         className={`flex flex-wrap gap-2 ${compact ? "[&>button]:flex-1 [&>button]:whitespace-nowrap" : ""}`}
       >
         <button
           type="button"
-          disabled={busy || actions?.busy || !isActionable}
+          disabled={busy || actions?.busy || !isActionable || proposal.blocked !== null}
           onClick={() => void applyProposal()}
+          aria-describedby={titleId}
           className="rounded bg-sky-600 px-2 py-1 text-[11px] text-white hover:bg-sky-500 disabled:opacity-50"
         >
           Apply
         </button>
         <button
           type="button"
-          disabled={busy || actions?.busy || !isActionable}
+          disabled={busy || actions?.busy || !isActionable || localStatus !== "pending"}
           onClick={() => void rejectProposal()}
+          aria-describedby={titleId}
           className="rounded bg-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-300 disabled:opacity-50 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
         >
           Reject
@@ -215,6 +222,7 @@ export function GenericProposalCard({
           type="button"
           disabled={busy || actions?.busy || (!isActionable && !actions?.isAllowed(proposal.id))}
           onClick={() => void allowToolForSession()}
+          aria-describedby={titleId}
           className="rounded border border-sky-500/50 px-2 py-1 text-[11px] text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-200 dark:hover:bg-sky-950/50"
         >
           {actions?.isAllowed(proposal.id) ? "Revoke session allowance" : "Allow this tool this session"}
@@ -223,7 +231,7 @@ export function GenericProposalCard({
       </div>
       {localStatus === "recovering" ? <RecoveringOutcome /> : <ProposalOutcome outcome={proposal.applyResult} />}
       {actionMessage ? (
-        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+        <div role="alert" className="text-[11px] text-slate-500 dark:text-slate-400">
           {actionMessage}
         </div>
       ) : null}

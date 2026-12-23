@@ -14,6 +14,7 @@ import {
 import { SingleProcessTaskRunner } from "agentkit/runner-local";
 import type { TasksSDK } from "../../../sdks/tasks";
 import { createRunMonitor, type RunDesignLookup } from "./agentkit/run-monitor";
+import { listUndecidedAgentProposals } from "./agentkit/agent-proposals";
 import type { ProviderCredentialAccess } from "../../../core/contracts/credentials/renderer";
 import type { CoreBackendModuleContext } from "../../../core/contracts/modules/backend-module";
 import { ValidationError } from "../../../core/contracts/errors";
@@ -62,6 +63,7 @@ export interface OpenPcbAgentKitHost extends AgentKitContributorServices {
   conversations: ConversationService;
   runner: SingleProcessTaskRunner;
   monitor: TasksSDK;
+  undecidedAgentProposals(designId: string | null): string[];
   toolCatalog: ToolCatalog;
   providers: ProviderStore;
   settings: SettingsStore;
@@ -178,6 +180,7 @@ function exposeHost(
     store: services.store, proposals: services.proposals, policy: services.policy,
     turns: services.turns, runner: services.runner, monitor: services.monitor, toolCatalog: services.toolCatalog,
     conversations: services.conversations,
+    undecidedAgentProposals: (designId) => listUndecidedAgentProposals(services.store, designId),
     providers: services.providers, settings: services.settings, credentialAccess: services.credentialAccess,
     submitMessage: (input) => submit(input, false),
     regenerate: (input) => submit(input, true),

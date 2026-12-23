@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { DesignerSchematicProjection } from "../../../sdks/designer";
 import {
+  describeSchematicEntity,
   planNetConnect,
   resolvePartTarget,
   resolvePinTarget,
@@ -69,6 +70,34 @@ const projection = {
 } as unknown as DesignerSchematicProjection;
 
 describe("schematic targeting", () => {
+  test("names entities from the design", () => {
+    const wired = {
+      ...projection,
+      wires: [
+        { id: "w1", sourcePinId: "p-u1:1", targetPinId: "p-r1:2" },
+        { id: "w2", sourcePinId: "primitive:g1", targetPinId: "p-u1:2" },
+      ],
+      labels: [{ id: "l1", text: "SDA" }],
+      primitives: [
+        { id: "g1", kind: "gnd" },
+        { id: "v1", kind: "pwr", railText: "3V3" },
+        { id: "n1", kind: "net_portal", portalText: "SCL" },
+      ],
+      nets: [{ id: "n", name: "VCC", wireIds: ["w1"] }],
+    } as unknown as DesignerSchematicProjection;
+    const name = (kind: "part" | "wire" | "label" | "primitive", id: string) =>
+      describeSchematicEntity(wired, kind, id);
+    expect(name("part", "p-r1")).toBe("part R1 (10k)");
+    expect(name("part", "p-u1")).toBe("part U1");
+    expect(name("wire", "w1")).toBe("wire U1.1 to R1.2 on net VCC");
+    expect(name("wire", "w2")).toBe("wire GND port to U1.2");
+    expect(name("label", "l1")).toBe('label "SDA"');
+    expect(name("primitive", "g1")).toBe("GND port wired to U1.2");
+    expect(name("primitive", "v1")).toBe('power port "3V3"');
+    expect(name("primitive", "n1")).toBe('net portal "SCL"');
+    expect(name("wire", "gone")).toBe("wire gone");
+  });
+
   test("resolves REF.PIN by name and number, case-insensitively", () => {
     expect(resolvePinTarget(projection, "U1.VCC")).toEqual({
       ok: true,

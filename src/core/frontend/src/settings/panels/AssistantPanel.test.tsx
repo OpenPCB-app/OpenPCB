@@ -7,7 +7,7 @@ import { AssistantPanel } from "./AssistantPanel";
 
 vi.mock("../../providers/RuntimeProvider", () => ({ useRuntime: () => ({ backendURL: "http://127.0.0.1:3000" }) }));
 vi.mock("../../cloud/AuthProvider", () => ({ useAuth: () => ({ session: null }) }));
-vi.mock("./McpSection", () => ({ McpSection: () => null }));
+vi.mock("./McpSection", () => ({ McpSection: () => <div data-testid="mcp-section" /> }));
 
 const cache = vi.hoisted(() => ({ refreshPreferences: vi.fn(async () => {}) }));
 vi.mock("../../../../../shared/frontend/assistant/AgentKitAppProvider", () => ({ useAgentKitAppCache: () => cache }));
@@ -74,6 +74,15 @@ afterEach(async () => {
   container.remove();
   delete window.electronAPI;
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+test("the MCP section follows its feature flag", async () => {
+  expect(container.querySelector('[data-testid="mcp-section"]')).not.toBeNull();
+  vi.stubEnv("VITE_FEATURE_MCP_SERVER", "0");
+  await act(async () => { root.render(<AssistantPanel key="flag-off" />); });
+  expect(container.textContent).toContain("Provider A");
+  expect(container.querySelector('[data-testid="mcp-section"]')).toBeNull();
 });
 
 describe("AssistantPanel credential drafts", () => {

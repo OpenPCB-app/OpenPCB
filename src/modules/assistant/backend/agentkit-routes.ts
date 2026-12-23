@@ -14,6 +14,7 @@ import {
   deriveIdempotentTaskId,
   deriveRegenerateTaskId,
   problemResponse,
+  proposalDto,
 } from "agentkit/transport-http";
 import type { ModuleRouterHandle } from "../../../core/contracts/modules/backend-module";
 import { isFeatureEnabled } from "../../../core/contracts/feature-flags/backend";
@@ -29,9 +30,12 @@ import {
   isUserDecided,
   nativeIdentity,
 } from "./agentkit/native-identity";
-import { nativeScope } from "./agentkit/native-stage";
+import { nativeScope, scopeDesign } from "./agentkit/native-stage";
 import { json, readInput, safeRoute } from "./agentkit-http-input";
-import { registerNativeSessionGrantRoutes } from "./agentkit/native-session-grants";
+import {
+  listAgentGrants,
+  registerNativeSessionGrantRoutes,
+} from "./agentkit/native-session-grants";
 import { registerAgentKitPreferenceRoutes } from "./agentkit-preference-routes";
 
 export interface AgentKitHttpService {
@@ -170,25 +174,126 @@ function registerPresentationRoutes(
       if (!proposal) throw new NotFoundError("Proposal not found");
       if (!isNativeProposal(service, proposal))
         throw new ValidationError("Proposal is outside desktop scope");
-      const outcome = proposal.operationId
-        ? await host.store.proposals.getOutcome(proposal.operationId)
-        : null;
-      return json({
-        proposalId: proposal.id,
-        envelope: proposal.envelope,
-        outcome,
-        status: proposal.status,
-        reason: proposal.reason ?? proposal.decision?.reason ?? null,
-        baseRevision:
-          proposal.revisionAtCreate === undefined
-            ? null
-            : Number(proposal.revisionAtCreate),
-        currentRevision: await service.contextResolver.designRevision(
-          String(proposal.envelope.designId),
+      return json(await presentProposal(service, proposal));
+    }),
+  );
+  router.get(
+    "/v1/proposals/pending",
+    safeRoute(async ({ req }) => {
+      const query = new URL(req.url).searchParams;
+      if ([...query.keys()].some((key) => key !== "designId"))
+        throw new ValidationError("Unexpected proposal query field");
+      const designId = query.get("designId");
+      const heads = new Map<string, Promise<DesignHead>>();
+      const headOf = (id: string) => {
+        const head = heads.get(id) ?? service.contextResolver.designHead(id);
+        heads.set(id, head);
+        return head;
+      };
+      // In-app proposals are decided on the card in their own chat.
+      const [listed, grants] = await Promise.all([
+        Promise.all(
+          host.undecidedAgentProposals(designId).map(async (id) => {
+            // A record that cannot even be parsed can be neither applied nor rejected.
+            const proposal = await host.store.proposals.get(id).catch(() => null);
+            return proposal && describeUndecided(service, proposal, headOf);
+          }),
         ),
+        Promise.all(
+          listAgentGrants(
+            host.policy,
+            service.actors.sessions(),
+            designId,
+          ).map(async (grant) => ({
+            ...grant,
+            source: await sourceOf(service, grant.chatId),
+          })),
+        ),
+      ]);
+      return json({
+        proposals: listed.filter((item) => item !== null),
+        grants,
       });
     }),
   );
+}
+
+type DesignHead = Awaited<ReturnType<ContextResolver["designHead"]>>;
+
+/** The chat's title names the external client; `null` once the chat is deleted. */
+async function sourceOf(
+  service: AgentKitHttpService,
+  chatId: string,
+): Promise<string | null> {
+  const chat = await service.host.store.conversations.getChat(chatId);
+  return chat ? (chat.title ?? "External client") : null;
+}
+
+async function presentProposal(
+  service: AgentKitHttpService,
+  proposal: ProposalRecord,
+  headOf = (id: string) => service.contextResolver.designHead(id),
+) {
+  const design = await headOf(String(proposal.envelope.designId));
+  return {
+    proposalId: proposal.id,
+    envelope: proposal.envelope,
+    outcome: proposal.operationId
+      ? await service.host.store.proposals.getOutcome(proposal.operationId)
+      : null,
+    status: proposal.status,
+    reason: proposal.reason ?? proposal.decision?.reason ?? null,
+    baseRevision:
+      proposal.revisionAtCreate === undefined
+        ? null
+        : Number(proposal.revisionAtCreate),
+    currentRevision: design?.revision ?? null,
+    designName: design?.name ?? null,
+  };
+}
+
+/** What the user still has to decide or finish, or null when nothing they can do is left. */
+async function describeUndecided(
+  service: AgentKitHttpService,
+  proposal: ProposalRecord,
+  headOf: (id: string) => Promise<DesignHead>,
+) {
+  if (proposal.status === "approved" && !isUserDecided(proposal)) return null;
+  try {
+    // Fails for a record without the identity that every decision but a rejection needs.
+    nativeIdentity(proposal);
+    const [presentation, source] = await Promise.all([
+      presentProposal(service, proposal, headOf),
+      sourceOf(service, proposal.chatId),
+    ]);
+    // Without its chat an approval can be neither applied nor settled.
+    if (proposal.status === "approved" && source === null) return null;
+    return { ...proposalDto(proposal, null), ...presentation, source };
+  } catch {
+    return proposal.status === "pending" ? describeUnreadable(proposal) : null;
+  }
+}
+
+function describeUnreadable(proposal: ProposalRecord) {
+  const { id, kind, toolName } = proposal;
+  return {
+    ...proposalDto({ ...proposal, envelope: {} }, null),
+    proposalId: id,
+    unreadable: true,
+    envelope: {
+      id,
+      kind,
+      toolName,
+      designId: scopeDesign(proposal.scopeKey),
+      title: "Unreadable change",
+      summary: `OpenPCB cannot show what ${toolName} proposed.`,
+      operations: [],
+      sources: [],
+      warnings: [],
+    },
+    outcome: null,
+    source: "External client",
+  };
 }
 
 function registerMcpRoutes(
@@ -281,8 +386,20 @@ function isNativeProposal(
 }
 
 function isAgentProposal(proposal: ProposalRecord): boolean {
+  return proposal.scopeKey.startsWith("mcp:");
+}
+
+/** The envelope's actor and design must be the ones the proposal was staged under. */
+function matchesScope(proposal: ProposalRecord): boolean {
   try {
-    return nativeIdentity(proposal).actorScope.startsWith("mcp:");
+    return (
+      proposal.scopeKey ===
+      nativeScope(
+        nativeIdentity(proposal).actorScope,
+        String(proposal.envelope.designId),
+        proposal.chatId,
+      )
+    );
   } catch {
     return false;
   }
@@ -316,15 +433,12 @@ async function decisionRefusal(
     return "The chat this proposal belongs to was deleted";
   // Approved proposals cannot be rejected any more, so apply has to settle the rest as failed.
   if (operation === "applyProposal") return null;
-  const designId = String(proposal.envelope.designId);
-  if (
-    proposal.scopeKey !==
-    nativeScope(nativeIdentity(proposal).actorScope, designId, proposal.chatId)
-  )
-    return outside;
+  if (!matchesScope(proposal)) return outside;
   if (
     proposal.kind !== "designer_create_design" &&
-    (await service.contextResolver.designRevision(designId)) === null
+    (await service.contextResolver.designHead(
+      String(proposal.envelope.designId),
+    )) === null
   )
     return "The design this proposal changes no longer exists";
   return null;

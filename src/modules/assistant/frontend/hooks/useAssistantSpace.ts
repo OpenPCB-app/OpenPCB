@@ -3,10 +3,11 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { ModuleSpaceProps } from "../../../../core/contracts/modules/frontend-entry";
 import { useNavigationStore } from "../../../../core/frontend/src/stores/navigation-store";
 import type { AssistantChat } from "../../../../sdks/assistant";
-import { projectChat } from "../agentkit-projections";
+import { isMcpChat, projectChat } from "../agentkit-projections";
 import { useChatUserState } from "../components/useChatUserState";
 import { useAssistantConversation } from "./useAssistantConversation";
 import { useConversationScroll } from "./useConversationScroll";
+import { useVisibleChats } from "./useVisibleChats";
 
 export function linkedDesign(chat: AssistantChat | undefined) {
   const metadata = chat?.metadata;
@@ -79,7 +80,9 @@ export function useAssistantSpace({ backendURL, params }: ModuleSpaceProps) {
   const [selectedChatId, setSelectedChatId] = useState<string | null>(params?.chatId ?? null);
   const conversation = useAssistantConversation(selectedChatId);
   const { cache, messages } = conversation;
-  const chats = useMemo(() => cache.chats.map(projectChat), [cache.chats]);
+  const visible = useVisibleChats(cache, selectedChatId);
+  const chats = useMemo(() => visible.map(projectChat), [visible]);
+  const firstChatId = chats.find(chat => !isMcpChat(chat))?.id;
   const [query, setQuery] = useState("");
   const [selectedChatIds, setSelectedChatIds] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState<"all" | "pinned" | "linked" | "archived">("all");
@@ -90,7 +93,7 @@ export function useAssistantSpace({ backendURL, params }: ModuleSpaceProps) {
   const viewport = useConversationScroll(selectedChatId, messages.map(message => `${message.id}:${message.content}`).join("|"));
   const selectedChat = chats.find(chat => chat.id === selectedChatId) ?? null;
   useEffect(() => { if (params?.chatId) setSelectedChatId(params.chatId); }, [params?.chatId]);
-  useEffect(() => { if (!selectedChatId && chats.length) setSelectedChatId(chats[0]!.id); }, [chats, selectedChatId]);
+  useEffect(() => { if (!selectedChatId && firstChatId) setSelectedChatId(firstChatId); }, [firstChatId, selectedChatId]);
   useEffect(() => {
     const close = () => setContextMenu(null);
     window.addEventListener("click", close);

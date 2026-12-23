@@ -197,9 +197,10 @@ export class ContextResolver {
     });
   }
 
-  async designRevision(designId: string): Promise<number | null> {
-    const design = await this.getDesignerSdk()?.getDesign(designId);
-    return design?.head.revision ?? null;
+  async designHead(
+    designId: string,
+  ): Promise<{ name: string; revision: number } | null> {
+    return (await this.getDesignerSdk()?.getDesignHead(designId)) ?? null;
   }
 
   /**

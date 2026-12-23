@@ -108,6 +108,7 @@ with current state, as in the IETF Idempotency-Key draft.
 | POST | `/api/modules/assistant/v1/proposals/:proposalId/approve` | AgentKit REST `approveProposal` | Host + Origin + app token, before body or handler |
 | GET | `/api/modules/assistant/v1/proposals/:proposalId/presentation` | OpenPCB app adapter | Host + Origin + app token, before body or handler |
 | POST | `/api/modules/assistant/v1/proposals/:proposalId/reject` | AgentKit REST `rejectProposal` | Host + Origin + app token, before body or handler |
+| GET | `/api/modules/assistant/v1/proposals/pending` | OpenPCB app adapter | Host + Origin + app token, before body or handler |
 | GET | `/api/modules/assistant/v1/providers` | OpenPCB adapter over AgentKit `listProviders` | Host + Origin + app token, before body or handler |
 | POST | `/api/modules/assistant/v1/providers` | OpenPCB adapter over AgentKit `createProvider` | Host + Origin + app token, before body or handler |
 | DELETE | `/api/modules/assistant/v1/providers/:providerId` | OpenPCB adapter over AgentKit `deleteProvider` | Host + Origin + app token, before body or handler |
