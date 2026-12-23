@@ -24,7 +24,7 @@ class FakeApp {
   calls: Array<{ session: string; name: string; args: Record<string, unknown> }> = [];
   designs = new Set(["A", "B"]);
   gate: Promise<void> | null = null;
-  requests: Array<{ http: string; rpc?: string; session: string | null }> = [];
+  requests: Array<{ http: string; rpc?: string; session: string | null; signal: AbortSignal }> = [];
   private handler: McpServerHandler | null = null;
   private server: ReturnType<typeof Bun.serve> | null = null;
 
@@ -50,7 +50,7 @@ class FakeApp {
 
   private async fetch(request: Request): Promise<Response> {
     const body = request.method === "POST" ? await request.clone().json() as { method?: string } : undefined;
-    this.requests.push({ http: request.method, rpc: body?.method, session: request.headers.get("mcp-session-id") });
+    this.requests.push({ http: request.method, rpc: body?.method, session: request.headers.get("mcp-session-id"), signal: request.signal });
     if (!this.enabled) {
       return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "MCP is off. See Settings." } }, { status: 503 });
     }
@@ -613,6 +613,8 @@ describe("design safety", () => {
     let release = () => {};
     app.gate = new Promise((done) => { release = done; });
     expect((await client.call("designer_use_design", { designId: "B" })).isError).toBe(true);
+    // Bun 1.3.0 crashes when a server answers a request before it has noticed that the client left.
+    while (!app.requests.some((entry) => entry.rpc === "tools/call" && entry.signal.aborted)) await Bun.sleep(5);
     release();
     app.gate = null;
     expect((await client.call("compile_circuit")).text).toContain("Choose the design again");
