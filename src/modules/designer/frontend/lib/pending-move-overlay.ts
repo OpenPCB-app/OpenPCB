@@ -24,13 +24,15 @@ export interface PendingMovePoint {
 export interface PendingMoveState {
   partPositionsNm: Map<string, PendingMovePoint>;
   primitivePositionsNm: Map<string, PendingMovePoint>;
+  /** Labels that follow their wire or pin. */
+  labelPositionsNm?: Map<string, PendingMovePoint>;
   wirePointsNm: Map<string, PendingMovePoint[]>;
 }
 
 /**
  * Overlay a pending move onto a projection: parts and primitives take their
  * committed-but-not-yet-refetched positions (part pins shift by the part's
- * delta), wires take their re-routed geometry. Untouched entities are reused
+ * delta), labels their new anchors, wires their re-routed geometry. Untouched entities are reused
  * by reference. Derived junction dots are left as-is (server-derived; they
  * catch up on refetch).
  */
@@ -42,6 +44,7 @@ export function applyPendingMoveToProjection(
     !pendingMove ||
     (pendingMove.partPositionsNm.size === 0 &&
       pendingMove.primitivePositionsNm.size === 0 &&
+      (pendingMove.labelPositionsNm?.size ?? 0) === 0 &&
       pendingMove.wirePointsNm.size === 0)
   ) {
     return projection;
@@ -80,7 +83,14 @@ export function applyPendingMoveToProjection(
     return pointsNm ? { ...wire, pointsNm } : wire;
   });
 
-  return { ...projection, parts, primitives, wires };
+  const labels = pendingMove.labelPositionsNm?.size
+    ? projection.labels.map((label) => {
+        const positionNm = pendingMove.labelPositionsNm?.get(label.id);
+        return positionNm ? { ...label, positionNm: { ...positionNm } } : label;
+      })
+    : projection.labels;
+
+  return { ...projection, parts, primitives, labels, wires };
 }
 
 /**
@@ -96,6 +106,7 @@ export function mergePendingMoves(
     return {
       partPositionsNm: new Map(next.partPositionsNm),
       primitivePositionsNm: new Map(next.primitivePositionsNm),
+      labelPositionsNm: new Map(next.labelPositionsNm),
       wirePointsNm: new Map(next.wirePointsNm),
     };
   }
@@ -107,6 +118,10 @@ export function mergePendingMoves(
     primitivePositionsNm: new Map([
       ...base.primitivePositionsNm,
       ...next.primitivePositionsNm,
+    ]),
+    labelPositionsNm: new Map([
+      ...(base.labelPositionsNm ?? []),
+      ...(next.labelPositionsNm ?? []),
     ]),
     wirePointsNm: new Map([...base.wirePointsNm, ...next.wirePointsNm]),
   };

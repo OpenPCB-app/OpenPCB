@@ -45,7 +45,11 @@ import {
 import { isFeatureEnabled } from "../../../core/contracts/feature-flags/backend";
 import { routeWireAvoidingNets } from "../../../shared/schematic-routing/wire-obstacles";
 import { applyAutoArrange } from "./layout/arrange-schematic";
-import { executeBatchCommands } from "./commands/batch";
+import {
+  executeBatchCommands,
+  isPlacementCommand,
+  type PlacementCommand,
+} from "./commands/batch";
 import { applyRefreshPartFootprint } from "./commands/refresh-footprint";
 import { applyPinElectricalIntent } from "./commands/pin-electrical-intent";
 import { planDuplicatePart } from "./commands/duplicate-part";
@@ -878,26 +882,88 @@ export function insertWire(
     .run();
 }
 
-function updatePartPinsAndConnectedWires(params: {
+/**
+ * Move, turn or mirror any number of parts and flags as ONE step. Their wires
+ * are drawn once, after everything is in place: taken one by one, the wires
+ * inside a dragged selection would be re-routed around parts still on the move.
+ * Returns the error of the first step that fails; the caller rolls back.
+ */
+function executePlacementCommands(params: {
   tx: DbClient;
   designId: string;
-  partId: string;
-  positionNm: { x: number; y: number };
-  rotationDeg: number;
-  mirrored: boolean;
+  revision: number;
   timestamp: string;
+  /** The schematic before the first of `commands`. */
   projection: DesignerSchematicProjection;
-}): void {
-  const {
-    tx,
-    designId,
-    partId,
-    positionNm,
-    rotationDeg,
-    mirrored,
-    timestamp,
-    projection,
-  } = params;
+  commands: readonly PlacementCommand[];
+}): DesignerDispatchResult {
+  const { tx, designId, revision, timestamp, projection, commands } = params;
+  const nextByPinId = new Map<string, { x: number; y: number }>();
+  let entityId: string | null = null;
+  for (const command of commands) {
+    if (command.type === "move_primitive") {
+      if (!isFinitePoint(command.positionNm))
+        return invalidPrimitive("Primitive position must be finite numbers");
+      if (!loadPrimitiveById(tx, designId, command.primitiveId))
+        return primitiveNotFound(command.primitiveId);
+      tx.update(schematicPrimitives)
+        .set({
+          positionXNm: command.positionNm.x,
+          positionYNm: command.positionNm.y,
+          updatedAt: timestamp,
+        })
+        .where(eq(schematicPrimitives.id, command.primitiveId))
+        .run();
+      nextByPinId.set(primitivePinId(command.primitiveId), {
+        ...command.positionNm,
+      });
+      entityId = command.primitiveId;
+      continue;
+    }
+    const failure = placePart(tx, designId, command, timestamp, nextByPinId);
+    if (failure) return failure;
+    entityId = command.partId;
+  }
+  updateConnectedWireGeometry({ tx, nextByPinId, timestamp, projection });
+  return okResult(bumpRevision(tx, designId, revision, timestamp), entityId);
+}
+
+/** Store a part's new position, rotation or side; notes where its pins went. */
+function placePart(
+  tx: DbClient,
+  designId: string,
+  command: Exclude<PlacementCommand, { type: "move_primitive" }>,
+  timestamp: string,
+  nextByPinId: Map<string, { x: number; y: number }>,
+): DesignerDispatchResult | null {
+  const { partId } = command;
+  const partRow = tx
+    .select()
+    .from(schematicParts)
+    .where(
+      and(eq(schematicParts.designId, designId), eq(schematicParts.id, partId)),
+    )
+    .get();
+  if (!partRow) return entityNotFound(partId, "part");
+  const positionNm =
+    command.type === "move_part"
+      ? command.positionNm
+      : { x: partRow.positionXNm, y: partRow.positionYNm };
+  const rotationDeg = normalizeRotationDeg(
+    command.type === "rotate_part" ? command.rotationDeg : partRow.rotationDeg,
+  );
+  const mirrored =
+    command.type === "mirror_part" ? command.mirrored : partRow.mirrored === 1;
+  tx.update(schematicParts)
+    .set({
+      positionXNm: positionNm.x,
+      positionYNm: positionNm.y,
+      rotationDeg,
+      mirrored: mirrored ? 1 : 0,
+      updatedAt: timestamp,
+    })
+    .where(eq(schematicParts.id, partId))
+    .run();
   const pinRows = tx
     .select()
     .from(schematicPins)
@@ -908,21 +974,19 @@ function updatePartPinsAndConnectedWires(params: {
       localPositionNm: { x: pin.localXNm, y: pin.localYNm },
     })),
     positionNm,
-    normalizeRotationDeg(rotationDeg),
+    rotationDeg,
     mirrored,
   );
-  const nextByPinId = new Map<string, { x: number; y: number }>();
-  for (let index = 0; index < pinRows.length; index += 1) {
-    const pin = pinRows[index];
+  for (const [index, pin] of pinRows.entries()) {
     const world = worlds[index];
-    if (!pin || !world) continue;
+    if (!world) continue;
     nextByPinId.set(pin.id, { x: world.x, y: world.y });
     tx.update(schematicPins)
       .set({ worldXNm: world.x, worldYNm: world.y, updatedAt: timestamp })
       .where(eq(schematicPins.id, pin.id))
       .run();
   }
-  updateConnectedWireGeometry({ tx, nextByPinId, timestamp, projection });
+  return null;
 }
 
 /** `refuse` is the default for every gated command (contract 07 §6). */
@@ -1068,6 +1132,8 @@ export function executeDesignerCommand(
           placeComponentDetail: null,
           ...(step.pcbBefore ? { pcbBefore: step.pcbBefore } : {}),
         }),
+      executePlacements: (group) =>
+        executePlacementCommands({ ...group, designId, revision, timestamp }),
     });
   }
   const normalized = normalizeCommandNetReferences({
@@ -2386,30 +2452,6 @@ export function executeDesignerCommand(
     );
   }
 
-  if (command.type === "move_primitive") {
-    if (!isFinitePoint(command.positionNm)) {
-      return invalidPrimitive("Primitive position must be finite numbers");
-    }
-    const existing = loadPrimitiveById(tx, designId, command.primitiveId);
-    if (!existing) return primitiveNotFound(command.primitiveId);
-    tx.update(schematicPrimitives)
-      .set({
-        positionXNm: command.positionNm.x,
-        positionYNm: command.positionNm.y,
-        updatedAt: timestamp,
-      })
-      .where(eq(schematicPrimitives.id, command.primitiveId))
-      .run();
-    const synthPinId = primitivePinId(command.primitiveId);
-    const nextByPinId = new Map<string, { x: number; y: number }>();
-    nextByPinId.set(synthPinId, { ...command.positionNm });
-    updateConnectedWireGeometry({ tx, nextByPinId, timestamp, projection });
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      command.primitiveId,
-    );
-  }
-
   if (command.type === "rotate_primitive") {
     const existing = loadPrimitiveById(tx, designId, command.primitiveId);
     if (!existing) return primitiveNotFound(command.primitiveId);
@@ -2650,56 +2692,15 @@ export function executeDesignerCommand(
     return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }
 
-  if (
-    command.type === "move_part" ||
-    command.type === "rotate_part" ||
-    command.type === "mirror_part"
-  ) {
-    const partId = command.partId;
-    const partRow = tx
-      .select()
-      .from(schematicParts)
-      .where(
-        and(
-          eq(schematicParts.designId, designId),
-          eq(schematicParts.id, partId),
-        ),
-      )
-      .get();
-    if (!partRow) return entityNotFound(partId, "part");
-    const positionNm =
-      command.type === "move_part"
-        ? command.positionNm
-        : { x: partRow.positionXNm, y: partRow.positionYNm };
-    const rotationDeg =
-      command.type === "rotate_part"
-        ? normalizeRotationDeg(command.rotationDeg)
-        : normalizeRotationDeg(partRow.rotationDeg);
-    const mirrored =
-      command.type === "mirror_part"
-        ? command.mirrored
-        : partRow.mirrored === 1;
-    tx.update(schematicParts)
-      .set({
-        positionXNm: positionNm.x,
-        positionYNm: positionNm.y,
-        rotationDeg,
-        mirrored: mirrored ? 1 : 0,
-        updatedAt: timestamp,
-      })
-      .where(eq(schematicParts.id, partId))
-      .run();
-    updatePartPinsAndConnectedWires({
+  if (isPlacementCommand(command)) {
+    return executePlacementCommands({
       tx,
       designId,
-      partId,
-      positionNm,
-      rotationDeg,
-      mirrored,
+      revision,
       timestamp,
       projection,
+      commands: [command],
     });
-    return okResult(bumpRevision(tx, designId, revision, timestamp), partId);
   }
 
   if (command.type === "update_part_properties") {

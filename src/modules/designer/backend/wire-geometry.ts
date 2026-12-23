@@ -2,8 +2,9 @@ import { eq } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type { DesignerSchematicProjection } from "../../../sdks/designer/types";
 import { planPinMove } from "../../../shared/schematic-routing/move-plan";
+import { CircuitChangeRefusal } from "./net-merge-guard";
 import { asNumber, asRecord } from "./value-guards";
-import { schematicLabels, schematicWires } from "./schema";
+import { schematicLabels, schematicPrimitives, schematicWires } from "./schema";
 import {
   orthogonalProjection,
   pointKey,
@@ -68,16 +69,21 @@ export function insertVertexOnWire(
   return { points: result, insertIndex: bestIndex };
 }
 
-/** Persist what follows from moving `nextByPinId`: re-routed wires, labels. */
+/**
+ * Persist what follows from moving `nextByPinId`: wires, labels, flags. Throws
+ * `CircuitChangeRefusal` when a wire has no way left that keeps the nets apart.
+ */
 export function updateConnectedWireGeometry(params: {
   tx: DbClient;
-  nextByPinId: Map<string, Point>;
+  nextByPinId: ReadonlyMap<string, Point>;
   timestamp: string;
   /** The schematic as it was before the move. */
   projection: DesignerSchematicProjection;
 }): void {
   const { tx, nextByPinId, timestamp, projection } = params;
   const plan = planPinMove(projection, nextByPinId);
+  if ([...plan.wires.values()].some((wire) => wire.joinsForeignNet))
+    throw new CircuitChangeRefusal();
   for (const [wireId, wire] of plan.wires) {
     tx.update(schematicWires)
       .set({
@@ -91,6 +97,12 @@ export function updateConnectedWireGeometry(params: {
       .run();
   }
   moveLabelsTo(tx, plan.labels, timestamp);
+  for (const [primitiveId, point] of plan.primitives) {
+    tx.update(schematicPrimitives)
+      .set({ positionXNm: point.x, positionYNm: point.y, updatedAt: timestamp })
+      .where(eq(schematicPrimitives.id, primitiveId))
+      .run();
+  }
 }
 
 export function moveLabelsTo(

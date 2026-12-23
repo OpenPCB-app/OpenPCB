@@ -260,19 +260,21 @@ describe("schematic auto-router keeps nets apart", () => {
 describe("moving a part keeps the circuit", () => {
   function moveBy(
     before: DesignerSchematicProjection,
-    partId: string,
+    partIds: string | string[],
     dx: number,
     dy: number,
   ): DesignerSchematicProjection {
-    const moved = before.parts.find((p) => p.id === partId)!;
     const next = new Map(
-      moved.pins.map((pin) => [
-        pin.id,
-        {
-          x: pin.worldPositionNm.x + dx * GRID,
-          y: pin.worldPositionNm.y + dy * GRID,
-        },
-      ]),
+      before.parts
+        .filter((p) => [partIds].flat().includes(p.id))
+        .flatMap((p) => p.pins)
+        .map((pin) => [
+          pin.id,
+          {
+            x: pin.worldPositionNm.x + dx * GRID,
+            y: pin.worldPositionNm.y + dy * GRID,
+          },
+        ]),
     );
     const plan = planPinMove(before, next);
     return projection(
@@ -291,6 +293,10 @@ describe("moving a part keeps the circuit", () => {
         ...label,
         positionNm: plan.labels.get(label.id) ?? label.positionNm,
       })),
+      before.primitives.map((primitive) => ({
+        ...primitive,
+        positionNm: plan.primitives.get(primitive.id) ?? primitive.positionNm,
+      })),
     );
   }
 
@@ -305,6 +311,105 @@ describe("moving a part keeps the circuit", () => {
         nets: circuit(before),
       });
     }
+  });
+
+  test("short moves connect only what a moved pin was dropped on", () => {
+    let checked = 0;
+    for (let seed = 1; seed <= 200; seed += 1) {
+      const { parts, nets } = randomCircuit(seed);
+      const before = projection(parts, wireUp(parts, nets).wires);
+      const next = rng(seed * 7919);
+      const dx = Math.floor(next() * 13) - 6;
+      const dy = Math.floor(next() * 13) - 6;
+      const after = moveBy(before, "P0", dx, dy);
+      // A pin dropped on something that stayed put connects, as anywhere.
+      const isMoved = (id: string) => id.startsWith("P0:");
+      const stayed = [
+        ...before.wires
+          .filter((w) => !isMoved(w.sourcePinId) && !isMoved(w.targetPinId))
+          .map((w) => w.pointsNm),
+        ...parts
+          .slice(1)
+          .flatMap((p) => p.pins.map((pin) => [pin.worldPositionNm])),
+      ];
+      const dropped = after.parts[0]!.pins.some(({ worldPositionNm: tip }) =>
+        stayed.some((path) =>
+          path.some((b, i) => {
+            const a = path[i - 1] ?? b;
+            return (
+              tip.x >= Math.min(a.x, b.x) &&
+              tip.x <= Math.max(a.x, b.x) &&
+              tip.y >= Math.min(a.y, b.y) &&
+              tip.y <= Math.max(a.y, b.y)
+            );
+          }),
+        ),
+      );
+      if (dropped) continue;
+      checked += 1;
+      expect({ seed, nets: circuit(after) }).toEqual({
+        seed,
+        nets: circuit(before),
+      });
+    }
+    expect(checked).toBeGreaterThan(80);
+  });
+
+  test("moving everything moves everything: no wire is redrawn", () => {
+    for (let seed = 1; seed <= 60; seed += 1) {
+      const { parts, nets } = randomCircuit(seed);
+      const before = projection(parts, wireUp(parts, nets).wires);
+      const everyPart = parts.map((p) => p.id);
+      // Small steps put moved pins right where other nets were a moment ago.
+      for (const [dx, dy] of [[1, 0], [0, -2], [22, 14]] as const) {
+        const after = moveBy(before, everyPart, dx, dy);
+        expect(circuit(after)).toEqual(circuit(before));
+        expect(after.wires.map((wire) => wire.pointsNm)).toEqual(
+          before.wires.map((wire) =>
+            wire.pointsNm.map((point) => ({
+              x: point.x + dx * GRID,
+              y: point.y + dy * GRID,
+            })),
+          ),
+        );
+      }
+    }
+  });
+
+  test("moving part of a circuit keeps the wires inside the selection as drawn", () => {
+    for (let seed = 1; seed <= 60; seed += 1) {
+      const { parts, nets } = randomCircuit(seed);
+      const before = projection(parts, wireUp(parts, nets).wires);
+      const after = moveBy(before, ["P0", "P1"], 3, -70);
+      expect({ seed, nets: circuit(after) }).toEqual({
+        seed,
+        nets: circuit(before),
+      });
+    }
+  });
+
+  test("a ground flag on a pin comes along; one that also holds another pin stays", () => {
+    const flagAt = (x: number): DesignerPrimitive => ({
+      id: "g",
+      kind: "gnd",
+      positionNm: { x: x * GRID, y: 0 },
+      rotationDeg: 0,
+    });
+    const alone = projection([part("R1", "twoPin", 0, 0)], [], [], [flagAt(3)]);
+    const moved = moveBy(alone, "R1", 5, 5);
+    expect(moved.primitives[0]!.positionNm).toEqual({ x: 8 * GRID, y: 5 * GRID });
+    expect(moved.nets.find((n) => n.pinIds.includes("R1:1"))!.name).toBe("GND");
+
+    const shared = projection(
+      [part("R1", "twoPin", 0, 0), part("R2", "twoPin", 6, 0)],
+      [],
+      [],
+      [flagAt(3)],
+    );
+    expect(moveBy(shared, "R1", 5, 5).primitives[0]!.positionNm).toEqual({
+      x: 3 * GRID,
+      y: 0,
+    });
   });
 
   test("hand-placed corners are kept unless they would short another net", () => {

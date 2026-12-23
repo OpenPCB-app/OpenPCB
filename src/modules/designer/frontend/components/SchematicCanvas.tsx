@@ -350,21 +350,34 @@ function capturePointerForDrag(event: InteractionEvent): () => void {
   return () => {};
 }
 
+/** What the canvas draws differently while something is dragged. */
+interface DragPreview {
+  wires: ReadonlyMap<string, PointNm[]>;
+  labels: ReadonlyMap<string, PointNm>;
+  /** Flags that come along because they sit on a dragged pin. */
+  primitives: ReadonlyMap<string, PointNm>;
+}
+
+const NO_DRAG_PREVIEW: DragPreview = {
+  wires: new Map(),
+  labels: new Map(),
+  primitives: new Map(),
+};
+
 /**
- * Commit-parity wire geometry for a move: wires attached to the moved parts/
- * primitives get the exact polyline the backend will persist on drop, from the
- * same `planPinMove`. Used both for the live drag preview (per pointer step) and
- * to seed the optimistic overlay at drop — the drop path recomputes from the
+ * Commit-parity preview of a move: wires, labels and flags attached to the moved
+ * parts/primitives land exactly where the backend will put them on drop, from
+ * the same `planPinMove`. Used both for the live drag preview (per pointer step)
+ * and to seed the optimistic overlay at drop — the drop path recomputes from the
  * FINAL delta so it can never lag the render memo.
  */
-function computeDragWireOverrides(
+function planDrag(
   projection: DesignerSchematicProjection,
   initialPartPositionsNm: ReadonlyMap<string, PointNm>,
   initialPrimitivePositionsNm: ReadonlyMap<string, PointNm>,
   deltaNm: PointNm,
-): Map<string, PointNm[]> {
-  const overrides = new Map<string, PointNm[]>();
-  if (deltaNm.x === 0 && deltaNm.y === 0) return overrides;
+): DragPreview {
+  if (deltaNm.x === 0 && deltaNm.y === 0) return NO_DRAG_PREVIEW;
   const nextByPinId = new Map<string, PointNm>();
   for (const part of projection.parts) {
     if (!initialPartPositionsNm.has(part.id)) continue;
@@ -382,9 +395,12 @@ function computeDragWireOverrides(
       y: primitive.positionNm.y + deltaNm.y,
     });
   }
-  for (const [wireId, wire] of planPinMove(projection, nextByPinId).wires)
-    overrides.set(wireId, wire.pointsNm);
-  return overrides;
+  const plan = planPinMove(projection, nextByPinId);
+  return {
+    wires: new Map([...plan.wires].map(([id, wire]) => [id, wire.pointsNm])),
+    labels: plan.labels,
+    primitives: plan.primitives,
+  };
 }
 
 /**
@@ -2139,30 +2155,33 @@ export const SchematicCanvas = forwardRef<
     wireSession,
   ]);
 
-  // Live wire re-route while dragging: wires attached to the dragged parts/
-  // primitives preview their COMMIT geometry each drag step (shared with the
-  // drop path via computeDragWireOverrides). Reads effectiveProjection so a
+  // Live re-route while dragging: what is attached to the dragged parts/
+  // primitives previews its COMMIT geometry each drag step (shared with the
+  // drop path via planDrag). Reads effectiveProjection so a
   // drag started while a previous move is still saving re-routes from the
   // optimistic — not stale — endpoints.
-  const dragReroutedWires = useMemo(() => {
+  const dragPreview = useMemo((): DragPreview => {
     const state = dragRef.current;
     if (!effectiveProjection || !state || state.phase !== "active") {
-      return new Map<string, PointNm[]>();
+      return NO_DRAG_PREVIEW;
     }
     if (state.kind === "wireSegment") {
-      return new Map<string, PointNm[]>([
-        [
-          state.wireId,
-          dragWireSegment(
-            state.basePointsNm,
-            state.segmentIndex,
-            state.deltaNm,
-            state.gridNm,
-          ),
-        ],
-      ]);
+      return {
+        ...NO_DRAG_PREVIEW,
+        wires: new Map([
+          [
+            state.wireId,
+            dragWireSegment(
+              state.basePointsNm,
+              state.segmentIndex,
+              state.deltaNm,
+              state.gridNm,
+            ),
+          ],
+        ]),
+      };
     }
-    return computeDragWireOverrides(
+    return planDrag(
       effectiveProjection,
       state.initialPartPositionsNm,
       state.initialPrimitivePositionsNm,
@@ -2250,16 +2269,16 @@ export const SchematicCanvas = forwardRef<
         primitivePositionsNm.set(primitiveId, positionNm);
         commands.push({ type: "move_primitive", primitiveId, positionNm });
       }
-      // Re-compute the dropped wire geometry from the FINAL delta — the
-      // render memo can lag one pointer step behind this event.
-      const wirePointsNm = effectiveProjection
-        ? computeDragWireOverrides(
+      // Re-compute the dropped geometry from the FINAL delta — the render memo
+      // can lag one pointer step behind this event.
+      const dropped = effectiveProjection
+        ? planDrag(
             effectiveProjection,
             state.initialPartPositionsNm,
             state.initialPrimitivePositionsNm,
             state.deltaNm,
           )
-        : new Map<string, PointNm[]>();
+        : NO_DRAG_PREVIEW;
 
       // Hold the dropped state on screen until every enqueued move chain has
       // landed AND the projection refreshed. Drops merge over any overlay
@@ -2268,8 +2287,12 @@ export const SchematicCanvas = forwardRef<
       setPendingMove((prev) =>
         mergePendingMoves(prev, {
           partPositionsNm,
-          primitivePositionsNm,
-          wirePointsNm,
+          primitivePositionsNm: new Map([
+            ...dropped.primitives,
+            ...primitivePositionsNm,
+          ]),
+          labelPositionsNm: new Map(dropped.labels),
+          wirePointsNm: new Map(dropped.wires),
         }),
       );
       // Serialize drops: each batch dispatches only after the previous one
@@ -3294,12 +3317,21 @@ export const SchematicCanvas = forwardRef<
   // previous drop's wires must not snap back the instant a new drag starts).
   const effectiveWires = useMemo(() => {
     if (!effectiveProjection) return [];
-    if (dragReroutedWires.size === 0) return effectiveProjection.wires;
+    if (dragPreview.wires.size === 0) return effectiveProjection.wires;
     return effectiveProjection.wires.map((wire) => {
-      const pointsNm = dragReroutedWires.get(wire.id);
+      const pointsNm = dragPreview.wires.get(wire.id);
       return pointsNm ? { ...wire, pointsNm } : wire;
     });
-  }, [dragReroutedWires, effectiveProjection]);
+  }, [dragPreview, effectiveProjection]);
+
+  const displayedLabels = useMemo(() => {
+    const labels = effectiveProjection?.labels ?? [];
+    if (dragPreview.labels.size === 0) return labels;
+    return labels.map((label) => {
+      const positionNm = dragPreview.labels.get(label.id);
+      return positionNm ? { ...label, positionNm } : label;
+    });
+  }, [dragPreview, effectiveProjection]);
 
   const selectedWires = useMemo(() => {
     if (selection.wireIds.size === 0) {
@@ -3440,12 +3472,15 @@ export const SchematicCanvas = forwardRef<
     if (
       !state ||
       state.kind !== "move" ||
-      state.initialPrimitivePositionsNm.size === 0
+      (state.initialPrimitivePositionsNm.size === 0 &&
+        dragPreview.primitives.size === 0)
     ) {
       return effectiveProjection.primitives;
     }
     return effectiveProjection.primitives.map((primitive) => {
-      const positionNm = renderedPrimitivePositionNm(primitive);
+      const positionNm =
+        dragPreview.primitives.get(primitive.id) ??
+        renderedPrimitivePositionNm(primitive);
       if (
         positionNm.x === primitive.positionNm.x &&
         positionNm.y === primitive.positionNm.y
@@ -3455,7 +3490,12 @@ export const SchematicCanvas = forwardRef<
       return { ...primitive, positionNm };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- dragVersion tracks dragRef mutations
-  }, [dragVersion, effectiveProjection, renderedPrimitivePositionNm]);
+  }, [
+    dragVersion,
+    dragPreview,
+    effectiveProjection,
+    renderedPrimitivePositionNm,
+  ]);
 
   const primitiveGhost: DesignerPrimitive | null = useMemo(() => {
     if (!armedPrimitive || !cursorNm) return null;
@@ -3533,7 +3573,7 @@ export const SchematicCanvas = forwardRef<
           parts={effectiveProjection?.parts ?? []}
           renderedPartPositionNm={renderedPartPositionNm}
           selection={selection}
-          labels={effectiveProjection?.labels ?? []}
+          labels={displayedLabels}
           primitives={displayedPrimitives}
           primitiveGhost={primitiveGhost}
           junctions={effectiveProjection?.junctions ?? []}

@@ -69,6 +69,47 @@ export type BatchStepExecutor = (step: {
   pcbBefore?: PcbRowsBefore;
 }) => DesignerDispatchResult;
 
+/** Commands that only change where something is, or which way it faces. */
+export type PlacementCommand = Extract<
+  DesignerBatchableCommand,
+  { type: "move_part" | "rotate_part" | "mirror_part" | "move_primitive" }
+>;
+
+export function isPlacementCommand(
+  command: DesignerCommand,
+): command is PlacementCommand {
+  return (
+    command.type === "move_part" ||
+    command.type === "rotate_part" ||
+    command.type === "mirror_part" ||
+    command.type === "move_primitive"
+  );
+}
+
+/** Executes a run of placement commands as one step (see the executor). */
+export type BatchPlacementExecutor = (group: {
+  tx: DbClient;
+  projection: DesignerSchematicProjection;
+  commands: readonly PlacementCommand[];
+}) => DesignerDispatchResult;
+
+/**
+ * The batch's steps in order, with neighbouring placement commands taken
+ * together: a dragged selection is one move, not one move per part.
+ */
+function groupSteps(
+  commands: readonly DesignerBatchableCommand[],
+): Array<DesignerBatchableCommand | PlacementCommand[]> {
+  const steps: Array<DesignerBatchableCommand | PlacementCommand[]> = [];
+  for (const command of commands) {
+    const last = steps.at(-1);
+    if (!isPlacementCommand(command)) steps.push(command);
+    else if (Array.isArray(last)) last.push(command);
+    else steps.push([command]);
+  }
+  return steps;
+}
+
 class BatchAborted extends Error {
   constructor(readonly result: DesignerDispatchResult) {
     super("batch_commands aborted by a failing step");
@@ -146,6 +187,7 @@ export function executeBatchCommands(params: {
   command: DesignerBatchCommandsCommand;
   projection: DesignerSchematicProjection;
   executeStep: BatchStepExecutor;
+  executePlacements: BatchPlacementExecutor;
 }): DesignerDispatchResult {
   const { designId, revision, timestamp, command } = params;
   assertBatchable(command);
@@ -157,12 +199,23 @@ export function executeBatchCommands(params: {
       let stale = false;
       let applied = 0;
       let legality: { refused: number; warnings: number } | undefined;
-      for (const step of command.commands) {
+      for (const step of groupSteps(command.commands)) {
         // `delete_entity` never reads the projection, so a run of deletes (the
         // bulk case) does not re-derive every net once per step.
-        if (stale && step.type !== "delete_entity") {
+        if (stale && (Array.isArray(step) || step.type !== "delete_entity")) {
           projection = loadSchematicProjection(tx, designId) ?? projection;
           stale = false;
+        }
+        if (Array.isArray(step)) {
+          const placed = params.executePlacements({
+            tx,
+            projection,
+            commands: step,
+          });
+          if (!placed.ok) throw new BatchAborted(placed);
+          applied += step.length;
+          stale = true;
+          continue;
         }
         const result = params.executeStep({
           tx,

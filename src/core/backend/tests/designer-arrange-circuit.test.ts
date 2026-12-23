@@ -160,6 +160,46 @@ async function blinker(label: string) {
   return { sdk, server, id: design.id, pins: { j, u, r1, r2, d, c }, wires, pairs };
 }
 
+describe("placement edits never change the circuit", () => {
+  test("dragging, turning and mirroring wired parts", async () => {
+    const { sdk, id, pins } = await blinker("group-move");
+    const before = await read(sdk, id);
+    const by = { x: -7 * 1_270_000, y: 2 * 1_270_000 };
+    const moveAll = await sdk.dispatchCommand(
+      id,
+      envelope(id, null, {
+        type: "batch_commands",
+        commands: before.parts.map((part) => ({
+          type: "move_part" as const,
+          partId: part.id,
+          positionNm: {
+            x: part.positionNm.x + by.x,
+            y: part.positionNm.y + by.y,
+          },
+        })),
+      }),
+    );
+    expect(moveAll.ok).toBe(true);
+    const moved = await read(sdk, id);
+    expect(circuit(moved)).toEqual(circuit(before));
+    expect(byId(moved.wires).map((wire) => wire.pointsNm)).toEqual(
+      byId(before.wires).map((wire) =>
+        wire.pointsNm.map((point) => ({ x: point.x + by.x, y: point.y + by.y })),
+      ),
+    );
+    // Turn and mirror the parts with the most wires in place.
+    for (const pinId of [pins.u[0]!, pins.j[0]!]) {
+      const { id: partId } = before.parts.find((part) =>
+        part.pins.some((pin) => pin.id === pinId),
+      )!;
+      await dispatchOk(sdk, id, { type: "rotate_part", partId, rotationDeg: 180 });
+      expect(circuit(await read(sdk, id))).toEqual(circuit(before));
+      await dispatchOk(sdk, id, { type: "mirror_part", partId, mirrored: true });
+      expect(circuit(await read(sdk, id))).toEqual(circuit(before));
+    }
+  });
+});
+
 describe("arrange redraws a circuit and never changes it", () => {
   test("connecting pins by id yields exactly those nets", async () => {
     const { sdk, id, pairs } = await blinker("connect-exact");
