@@ -68,3 +68,27 @@ export function rawPolyPoints(data: Record<string, unknown>): PcbPointMm[] {
   }
   return out;
 }
+
+const RAW_POINT_KEYS = ["start", "mid", "end", "center"] as const;
+
+/**
+ * A raw graphic mirrored about the x axis. Raw rows stay in the KiCad Y-down
+ * frame by contract (KF1 §4), so a reader that needs them next to a converted
+ * preview turns them first.
+ */
+export function mirrorRawGraphicY<T extends { data?: unknown }>(graphic: T): T {
+  if (typeof graphic.data !== "object" || graphic.data === null) return graphic;
+  const data: Record<string, unknown> = {
+    ...(graphic.data as Record<string, unknown>),
+  };
+  for (const key of RAW_POINT_KEYS) {
+    const p = rawPointMm(data[key]);
+    if (p) data[key] = [p.x, p.y === 0 ? 0 : -p.y];
+  }
+  const pts = rawPolyPoints(data);
+  if (pts.length > 0) {
+    delete data.points;
+    data.pts = pts.map((p) => ["xy", p.x, p.y === 0 ? 0 : -p.y]);
+  }
+  return { ...graphic, data };
+}

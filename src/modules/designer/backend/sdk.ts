@@ -1,4 +1,5 @@
 import { assertQualifiedManufacturing } from "./capability-quarantine";
+import { assertFootprintFramesExportable } from "./export/footprint-frame-gate";
 import { assertNetIdentityExportable } from "./net-identity/export-gate";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type { CoreBackendModuleContext } from "../../../core/contracts/modules/backend-module";
@@ -140,6 +141,9 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
       const pcb = await store.getPcbProjection(designId);
       if (!pcb) return null;
       assertNetIdentityExportable(pcb);
+      assertFootprintFramesExportable(
+        await store.getFootprintFrameReport(designId, pcb),
+      );
       const schematic = await store.getSchematicProjection(designId);
       const overrides = await store.listBomOverrides(designId);
       const bundle = buildExportBundle(

@@ -11,22 +11,32 @@
  *   - Schematic symbol instances carry `(lib_id "Lib:Part")` and a Reference
  *     property (refdes). PCB footprint blocks carry `lib_id` (first quoted
  *     arg) and a Reference property. We pair them by refdes.
- *   - Each (symbolLibId, footprintLibId) pair is committed once and cached.
- *   - Subsequent lookups return the cached componentId.
+ *   - A board block is a placed instance: it is un-rotated and un-flipped to
+ *     its library form first. Two instances of one lib_id can still differ
+ *     (an edited pad), so the cache key includes the footprint's content.
+ *   - Each distinct (symbol, footprint content) is committed once. Reuse of an
+ *     existing library row is `commitKicadImport`'s, by content hash; a lib_id
+ *     alone never proves that a stored footprint is the one on this board.
  */
 
 import type { CoreBackendModuleContext } from "../../../../../core/contracts/modules/backend-module";
 import { commitKicadImport } from "../../../../library/backend/import/commit-kicad";
+import { readPreviewFrame } from "../../../../library/backend/import/frame-qualification";
 import {
   type SExpr,
   findNodes,
   getStringValue,
   parseSexpr,
-  serializeSexpr,
 } from "@openpcb/kicad-parsers";
+import { footprintContentKey } from "../../../../../shared/kicad-frame/footprint-content-key";
 import { parseImportBundle } from "../../../../library/backend/import/inspect-kicad";
 import type { ParsedKicadSchematic } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
-import type { ParsedKicadPcb } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
+import type {
+  ParsedKicadPcb,
+  ParsedKicadPcbFootprint,
+} from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
+import { footprintSide } from "./insert-pcb";
+import { type KicadBoardFrame, selectBoardFrame } from "./kicad-frame";
 
 export interface IngestionLogEntry {
   symbolLibId: string;
@@ -37,41 +47,67 @@ export interface IngestionLogEntry {
 }
 
 export interface IngestionResult {
-  /** componentId keyed by `${symbolLibId}::${footprintLibId}`. */
-  componentByPair: Map<string, string>;
   /** componentId keyed by refdes (the practical lookup the schematic insert uses). */
   componentByRefdes: Map<string, string>;
   /** Full ledger of ingestions for the import report. */
   entries: IngestionLogEntry[];
   /** Refdeses that could not be resolved (no symbol or no footprint match). */
   unresolved: Array<{ refdes: string; reason: string }>;
+  /** lib_ids whose placed instances differ, so more than one footprint was added. */
+  variantFootprintLibIds: string[];
 }
 
 export interface IngestionPlanInput {
   schematics: ParsedKicadSchematic[];
   pcb: ParsedKicadPcb;
-  /** Raw .kicad_pcb source text — re-parsed once to extract raw footprint blocks. */
-  pcbSource: string;
-  /** Lookup hook to reuse OpenPCB library components already matching by name. */
-  preexistingLookup: (libId: string) => Promise<string | null>;
+  /** Every `(footprint …)` node in file order (`readBoardFootprintNodes`). */
+  footprintNodes: readonly SExpr[][];
+  frame: KicadBoardFrame;
 }
 
-export async function ingestProjectComponents(
+/**
+ * The frame the whole import uses. It follows the stamp the library intake puts
+ * on a footprint it really converted, so a board can never be placed in one
+ * frame and its footprints in the other.
+ */
+export function selectImportFrame(): KicadBoardFrame {
+  const bundle = parseImportBundle({
+    symbolLibrary: {
+      fileName: "probe.kicad_sym",
+      content:
+        '(kicad_symbol_lib (symbol "P" (symbol "P_1_1" (pin passive line (at 0 0 0) (length 1) (name "1") (number "1")))))',
+    },
+    footprints: [
+      {
+        fileName: "probe.kicad_mod",
+        content:
+          '(footprint "P" (layer "F.Cu") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))',
+      },
+    ],
+  });
+  return selectBoardFrame(
+    readPreviewFrame(bundle.normalizedFootprints[0]?.preview),
+  );
+}
+
+export function ingestProjectComponents(
   ctx: CoreBackendModuleContext,
   input: IngestionPlanInput,
-): Promise<IngestionResult> {
+): IngestionResult {
   const result: IngestionResult = {
-    componentByPair: new Map(),
     componentByRefdes: new Map(),
     entries: [],
     unresolved: [],
+    variantFootprintLibIds: [],
   };
-
-  // Build lookup tables from raw lib_symbols blocks (across all sheets) and
-  // from the PCB footprint list. Both are keyed by the KiCad lib_id token.
+  const entryByPair = new Map<string, IngestionLogEntry>();
+  const contentKeysByLibId = new Map<string, Set<string>>();
   const symbolNodeByLibId = collectSymbolNodes(input.schematics);
-  const footprintNodeByLibId = buildFootprintRawMap(input.pcbSource);
-  const footprintLibIdByRefdes = buildRefdesToFootprintMap(input.pcb);
+  const footprintByRefdes = new Map<string, ParsedKicadPcbFootprint>();
+  for (const fp of input.pcb.footprints) {
+    if (!footprintByRefdes.has(fp.reference))
+      footprintByRefdes.set(fp.reference, fp);
+  }
 
   // Iterate every schematic symbol instance across all sheets.
   for (const sheet of input.schematics) {
@@ -79,87 +115,72 @@ export async function ingestProjectComponents(
       if (result.componentByRefdes.has(symbol.reference)) {
         continue; // already resolved on a previous sheet
       }
-      const footprintLibId = footprintLibIdByRefdes.get(symbol.reference);
-      if (!footprintLibId) {
-        result.unresolved.push({
-          refdes: symbol.reference,
-          reason: `No PCB footprint found for refdes '${symbol.reference}'.`,
-        });
+      const unresolved = (reason: string): void => {
+        result.unresolved.push({ refdes: symbol.reference, reason });
+      };
+      const footprint = footprintByRefdes.get(symbol.reference);
+      if (!footprint) {
+        unresolved(`No PCB footprint found for refdes '${symbol.reference}'.`);
         continue;
       }
-      const pairKey = `${symbol.libId}::${footprintLibId}`;
-      const cached = result.componentByPair.get(pairKey);
-      if (cached) {
-        result.componentByRefdes.set(symbol.reference, cached);
-        const entry = result.entries.find(
-          (e) =>
-            e.symbolLibId === symbol.libId &&
-            e.footprintLibId === footprintLibId,
-        );
-        if (entry && !entry.refdeses.includes(symbol.reference)) {
-          entry.refdeses.push(symbol.reference);
-        }
-        continue;
-      }
-
-      // Try existing library match by part name (last hop after split on ":").
-      const preexisting = await input.preexistingLookup(symbol.libId);
-      if (preexisting) {
-        result.componentByPair.set(pairKey, preexisting);
-        result.componentByRefdes.set(symbol.reference, preexisting);
-        result.entries.push({
-          symbolLibId: symbol.libId,
-          footprintLibId,
-          componentId: preexisting,
-          reused: true,
-          refdeses: [symbol.reference],
-        });
-        continue;
-      }
-
-      // Otherwise synthesize + commit.
       const symbolNode = symbolNodeByLibId.get(symbol.libId);
-      const footprintNode = footprintNodeByLibId.get(footprintLibId);
       if (!symbolNode) {
-        result.unresolved.push({
-          refdes: symbol.reference,
-          reason: `Schematic lib_symbols missing definition for '${symbol.libId}'.`,
-        });
+        unresolved(
+          `Schematic lib_symbols missing definition for '${symbol.libId}'.`,
+        );
         continue;
       }
+      const placedNode = input.footprintNodes[footprint.sourceIndex];
+      const footprintNode = placedNode
+        ? input.frame.footprintToLibraryForm(
+            placedNode,
+            footprintSide(footprint),
+            { copperLayerCount: input.pcb.copperLayerCount },
+          )
+        : null;
       if (!footprintNode) {
-        result.unresolved.push({
-          refdes: symbol.reference,
-          reason: `PCB has no footprint block for lib_id '${footprintLibId}'.`,
-        });
+        unresolved(
+          `PCB has no usable footprint block for lib_id '${footprint.libId}'.`,
+        );
         continue;
       }
 
-      try {
-        const componentId = ingestSinglePair(ctx, {
-          symbolLibId: symbol.libId,
-          footprintLibId,
-          symbolNode,
-          footprintNode,
-        });
-        result.componentByPair.set(pairKey, componentId);
-        result.componentByRefdes.set(symbol.reference, componentId);
-        result.entries.push({
-          symbolLibId: symbol.libId,
-          footprintLibId,
-          componentId,
-          reused: false,
-          refdeses: [symbol.reference],
-        });
-      } catch (error) {
-        result.unresolved.push({
-          refdes: symbol.reference,
-          reason: `Ingestion failed for ${symbol.libId} / ${footprintLibId}: ${error instanceof Error ? error.message : String(error)}`,
-        });
+      // The first two entries are the tag and the lib_id.
+      const contentKey = footprintContentKey(footprintNode.slice(2));
+      const pairKey = `${symbol.libId}::${footprint.libId}::${contentKey}`;
+      let entry = entryByPair.get(pairKey);
+      if (!entry) {
+        try {
+          entry = {
+            symbolLibId: symbol.libId,
+            footprintLibId: footprint.libId,
+            ...ingestSinglePair(ctx, {
+              symbolLibId: symbol.libId,
+              footprintLibId: footprint.libId,
+              symbolNode,
+              footprintNode,
+            }),
+            refdeses: [],
+          };
+        } catch (error) {
+          unresolved(
+            `Ingestion failed for ${symbol.libId} / ${footprint.libId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
+        entryByPair.set(pairKey, entry);
+        result.entries.push(entry);
+        const keys = contentKeysByLibId.get(footprint.libId) ?? new Set();
+        contentKeysByLibId.set(footprint.libId, keys.add(contentKey));
       }
+      entry.refdeses.push(symbol.reference);
+      result.componentByRefdes.set(symbol.reference, entry.componentId);
     }
   }
 
+  result.variantFootprintLibIds = [...contentKeysByLibId]
+    .filter(([, keys]) => keys.size > 1)
+    .map(([libId]) => libId);
   return result;
 }
 
@@ -179,14 +200,6 @@ function collectSymbolNodes(
   return out;
 }
 
-function buildRefdesToFootprintMap(pcb: ParsedKicadPcb): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const fp of pcb.footprints) {
-    if (!out.has(fp.reference)) out.set(fp.reference, fp.libId);
-  }
-  return out;
-}
-
 interface IngestSinglePairInput {
   symbolLibId: string;
   footprintLibId: string;
@@ -197,8 +210,8 @@ interface IngestSinglePairInput {
 function ingestSinglePair(
   ctx: CoreBackendModuleContext,
   input: IngestSinglePairInput,
-): string {
-  const symbolContent = serializeSexpr(input.symbolNode);
+): { componentId: string; reused: boolean } {
+  const symbolContent = serializeKicadSexpr(input.symbolNode);
   const footprintContent = synthesizeFootprintContent(input.footprintNode);
   const symbolFileName = sanitizeFileName(input.symbolLibId) + ".kicad_sym";
   const footprintFileName =
@@ -230,14 +243,13 @@ function ingestSinglePair(
       description: `Imported from KiCad project (${input.symbolLibId})`,
       tags: [
         "imported-from-kicad",
-        // Per-lib_id marker tag — enables strict library reuse on subsequent
-        // imports of the same KiCad project.
+        // Marker tags the inspect report uses to say which parts look known.
         `kicad-lib-id:${input.symbolLibId}`,
         `kicad-footprint-id:${input.footprintLibId}`,
       ],
     },
   });
-  return result.componentId;
+  return { componentId: result.componentId, reused: result.reused };
 }
 
 function sanitizeFileName(libId: string): string {
@@ -263,7 +275,20 @@ const REFERENCE_PLACEHOLDER = "REF**";
  * still repairs boards imported before this normalization existed.
  */
 export function synthesizeFootprintContent(footprintNode: SExpr[]): string {
-  return serializeSexpr(withPlaceholderReference(footprintNode));
+  return serializeKicadSexpr(withPlaceholderReference(footprintNode));
+}
+
+/**
+ * The parser reads an unquoted number-like atom as a number, so a pad called
+ * "01" or "1E1" must stay quoted or it comes back as "1" or "10".
+ */
+function serializeKicadSexpr(expr: SExpr): string {
+  if (Array.isArray(expr)) return `(${expr.map(serializeKicadSexpr).join(" ")})`;
+  if (typeof expr === "number") return String(expr);
+  const numberLike = !Number.isNaN(Number(expr)) && String(Number(expr)) !== expr;
+  return numberLike || /[\s()"\\]/.test(expr)
+    ? `"${expr.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+    : expr;
 }
 
 /** Copy `node` with every reference-designator child rewritten to `REF**`. */
@@ -298,23 +323,7 @@ function withPlaceholderReferenceText(node: SExpr[]): SExpr[] {
   return next;
 }
 
-/**
- * Helper for the inspect step: re-parse the raw .kicad_pcb to extract the raw
- * footprint s-expressions keyed by lib_id. Wired through commit().
- */
-export function buildFootprintRawMap(pcbSource: string): Map<string, SExpr[]> {
-  const out = new Map<string, SExpr[]>();
-  try {
-    const tree = parseSexpr(pcbSource);
-    if (!Array.isArray(tree)) return out;
-    for (const node of findNodes(tree, "footprint")) {
-      const libId = typeof node[1] === "string" ? node[1] : null;
-      if (libId && !out.has(libId)) {
-        out.set(libId, node);
-      }
-    }
-  } catch {
-    // Caller already surfaced parser errors; silently return empty.
-  }
-  return out;
+/** Every `(footprint …)` node of the board in file order (`sourceIndex` order). */
+export function readBoardFootprintNodes(pcbSource: string): SExpr[][] {
+  return findNodes(parseSexpr(pcbSource), "footprint");
 }

@@ -117,7 +117,7 @@ export interface FootprintFrameProvenance {
   origin: FootprintFrameOrigin;
   /** kicad-converted: ≥1; authored: 0. */
   transformVersion: number;
-  /** "@openpcb/kicad-import" | "openpcb-editor" | "ipc-7351b" | "parametric:<id>" */
+  /** "openpcb/kicad-footprint-canonical" | "@openpcb/kicad-import" | "openpcb-editor" | "ipc-7351b" | "parametric:<id>" */
   tool: string;
 }
 
@@ -132,6 +132,13 @@ export type LibraryFootprintFrameClass =
   | "legacy-kicad-ydown"
   /** Cannot be proven either way. */
   | "ambiguous";
+
+/**
+ * What the copper of a placed footprint is worth. `mirrored`: it still has the
+ * KiCad Y-down geometry, so the part would not fit. `unproven`: from KiCad, but
+ * nothing left can show which way round it is.
+ */
+export type PlacedFootprintFrame = "ok" | "mirrored" | "unproven";
 
 /** How the class was established. Re-derived from evidence on every classification — never copied. */
 export type LibraryFootprintFrameTrust =

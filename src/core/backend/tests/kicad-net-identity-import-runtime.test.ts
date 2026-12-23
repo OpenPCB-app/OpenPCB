@@ -37,8 +37,9 @@ function project(namedZero = false): Uint8Array {
     "identity.kicad_sch": `(kicad_sch (version 20231120) (generator eeschema)
       (lib_symbols (symbol "S8Test:UniqueResistor"
         (property "Reference" "R" (at 0 0 0)) (property "Value" "R" (at 0 0 0))
-        (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
-        (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2"))))
+        (symbol "UniqueResistor_1_1"
+          (pin passive line (at -3.81 0 0) (length 1.27) (name "~") (number "1"))
+          (pin passive line (at 3.81 0 0) (length 1.27) (name "~") (number "2")))))
       (symbol (lib_id "S8Test:UniqueResistor") (at 50 60 0) (unit 1)
         (uuid "11111111-1111-1111-1111-111111111111")
         (property "Reference" "R1" (at 0 0 0)) (property "Value" "10k" (at 0 0 0)))

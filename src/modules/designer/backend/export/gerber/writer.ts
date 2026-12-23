@@ -24,6 +24,11 @@ import {
   buildPadShapeIndex,
 } from "../../../../../shared/rendering/pcb/artwork/mask-artwork";
 import {
+  closedPadOpenings,
+  padOpeningKey,
+  placementPasteWindows,
+} from "../../../../../shared/rendering/pcb/artwork/pad-openings";
+import {
   buildSilkArtwork,
   type SilkArtwork,
 } from "../../../../../shared/rendering/pcb/artwork/silk-artwork";
@@ -636,9 +641,21 @@ function emitPaste(
   const pasteExpansion = ctx.proj.board.solderPasteExpansionMm ?? 0;
   // Paste applies to SMD records only (contract §6.4): a record carrying a
   // drill — or an unplated one — is never stencilled, whatever else it is.
+  const closed = closedPadOpenings(ctx.proj.placements, "Paste");
+  const flash = (
+    base: ApertureShape,
+    center: PcbPointMm,
+    expansionMm: number,
+  ): void => {
+    const aperShape = expandPaste(base, expansionMm);
+    if (!aperShape) return;
+    out.push(`D${apers.allocate(aperShape, "SolderPaste")}*`);
+    out.push(`${xyOperand(center.x, center.y)}D03*`);
+  };
   for (const record of ctx.records.pads) {
     if (record.drillMm > 0 || !record.plated) continue;
     if (!record.resolvedLayers.includes(layer)) continue;
+    if (closed.has(padOpeningKey(side, recordKey(record)))) continue;
     if (
       record.anchor.kind === "freePad" &&
       ctx.freePadById.get(record.anchor.freePadId)?.padType !== "smd"
@@ -648,11 +665,13 @@ function emitPaste(
     }
     const base = apertureFromRecord(ctx, record);
     if (!base) continue;
-    const aperShape = expandPaste(base, pasteExpansion);
-    if (!aperShape) continue;
-    const code = apers.allocate(aperShape, "SolderPaste");
-    out.push(`D${code}*`);
-    out.push(`${xyOperand(record.center.x, record.center.y)}D03*`);
+    flash(base, record.center, pasteExpansion);
+  }
+  for (const placement of ctx.proj.placements) {
+    for (const window of placementPasteWindows(placement, side)) {
+      const base = apertureFromShape(window, window.rotationDeg);
+      if (base) flash(base, window.centerMm, pasteExpansion);
+    }
   }
 }
 

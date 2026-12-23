@@ -10,7 +10,8 @@
  *
  * Wire endpoints are matched to pin world positions; when both endpoints map
  * to known pins, a wire row is written. Otherwise the wire is dropped with a
- * warning — KiCad uses absolute mm coordinates and we map straight to nm.
+ * warning. Every KiCad position goes through the import's one
+ * `KicadBoardFrame` (KF1), which turns its Y-down mm into Y-up nm.
  */
 
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
@@ -33,11 +34,12 @@ import { insertPrimitiveRow, primitivePinId } from "../../primitive-store";
 import { schematicLabels } from "../../schema";
 import type {
   ParsedKicadSchematic,
-  ParsedKicadSchPoint,
   ParsedKicadSchPowerSymbol,
 } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
 import type { PersistedPartPayload } from "../../payload-types";
+import { KICAD_CANONICAL_FRAME_V1, type KicadBoardFrame } from "./kicad-frame";
 
+/** Library symbols are already Y-up, so pin positions only change unit. */
 const NM_PER_MM = 1_000_000;
 
 type DbClient = BetterSQLite3Database<Record<string, unknown>>;
@@ -69,6 +71,8 @@ export interface SchematicInsertOptions {
     string,
     LibraryComponentPlacementDetail | null
   >;
+  /** The import's one KiCad → OpenPCB frame. */
+  frame?: KicadBoardFrame;
 }
 
 export function insertSchematicEntities(
@@ -76,6 +80,7 @@ export function insertSchematicEntities(
   options: SchematicInsertOptions,
   timestamp: string,
 ): SchematicInsertResult {
+  const frame = options.frame ?? KICAD_CANONICAL_FRAME_V1;
   const result: SchematicInsertResult = {
     partsInserted: 0,
     wiresInserted: 0,
@@ -139,13 +144,14 @@ export function insertSchematicEntities(
       }
 
       const partId = crypto.randomUUID();
-      const positionNm = {
-        x: Math.round(symbol.at.xMm * NM_PER_MM),
-        y: Math.round(symbol.at.yMm * NM_PER_MM),
-      };
-      // KiCad rotation is degrees CCW. OpenPCB stores 0|90|180|270.
-      const rotationDeg = normalizeRotationDeg(symbol.rotationDeg);
-      const mirrored = false;
+      const positionNm = frame.schPoint(symbol.at);
+      const transform = frame.schSymbolTransform(
+        symbol.rotationDeg,
+        symbol.mirror,
+      );
+      // OpenPCB stores 0|90|180|270, the only angles KiCad symbols have.
+      const rotationDeg = normalizeRotationDeg(transform.rotationDeg);
+      const mirrored = transform.mirrored;
 
       // Multi-unit handling: filter library pins to those belonging to this
       // instance's unit (and any always-shared unit 0). If the library only
@@ -233,7 +239,7 @@ export function insertSchematicEntities(
       ...hierarchical,
     ]) {
       if (!label.text.trim()) continue;
-      const positionNm = mmPointToNm(label.at);
+      const positionNm = frame.schPoint(label.at);
       tx.insert(schematicLabels)
         .values({
           id: crypto.randomUUID(),
@@ -251,13 +257,13 @@ export function insertSchematicEntities(
 
     // ─── Junctions ───
     for (const junction of sheet.junctions) {
-      const positionNm = mmPointToNm(junction.at);
+      const positionNm = frame.schPoint(junction.at);
       junctionWorldKeys.add(worldKey(positionNm.x, positionNm.y));
     }
 
     // ─── Power symbols → primitives ───
     for (const power of sheet.powerSymbols) {
-      const primitive = powerSymbolToPrimitive(power);
+      const primitive = powerSymbolToPrimitive(power, frame);
       if (!primitive) continue;
       insertPrimitiveRow(tx, options.designId, primitive, timestamp);
       result.primitivesInserted += 1;
@@ -291,14 +297,10 @@ export function insertSchematicEntities(
   for (const sheet of options.schematics) {
     for (const wire of sheet.wires) {
       if (wire.points.length < 2) continue;
-      const s = wire.points[0]!;
-      const t = wire.points[wire.points.length - 1]!;
-      allWireEndpointsKey.add(
-        worldKey(Math.round(s.xMm * NM_PER_MM), Math.round(s.yMm * NM_PER_MM)),
-      );
-      allWireEndpointsKey.add(
-        worldKey(Math.round(t.xMm * NM_PER_MM), Math.round(t.yMm * NM_PER_MM)),
-      );
+      const s = frame.schPoint(wire.points[0]!);
+      const t = frame.schPoint(wire.points[wire.points.length - 1]!);
+      allWireEndpointsKey.add(worldKey(s.x, s.y));
+      allWireEndpointsKey.add(worldKey(t.x, t.y));
     }
   }
 
@@ -346,28 +348,17 @@ export function insertSchematicEntities(
         result.wiresDropped += 1;
         continue;
       }
-      const sourcePt = wire.points[0]!;
-      const targetPt = wire.points[wire.points.length - 1]!;
-      const sourceNm = {
-        x: Math.round(sourcePt.xMm * NM_PER_MM),
-        y: Math.round(sourcePt.yMm * NM_PER_MM),
-      };
-      const targetNm = {
-        x: Math.round(targetPt.xMm * NM_PER_MM),
-        y: Math.round(targetPt.yMm * NM_PER_MM),
-      };
-      const sourceAnchor = resolveOrCreateAnchor(sourceNm);
-      const targetAnchor = resolveOrCreateAnchor(targetNm);
+      const pointsNm = wire.points.map(frame.schPoint);
+      const sourceAnchor = resolveOrCreateAnchor(pointsNm[0]!);
+      const targetAnchor = resolveOrCreateAnchor(
+        pointsNm[pointsNm.length - 1]!,
+      );
       // Degenerate self-loop (source == target after anchor resolve) — skip
       // so we don't violate any future cycle-detection in net extraction.
       if (sourceAnchor.pinId === targetAnchor.pinId) {
         result.wiresDropped += 1;
         continue;
       }
-      const pointsNm = wire.points.map((p) => ({
-        x: Math.round(p.xMm * NM_PER_MM),
-        y: Math.round(p.yMm * NM_PER_MM),
-      }));
       insertWire(
         tx,
         options.designId,
@@ -418,13 +409,6 @@ function unitSuffixed(reference: string, unit: number): string {
   return `${reference}_U${unit}`;
 }
 
-function mmPointToNm(p: ParsedKicadSchPoint): { x: number; y: number } {
-  return {
-    x: Math.round(p.xMm * NM_PER_MM),
-    y: Math.round(p.yMm * NM_PER_MM),
-  };
-}
-
 function worldKey(xNm: number, yNm: number): string {
   // Quantize to 0.1 mm (100_000 nm). KiCad coords are exact mm; OpenPCB pins
   // come from float mm and may have rounding noise → loose tolerance.
@@ -436,12 +420,16 @@ function worldKey(xNm: number, yNm: number): string {
 
 function powerSymbolToPrimitive(
   power: ParsedKicadSchPowerSymbol,
+  frame: KicadBoardFrame,
 ): DesignerPrimitive | null {
   // Inspect surfaces the parser's omission warning. A flag asserts a local
   // source; naming a rail after its Value would short unrelated supplies.
   if (power.libId === "power:PWR_FLAG") return null;
-  const positionNm = mmPointToNm(power.at);
-  const rotationDeg = normalizeRotationDeg(power.rotationDeg);
+  const positionNm = frame.schPoint(power.at);
+  // A primitive has no mirror flag; the power glyphs are symmetric about it.
+  const rotationDeg = normalizeRotationDeg(
+    frame.schSymbolTransform(power.rotationDeg, power.symbol.mirror).rotationDeg,
+  );
   // Canonical ground only. Variants like GND1 / GNDA / GNDREF stay distinct
   // nets (they fall through to a named PWR rail), since the projection now
   // globally unions every "GND" port into a single net.

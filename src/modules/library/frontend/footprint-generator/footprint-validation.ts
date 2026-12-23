@@ -112,3 +112,17 @@ export function missingPinNumbers(
   }
   return missing;
 }
+
+/**
+ * Numbered pads that no symbol pin uses. They stay without a net, which is how
+ * a forgotten exposed pad or tab goes unnoticed.
+ */
+export function unusedPadNumbers(
+  symbolPins: readonly string[],
+  pads: readonly { readonly number: string }[],
+): string[] {
+  return missingPinNumbers(
+    pads.map((pad) => pad.number),
+    symbolPins.map((number) => ({ number })),
+  );
+}

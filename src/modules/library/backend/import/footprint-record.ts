@@ -11,6 +11,7 @@ import type {
 } from "../../../../shared/rendering/types";
 import { buildIdentityPinMapJson } from "./pinmap";
 import {
+  validateDrawnPads,
   validateFootprintPads,
   validateSymbolPinsCoverFootprintPads,
   type SymbolPinsLike,
@@ -55,6 +56,7 @@ export function buildAuthoredFootprintRecord(params: {
 }): AuthoredFootprintRecord {
   const { mode, source, metadata, symbol, footprintId, now } = params;
   validateFootprintPads(source);
+  if (mode === "drawn") validateDrawnPads(source.pads);
   validateSymbolPinsCoverFootprintPads(symbol, source);
   const model = buildFootprintRenderModel(source);
   const hash = hashString(JSON.stringify(source));

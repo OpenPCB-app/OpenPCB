@@ -31,6 +31,7 @@ import {
   ellipseChordRing,
 } from "./arc-chords";
 import { placementMirrorX, transformPadCenterMm } from "./pad-geometry";
+import { rawGraphicsInPreviewFrame } from "./footprint-frame";
 import { rawPointMm, rawPolyPoints } from "./raw-graphics";
 
 /** Minimum vertices for a polygon the service will accept. */
@@ -319,15 +320,14 @@ function localPointsFromPreview(
 
 /** Footprint-local courtyard points from the stored raw KiCad footprint. */
 function localPointsFromRaw(
+  placement: PcbPlacedPart,
   data: Record<string, unknown> | null | undefined,
   superset: boolean,
 ): PcbPointMm[] {
-  const raw = (data as any)?.raw;
-  const graphics = raw?.graphics;
-  if (!Array.isArray(graphics)) return [];
   const out: PcbPointMm[] = [];
-  for (const g of graphics) {
-    if (g && isCourtyardLayer(g.layer)) rawGraphicPoints(g, out, superset);
+  const preview = placement.footprint?.preview;
+  for (const g of rawGraphicsInPreviewFrame(preview, data)) {
+    if (isCourtyardLayer(g.layer)) rawGraphicPoints(g, out, superset);
   }
   return out;
 }
@@ -348,7 +348,7 @@ export function placementCourtyardWorldMm(
   let local = localPointsFromPreview(placement, superset);
   if (local.length === 0 && lookupRaw) {
     const footprintId = placement.footprint?.footprintId;
-    if (footprintId) local = localPointsFromRaw(lookupRaw(footprintId), superset);
+    if (footprintId) local = localPointsFromRaw(placement, lookupRaw(footprintId), superset);
   }
   if (local.length < MIN_RING_POINTS) return null;
 

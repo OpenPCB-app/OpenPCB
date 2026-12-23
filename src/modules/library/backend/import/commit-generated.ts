@@ -16,9 +16,14 @@ import {
   symbols,
 } from "../schema";
 import { getDb } from "../queries";
-import { ImportValidationError, parseImportBundle } from "./inspect-kicad";
+import {
+  ImportValidationError,
+  parseImportBundle,
+  validateImportedSymbol,
+} from "./inspect-kicad";
 import type { CommitKicadResponse } from "./types";
 import {
+  validateDrawnPads,
   validateFootprintPads,
   validateSymbolPinsCoverFootprintPads,
 } from "./validate-pads";
@@ -98,6 +103,7 @@ export function commitGeneratedImport(
       "Selected symbol is not present in import payload",
     );
   }
+  validateImportedSymbol(parsed, selectedSymbol);
 
   const rawSymbol = parsed.raw.symbolById[selectedSymbolId];
   if (!rawSymbol) {
@@ -110,6 +116,7 @@ export function commitGeneratedImport(
   const fpSource = resolved.source;
   const fpMeta = resolved.metadata;
   validateFootprintPads(fpSource);
+  if (resolved.isDrawn) validateDrawnPads(fpSource.pads);
   validateSymbolPinsCoverFootprintPads(selectedSymbol, fpSource);
   const fpModel = buildFootprintRenderModel(fpSource);
   const sourceHash = hashSource(fpSource);

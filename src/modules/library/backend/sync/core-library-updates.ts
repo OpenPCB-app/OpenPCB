@@ -2,6 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
 import { ValidationError } from "../../../../core/contracts/errors";
+import { isFeatureEnabled } from "../../../../core/contracts/feature-flags/backend";
 import { getDb } from "../queries";
 import { components, releases } from "../schema";
 import { shouldImportCorePackage } from "./bootstrap";
@@ -134,6 +135,11 @@ export async function getCoreLibraryStatus(
     if (bundledPath) bundled = await summarizeBundledPackage(bundledPath);
   } catch (caught) {
     error = caught instanceof Error ? caught.message : "Failed to inspect bundled CoreLibrary";
+  }
+  // Start-up refuses the pack in this state, so don't call it an available update.
+  if (!installed && bundled && isFeatureEnabled("library.footprintIntakeQuarantine")) {
+    error =
+      "The built-in parts can't be installed in this version, because footprint imports are turned off.";
   }
 
   return {

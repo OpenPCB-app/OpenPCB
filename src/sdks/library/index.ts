@@ -12,6 +12,7 @@ import type {
   LibrarySymbol,
   LibraryTagStat,
   LibraryUpdateComponentInput,
+  PlacedFootprintFrame,
 } from "./types";
 
 export type {
@@ -48,6 +49,7 @@ export type {
   LibrarySymbolPlacementSnapshot,
   LibraryTagStat,
   LibraryUpdateComponentInput,
+  PlacedFootprintFrame,
 } from "./types";
 
 export interface LibrarySDK {
@@ -92,4 +94,15 @@ export interface LibrarySDK {
       snapshot: LibraryFootprintPlacementSnapshot;
     }[],
   ): Promise<Record<string, LibraryFootprintQualification>>;
+  /**
+   * Coordinate frame of placed footprints, judged from the placed geometry and
+   * the KiCad source the library still holds. Null: nothing suggests a KiCad
+   * origin, or the pads read the same in both frames.
+   */
+  classifyPlacedFootprintFrames(
+    items: readonly {
+      key: string;
+      snapshot: LibraryFootprintPlacementSnapshot;
+    }[],
+  ): Promise<Record<string, PlacedFootprintFrame>>;
 }

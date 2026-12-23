@@ -67,7 +67,6 @@ import {
 import { commitKicadImport } from "./import/commit-kicad";
 import { commitKicadZipImport } from "./import/commit-kicad-zip";
 import {
-  PARAMETRIC_TEMPLATES,
   defaultValues,
   getTemplate,
   hashParams,
@@ -82,6 +81,8 @@ import {
   type CommitDrawnRequest,
 } from "./import/commit-drawn";
 import { buildInspectResponse } from "./import/inspect-kicad";
+import { UnqualifiedGeneratorError } from "./import/unqualified-generator-error";
+import { OFFERED_TEMPLATES, templateBlocker } from "../shared/template-policy";
 import { assertGeneratedGeometry } from "./import/generated-geometry";
 import type { CommitKicadRequest, InspectKicadRequest } from "./import/types";
 import {
@@ -1310,7 +1311,7 @@ export function registerRoutes(
   // resulting footprint via the existing /imports/generated route.
   router.get("/templates", async () => {
     return success({
-      templates: PARAMETRIC_TEMPLATES.map((t) => ({
+      templates: OFFERED_TEMPLATES.map((t) => ({
         id: t.id,
         label: t.label,
         description: t.description,
@@ -1323,7 +1324,7 @@ export function registerRoutes(
 
   router.get("/templates/:templateId", async (routeCtx) => {
     const id = routeCtx.params.getOrThrow("templateId");
-    const template = getTemplate(id);
+    const template = OFFERED_TEMPLATES.find((t) => t.id === id);
     if (!template) {
       throw new NotFoundError(`Template '${id}' not found`);
     }
@@ -1356,6 +1357,8 @@ export function registerRoutes(
           .join("; ")}`,
       );
     }
+    const blocker = templateBlocker(template.id, validated.values);
+    if (blocker) throw new UnqualifiedGeneratorError(blocker);
     const result = template.generate(validated.values);
     // Same output check as the commit path: never preview what cannot be committed.
     assertGeneratedGeometry(result.source);

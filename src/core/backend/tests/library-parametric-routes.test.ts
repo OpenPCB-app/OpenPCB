@@ -44,7 +44,7 @@ afterEach(async () => {
 const TEMPLATES_URL = "http://localhost/api/modules/library/templates";
 
 describe("library parametric template routes (F2)", () => {
-  test("GET /templates lists three built-in templates", async () => {
+  test("GET /templates lists the templates that can be used", async () => {
     const server = await bootHarness("tpl-list");
     const res = await server.fetch(new Request(TEMPLATES_URL));
     expect(res.status).toBe(200);
@@ -52,7 +52,7 @@ describe("library parametric template routes (F2)", () => {
       data: { templates: Array<{ id: string; schema: unknown }> };
     };
     const ids = body.data.templates.map((t) => t.id).sort();
-    expect(ids).toEqual(["mounting-array", "pin-header", "screw-terminal"]);
+    expect(ids).toEqual(["pin-header", "screw-terminal"]);
   });
 
   test("GET /templates/:id returns schema + defaults", async () => {
@@ -112,7 +112,7 @@ describe("library parametric template routes (F2)", () => {
   test("POST materialize falls back to defaults when params omitted", async () => {
     const server = await bootHarness("tpl-defaults");
     const res = await server.fetch(
-      new Request(`${TEMPLATES_URL}/mounting-array/materialize`, {
+      new Request(`${TEMPLATES_URL}/pin-header/materialize`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({}),
@@ -122,7 +122,7 @@ describe("library parametric template routes (F2)", () => {
     const body = (await res.json()) as {
       data: { source: { pads: unknown[] } };
     };
-    // Defaults are 2×2 → 4 holes.
+    // Defaults are one row of four pins.
     expect(body.data.source.pads).toHaveLength(4);
   });
 

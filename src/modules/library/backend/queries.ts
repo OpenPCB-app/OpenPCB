@@ -76,6 +76,9 @@ import {
   validateFootprintPads,
   validateSymbolPinsCoverFootprintPads,
 } from "./import/validate-pads";
+import { classifyFootprintData } from "./import/footprint-frame-class";
+import { isFootprintRenderModel } from "./footprint-render-model";
+import { classifyPlacedFootprintFrames } from "./qualification/placed-footprint-frame";
 import {
   componentFootprints,
   components,
@@ -211,13 +214,6 @@ function isSymbolRenderModel(value: unknown): value is SymbolRenderModel {
     return false;
   }
   return (value as { kind?: unknown }).kind === "symbol";
-}
-
-function isFootprintRenderModel(value: unknown): value is FootprintRenderModel {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  return (value as { kind?: unknown }).kind === "footprint";
 }
 
 function translatePreviewGraphic(
@@ -466,6 +462,8 @@ function parseFootprintPlacementSnapshot(
   if (generation) {
     snapshot.generation = generation;
   }
+  const frame = classifyFootprintData(data);
+  if (frame.frameClass) snapshot.frameClass = frame.frameClass;
   if (modelRow) {
     snapshot.model3d = mapFootprintModelDescriptor(modelRow);
   }
@@ -849,9 +847,11 @@ export function mapFootprintDetail(row: FootprintRow): LibraryFootprintDetail {
       >)
     : asRecord(previewCandidate);
 
+  const { frameClass, reason } = classifyFootprintData(data);
   return {
     id: row.id,
     name: row.name,
+    ...(frameClass ? { frameClass, frameReason: reason } : {}),
     mountType: rawMountTypeFrom(data),
     padCount: padCountFrom(data) ?? 0,
     packageCode: parsePackageCode(normalized?.packageCode ?? data.packageCode),
@@ -2338,6 +2338,7 @@ export async function getDefaultFootprintRefs(
       footprintId: components.footprintId,
       sourceHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.sourceHash')`,
       derivationHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.derivationHash')`,
+      frameOrigin: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.frame.origin')`,
     })
     .from(components)
     .leftJoin(footprints, eq(footprints.id, components.footprintId))
@@ -2350,6 +2351,9 @@ export async function getDefaultFootprintRefs(
       sourceHash: typeof row.sourceHash === "string" ? row.sourceHash : null,
       derivationHash:
         typeof row.derivationHash === "string" ? row.derivationHash : null,
+      ...(row.frameOrigin === "kicad-converted"
+        ? { frameClass: "kicad-converted" as const }
+        : {}),
     };
   }
   return out;
@@ -2499,5 +2503,7 @@ export function buildSdk(ctx: CoreBackendModuleContext): LibrarySDK {
       getFootprintQualifications(getDb(ctx), footprintIds),
     classifyPlacedFootprints: async (items) =>
       classifyPlacedFootprints(getDb(ctx), items),
+    classifyPlacedFootprintFrames: async (items) =>
+      classifyPlacedFootprintFrames(getDb(ctx), items),
   };
 }

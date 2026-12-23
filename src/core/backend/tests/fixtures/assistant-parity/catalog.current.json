@@ -1,5 +1,5 @@
 {
-  "sha256": "ad1b4dca83e56df4103be7fc1770b05a91b4d6387f07db43a3d0d4dc500284c0",
+  "sha256": "7ec51c308f25552961bd7ebe6dd3ce762c9f3af777bd2c6cc2e735e5a8cf7a3e",
   "data": {
     "formatVersion": 2,
     "scope": "Canonical AgentKit desktop contracts; pure native domain and separate MCP store; no inference or packaged qualification",
@@ -3740,6 +3740,12 @@
       },
       {
         "type": "table",
+        "name": "library_footprint_frame_backups",
+        "tbl_name": "library_footprint_frame_backups",
+        "sql": "CREATE TABLE library_footprint_frame_backups (\n  footprint_id TEXT PRIMARY KEY NOT NULL,\n  data_json TEXT NOT NULL,\n  backed_up_at TEXT NOT NULL\n)"
+      },
+      {
+        "type": "table",
         "name": "library_footprint_models",
         "tbl_name": "library_footprint_models",
         "sql": "CREATE TABLE `library_footprint_models` (\n\t`footprint_id` text PRIMARY KEY NOT NULL REFERENCES `library_footprints`(`id`) ON DELETE CASCADE,\n\t`status` text NOT NULL,\n\t`glb_path` text,\n\t`glb_sha256` text,\n\t`source_step_path` text,\n\t`source_step_sha256` text,\n\t`source_filename` text,\n\t`source_byte_size` integer,\n\t`model_ref_json` text,\n\t`tessellation_params_json` text,\n\t`converter_version` text,\n\t`byte_size` integer,\n\t`error_message` text,\n\t`created_at` text NOT NULL,\n\t`updated_at` text NOT NULL\n)"
@@ -4015,6 +4021,10 @@
       {
         "module_id": "library",
         "migration_name": "0011_untrusted_core_sources.sql"
+      },
+      {
+        "module_id": "library",
+        "migration_name": "0012_footprint_frame_backups.sql"
       },
       {
         "module_id": "tasks",

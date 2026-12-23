@@ -320,7 +320,8 @@ describe("installed-package detection (frame-qualification.ts)", () => {
   test("transform version follows the installed @openpcb/kicad-import", () => {
     if (PINNED_PRE_FRAME) {
       expect(installedKicadTransformVersion()).toBeNull();
-      expect(isKicadConversionQualified()).toBe(false);
+      // The repository converts at intake until the package does.
+      expect(isKicadConversionQualified()).toBe(true);
     } else {
       expect(installedKicadTransformVersion()).toBe(1);
       expect(isKicadConversionQualified()).toBe(true);

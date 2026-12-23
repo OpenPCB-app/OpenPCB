@@ -43,6 +43,7 @@ import {
   inflateShape,
   type ApertureShape,
 } from "./aperture-shape";
+import { closedPadOpenings, padOpeningKey } from "./pad-openings";
 
 export type MaskFace = "top" | "bottom";
 
@@ -141,6 +142,7 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
   const expansionDefault =
     input.solderMaskExpansionMm ?? DEFAULT_MASK_EXPANSION_MM;
   const maskOnly = maskOnlyDrills(input.placements, input.records);
+  const closed = closedPadOpenings(input.placements, "Mask");
   const stackup = new Set(copperLayersForCount(input.layerCount));
   const recordByKey = new Map(
     input.records.pads.map((record) => [padRecordKey(record), record] as const),
@@ -188,6 +190,7 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
     for (const record of input.records.pads) {
       if (record.anchor.kind !== "pad") continue;
       if (!record.resolvedLayers.includes(layer)) continue;
+      if (closed.has(padOpeningKey(face, padRecordKey(record)))) continue;
       const shape = input.padShapes.get(padRecordKey(record));
       const base = shape ? apertureFromShape(shape, record.rotationDeg) : null;
       if (!base) continue;

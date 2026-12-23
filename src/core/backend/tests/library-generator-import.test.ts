@@ -295,19 +295,17 @@ test("template materialize refuses overlapping output and serves clean output", 
   expect(problem.code).toBe("UNQUALIFIED_GENERATOR");
   expect(problem.detail).toContain("overlap");
 
-  const served = await postLibrary("templates/mounting-array/materialize", {
+  const served = await postLibrary("templates/pin-header/materialize", {
     params: {},
   });
   expect(served.status).toBe(200);
   const body = (await served.json()) as {
     data: { source: { pads: { number: string }[] } };
   };
-  expect(body.data.source.pads.map((pad) => pad.number)).toEqual([
-    "",
-    "",
-    "",
-    "",
-  ]);
+  expect(body.data.source.pads.map((pad) => pad.number)).toEqual(["1", "2", "3", "4"]);
+
+  const withheld = await postLibrary("templates/mounting-array/materialize", { params: {} });
+  expect(withheld.status).toBe(422);
 });
 
 test("provenance='drawn' cannot bypass generated endpoint validation", async () => {

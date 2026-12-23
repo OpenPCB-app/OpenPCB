@@ -23,6 +23,7 @@ import {
   type InstalledIpcQualification,
 } from "../../shared/generator-qualification";
 import type { QualifiedIpcFingerprintTable } from "../../shared/qualified-ipc-fingerprints.generated";
+import { templateBlocker } from "../../shared/template-policy";
 import { padGeometryFingerprint } from "../qualification/pad-fingerprint";
 import { assertGeneratedGeometry } from "./generated-geometry";
 import { UnqualifiedGeneratorError } from "./unqualified-generator-error";
@@ -120,6 +121,8 @@ function resolveTemplate(value: Record<string, unknown>) {
       "Template parameters are invalid. Regenerate the footprint.",
     );
   }
+  const blocker = templateBlocker(template.id, validated.values);
+  if (blocker) throw new UnqualifiedGeneratorError(blocker);
   const generated = template.generate(validated.values);
   assertGeneratedGeometry(generated.source);
   const generator: TemplateGeneratorIdentity = {

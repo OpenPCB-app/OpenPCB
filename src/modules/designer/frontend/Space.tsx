@@ -1,4 +1,5 @@
 import { CommandQueueNotice } from "./components/CommandQueueNotice";
+import { MirroredFootprintsNotice } from "./components/MirroredFootprintsNotice";
 import {
   useCallback,
   useEffect,
@@ -472,24 +473,29 @@ function DesignerSpaceInner({
     },
     [state.projection?.parts],
   );
+  const refreshFootprints = useCallback(
+    async (partIds: string[]) => {
+      try {
+        await actions.dispatchCommand({
+          type: "refresh_part_footprint",
+          partIds,
+        });
+        setPcbRefreshToken((tick) => tick + 1);
+      } catch (error) {
+        actions.setError(
+          error instanceof Error
+            ? error.message
+            : "Failed to refresh footprint in design",
+        );
+      }
+    },
+    [actions],
+  );
   const handleFootprintChanged = useCallback(async () => {
     const fix = footprintFix;
     setFootprintFix(null);
-    if (!fix) return;
-    try {
-      await actions.dispatchCommand({
-        type: "refresh_part_footprint",
-        partIds: fix.partIds,
-      });
-      setPcbRefreshToken((tick) => tick + 1);
-    } catch (error) {
-      actions.setError(
-        error instanceof Error
-          ? error.message
-          : "Failed to refresh footprint in design",
-      );
-    }
-  }, [actions, footprintFix]);
+    if (fix) await refreshFootprints(fix.partIds);
+  }, [footprintFix, refreshFootprints]);
 
   // Mirror the focused tab to the backend so external MCP clients can default
   // to "the design the user is looking at".
@@ -1373,6 +1379,13 @@ function DesignerSpaceInner({
         <div className="shrink-0 border-b border-border bg-status-danger-soft px-3 py-1 text-xs text-status-danger">
           {state.error}
         </div>
+      ) : null}
+      {!noTabsOpen ? (
+        <MirroredFootprintsNotice
+          key={`mirrored-${state.selectedDesignId}`}
+          projection={state.projection}
+          onUpdate={refreshFootprints}
+        />
       ) : null}
 
       {!noTabsOpen && state.activeView === "pcb" ? (

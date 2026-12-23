@@ -531,7 +531,9 @@ export function PartInspectorPanel({
           data-testid="footprint-stale-badge"
         >
           <span className="text-2xs leading-snug text-status-warning">
-            Footprint updated in library
+            {part.footprintFrame
+              ? "Footprint is mirrored"
+              : "Footprint updated in library"}
           </span>
           <Button
             type="button"

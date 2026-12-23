@@ -22,6 +22,7 @@ import { ComponentDetailPage } from "./ComponentDetailPage";
 import { ActiveFilterChips } from "./components/ActiveFilterChips";
 import { CloudLibrarySyncButton } from "./components/CloudLibrarySyncButton";
 import { FacetSidebar } from "./components/FacetSidebar";
+import { EmptyLibrary } from "./components/EmptyLibrary";
 import { LibraryPreviewPane } from "./components/LibraryPreviewPane";
 import { LibraryTable } from "./components/LibraryTable";
 import { useLibraryFacets } from "./hooks/useLibraryFacets";
@@ -737,7 +738,13 @@ export function LibrarySpace({
             </div>
           )}
 
-          {!loading && !error && components.length === 0 && (
+          {!loading &&
+          !error &&
+          components.length === 0 &&
+          activeTags.size === 0 &&
+          debouncedQuery.trim() === "" ? (
+            <EmptyLibrary backendURL={backendURL} moduleId={moduleId} />
+          ) : !loading && !error && components.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-1 px-4 text-center">
               <p className="text-xs text-text-secondary">
                 No components match the current filters.
@@ -745,10 +752,10 @@ export function LibrarySpace({
               <p className="text-2xs text-text-tertiary">
                 {activeTags.size > 0
                   ? "Try clearing some filters."
-                  : "Import a component to get started."}
+                  : "Try another search."}
               </p>
             </div>
-          )}
+          ) : null}
 
           {!loading && !error && components.length > 0 ? (
             view === "table" ? (
