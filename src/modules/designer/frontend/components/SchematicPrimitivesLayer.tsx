@@ -11,115 +11,21 @@ import {
   ThickLineBucket,
 } from "../../../../shared/frontend/canvas/primitives";
 import { useCanvasTheme } from "../../../../shared/frontend/canvas/theme";
+import { isNameTurnedRound } from "../../../../shared/schematic-routing/port-extent";
+import {
+  PORT_GLYPHS,
+  PRIMITIVE_LOCAL_BOUNDS_MM,
+  type PortSegment,
+} from "../../../../shared/rendering/schematic-port-glyphs";
 import { SchematicAttachAnchor } from "./SchematicAttachAnchor";
 
-type Vec2 = readonly [number, number];
-
-function flattenSegments(segments: Array<[Vec2, Vec2]>): number[] {
+function flattenSegments(segments: readonly PortSegment[]): number[] {
   const positions: number[] = [];
   for (const [a, b] of segments) {
     positions.push(a[0], a[1], 0, b[0], b[1], 0);
   }
   return positions;
 }
-
-// Local-space (mm) geometry per primitive kind. Connection point is at (0, 0)
-// — wires/pins attach here. The rest of the geometry hangs below or above.
-
-// Earth-style ground: vertical pin stub + 3 horizontal lines diminishing in
-// width. Sized to read at the same scale as a discrete-component pin span.
-const GND_SEGMENTS: Array<[Vec2, Vec2]> = [
-  // Vertical pin stub up to the connection point at (0, 0)
-  [
-    [0, 0],
-    [0, -2.032],
-  ],
-  // Top earth line (widest)
-  [
-    [-2.032, -2.032],
-    [2.032, -2.032],
-  ],
-  // Middle earth line
-  [
-    [-1.219, -2.794],
-    [1.219, -2.794],
-  ],
-  // Bottom earth line (narrowest)
-  [
-    [-0.61, -3.556],
-    [0.61, -3.556],
-  ],
-];
-
-// Power port: short pin stub + simple closed triangle. Connection at (0, 0).
-// Triangle 2.54 mm wide × 1.524 mm tall, sitting on a 1.27 mm pin stub.
-const PWR_SEGMENTS: Array<[Vec2, Vec2]> = [
-  // Pin stub from connection point up to triangle base
-  [
-    [0, 0],
-    [0, 1.27],
-  ],
-  // Triangle base
-  [
-    [-1.27, 1.27],
-    [1.27, 1.27],
-  ],
-  // Left side (base to apex)
-  [
-    [-1.27, 1.27],
-    [0, 2.794],
-  ],
-  // Right side (apex to base)
-  [
-    [0, 2.794],
-    [1.27, 1.27],
-  ],
-];
-
-// Net portal: compact rightward-pointing tag. Connection at the arrow tip
-// (0, 0); body extends to the LEFT with a flat back edge at x=-4.470.
-// Body: 4.470 mm long × 2.032 mm tall.
-const NET_PORTAL_SEGMENTS: Array<[Vec2, Vec2]> = [
-  // Top slant from the tip up-left to the body
-  [
-    [0, 0],
-    [-0.812, 1.016],
-  ],
-  // Top horizontal
-  [
-    [-0.812, 1.016],
-    [-4.47, 1.016],
-  ],
-  // Back (flat) vertical edge
-  [
-    [-4.47, 1.016],
-    [-4.47, -1.016],
-  ],
-  // Bottom horizontal
-  [
-    [-4.47, -1.016],
-    [-0.812, -1.016],
-  ],
-  // Bottom slant from the body down-right to the tip
-  [
-    [-0.812, -1.016],
-    [0, 0],
-  ],
-];
-
-// Local-space (mm) AABB per primitive kind. Padded slightly so the selection
-// outline frames the geometry instead of clipping the strokes.
-const PRIMITIVE_LOCAL_BOUNDS_MM: Record<
-  DesignerPrimitive["kind"],
-  { minX: number; minY: number; maxX: number; maxY: number }
-> = {
-  gnd: { minX: -2.032, minY: -3.556, maxX: 2.032, maxY: 0 },
-  pwr: { minX: -1.27, minY: 0, maxX: 1.27, maxY: 2.794 },
-  net_portal: { minX: -4.47, minY: -1.016, maxX: 0, maxY: 1.016 },
-  // Junction node: no glyph — small box around the derived dot so it can be
-  // selected/dragged.
-  junction: { minX: -0.3, minY: -0.3, maxX: 0.3, maxY: 0.3 },
-};
 
 const SELECTION_OUTLINE_PAD_MM = 0.508;
 
@@ -195,14 +101,7 @@ function SinglePrimitive({
   // Use the same pin-dot color/size as part symbol pins so primitive
   // connection points read as "the same kind of thing" visually.
   const pinDotColor = theme.preview.symbolPinDot;
-  const segments =
-    primitive.kind === "junction"
-      ? []
-      : primitive.kind === "gnd"
-        ? GND_SEGMENTS
-        : primitive.kind === "pwr"
-          ? PWR_SEGMENTS
-          : NET_PORTAL_SEGMENTS;
+  const segments = PORT_GLYPHS[primitive.kind];
   const positions = useMemo(() => flattenSegments(segments), [segments]);
 
   const x = Units.nmToMm(primitive.positionNm.x);
@@ -232,6 +131,7 @@ function SinglePrimitive({
       : kindBaseColor;
   const dimOpacity = netHighlighted === false ? NET_DIM_OPACITY : 1;
 
+  const nameTurned = isNameTurnedRound(primitive.rotationDeg);
   const labelText =
     primitive.kind === "pwr"
       ? primitive.railText
@@ -267,10 +167,11 @@ function SinglePrimitive({
           // the back edge (right-anchored) so it clears the body + outline
           // instead of rendering inside it.
           position={primitive.kind === "pwr" ? [0, 3.18, 0] : [-5.0, 0, 0]}
+          rotation={nameTurned ? [0, 0, Math.PI] : undefined}
           color={baseColor}
           fontSize={1.27}
-          anchorX={primitive.kind === "pwr" ? "center" : "right"}
-          anchorY={primitive.kind === "pwr" ? "bottom" : "middle"}
+          anchorX={primitive.kind === "pwr" ? "center" : nameTurned ? "left" : "right"}
+          anchorY={primitive.kind !== "pwr" ? "middle" : nameTurned ? "top" : "bottom"}
           opacity={dimOpacity}
         >
           {labelText}

@@ -4,7 +4,7 @@ export function NetIdentityActivityBadge({ scope, designId }: { scope?: string; 
   const unread = useNetIdentityActivityStore(selectNetIdentityUnreadCount(scope ?? "", designId ?? ""));
   if (!scope || !designId || unread === 0) return null;
   return <span role="status" aria-label={`${unread} unread net changes`}
-    className="rounded-control bg-status-warning-soft px-1 font-mono text-2xs text-status-warning">
-    Nets {unread}
+    className="mx-1.5 shrink-0 rounded-control bg-status-warning-soft px-1 font-mono text-2xs text-status-warning">
+    {unread} net {unread === 1 ? "change" : "changes"}
   </span>;
 }

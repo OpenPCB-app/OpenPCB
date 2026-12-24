@@ -31,6 +31,7 @@ export const IMPORT_WARNING_GROUP_LABEL = {
   geometry: "Board and zones",
   schematic: "Schematic",
   library: "Library and 3D models",
+  graphics: "Text and drawings",
   source: "Project files",
 } as const;
 
@@ -54,13 +55,6 @@ const ZONE_LOSS: ImportWarningCopy = {
   showItems: true,
 };
 
-const SHEETS_FLATTENED: ImportWarningCopy = {
-  group: "schematic",
-  summary:
-    "Hierarchical sheets were merged onto one sheet, which can join wires that were separate.",
-  blocker: "capability",
-};
-
 const SYMBOL_UNREADABLE: ImportWarningCopy = {
   group: "schematic",
   summary: "Schematic symbols that couldn't be read were skipped.",
@@ -81,22 +75,53 @@ const COPY: Record<string, ImportWarningCopy> = {
     blocker: "capability",
     showItems: true,
   },
+  schematic_part_without_footprint: {
+    group: "components",
+    summary: "Some parts have no footprint on the board, or one that can't be imported, and came in as symbols only.",
+    blocker: "capability",
+    showItems: true,
+  },
   schematic_part_detail_unavailable: {
     group: "components",
     summary: "Some library parts had no placement data and were left out.",
     blocker: "capability",
   },
-  pcb_placement_skipped_no_part: {
+  board_only_footprint_decomposed: {
     group: "components",
     summary:
-      "PCB footprints without a matching schematic symbol were left out.",
+      "Footprints that are no part of the design, such as mounting holes, are on the board as free pads, holes and drawings.",
+    showItems: true,
+  },
+  board_only_footprint_dropped: {
+    group: "components",
+    summary:
+      "Some footprints can't be imported and are missing on the board. Draw them again before you order.",
     blocker: "capability",
+    showItems: true,
+  },
+  board_setup_unsupported: {
+    group: "rules",
+    summary:
+      "Some solder mask or paste settings of the board couldn't be imported. Compare those layers before you order.",
+    blocker: "capability",
+    showItems: true,
+  },
+  kicad_free_pad_without_net: {
+    group: "nets",
+    summary: "Some free pads were imported without a net.",
     showItems: true,
   },
   pcb_pads_mismatch: {
     group: "components",
     summary:
       "Some pads don't match the KiCad board. Check these parts before you order.",
+    blocker: "capability",
+    showItems: true,
+  },
+  footprint_detail_not_imported: {
+    group: "components",
+    summary:
+      "Some footprints have details that couldn't be imported. Check these parts before you order.",
     blocker: "capability",
     showItems: true,
   },
@@ -109,6 +134,17 @@ const COPY: Record<string, ImportWarningCopy> = {
     group: "nets",
     summary: "Some tracks have no net name and may join the wrong net.",
     blocker: "capability",
+  },
+  schematic_nets_differ: {
+    group: "nets",
+    summary: "Some pins are on a different net than in KiCad. Check their wires.",
+    blocker: "capability",
+    showItems: true,
+  },
+  label_scoped: {
+    group: "nets",
+    summary: "Some labels got another name here, so that they connect what they connect in KiCad.",
+    showItems: true,
   },
   kicad_custom_rules_ignored: {
     group: "rules",
@@ -123,7 +159,13 @@ const COPY: Record<string, ImportWarningCopy> = {
   },
   kicad_netclass_pattern_unsupported: {
     group: "rules",
-    summary: "Wildcard net class patterns were not applied.",
+    summary: "Some net class patterns match no net of the board.",
+    blocker: "capability",
+    showItems: true,
+  },
+  kicad_netclass_flag_unsupported: {
+    group: "rules",
+    summary: "Net class markers on wires were not applied. Assign those nets their class by hand.",
     blocker: "capability",
     showItems: true,
   },
@@ -153,9 +195,14 @@ const COPY: Record<string, ImportWarningCopy> = {
     blocker: "capability",
     showItems: true,
   },
+  via_unused_layers_kept: {
+    group: "geometry",
+    summary:
+      "KiCad leaves out the copper ring of some vias on layers where nothing joins them. Here every layer has it, so run the design rule check.",
+  },
   board_outline_missing: {
     group: "geometry",
-    summary: "No board outline was found; a default board size is used.",
+    summary: "No board outline was found; a rectangle around the copper is used.",
     blocker: "capability",
   },
   board_outline_approximated: {
@@ -192,13 +239,88 @@ const COPY: Record<string, ImportWarningCopy> = {
     group: "geometry",
     summary: "Curved tracks were converted to straight segments.",
   },
+  board_text_style_approximated: {
+    group: "graphics",
+    summary: "Some board text looks different, because OpenPCB has one font and no text variables. Check it before you order.",
+    blocker: "cosmetic",
+    showItems: true,
+  },
+  board_text_knockout_unsupported: {
+    group: "graphics",
+    summary: "Text that is cut out of a filled box was left out.",
+    blocker: "cosmetic",
+    showItems: true,
+  },
+  board_copper_graphic_unsupported: {
+    group: "graphics",
+    summary: "Text and drawings on copper layers were left out. If one of them carries current, draw it again as a zone or track.",
+    blocker: "capability",
+    showItems: true,
+  },
+  board_mask_graphic_unsupported: {
+    group: "graphics",
+    summary: "Text and drawings on solder mask or paste layers were left out.",
+    blocker: "capability",
+    showItems: true,
+  },
+  board_graphic_layer_ignored: {
+    group: "graphics",
+    summary: "Drawings on user and comment layers were not imported. They are not part of the board.",
+  },
   footprint_instance_variants: {
     group: "library",
     summary:
       "Footprints placed with different settings were added to the library as separate variants.",
   },
-  hierarchical_sheets_flattened: SHEETS_FLATTENED,
-  hierarchical_sheets_flattened_summary: SHEETS_FLATTENED,
+  hierarchical_sheets_flattened_summary: {
+    group: "schematic",
+    summary: "The sheets of the project were laid out side by side on one sheet.",
+  },
+  sheet_file_missing: {
+    group: "schematic",
+    summary: "A sheet's file is missing from the ZIP, so its contents were not imported.",
+    blocker: "capability",
+    showItems: true,
+  },
+  sheet_unreferenced: {
+    group: "schematic",
+    summary: "Some schematic files aren't used by any sheet and were not imported.",
+    showItems: true,
+  },
+  schematic_bus_not_drawn: {
+    group: "schematic",
+    summary: "Buses can't be drawn yet; their nets are connected by name instead.",
+    showItems: true,
+  },
+  schematic_drawing_ignored: {
+    group: "schematic",
+    summary: "Texts, drawings and images on the schematic were not imported.",
+    showItems: true,
+  },
+  schematic_unit_not_placed: {
+    group: "schematic",
+    summary: "Some parts have units that the KiCad schematic doesn't place.",
+    showItems: true,
+  },
+  schematic_symbol_not_on_board: {
+    group: "schematic",
+    summary: "Some parts are kept off the board in KiCad, which can't be marked here yet.",
+    showItems: true,
+  },
+  hierarchical_pin_unmatched: {
+    group: "schematic",
+    summary: "Some hierarchical labels have no matching sheet pin and stay unconnected.",
+    showItems: true,
+  },
+  no_connect_without_pin: {
+    group: "schematic",
+    summary: "Some no-connect markers sit on a named net or touch nothing, and were left out.",
+  },
+  erc_flag_skipped: {
+    group: "schematic",
+    summary: "Some power flags sit on a net without a pin that could carry them and were left out.",
+    showItems: true,
+  },
   sheet_missing_file: {
     group: "schematic",
     summary: "A hierarchical sheet doesn't say which file it uses.",
@@ -212,7 +334,7 @@ const COPY: Record<string, ImportWarningCopy> = {
   },
   wire_diagonal: {
     group: "schematic",
-    summary: "Diagonal wires are straightened into horizontal and vertical runs.",
+    summary: "Diagonal wires are kept as drawn.",
   },
   wires_dropped_degenerate: {
     group: "schematic",

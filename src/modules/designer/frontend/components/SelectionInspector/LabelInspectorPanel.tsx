@@ -9,9 +9,7 @@ import { useFieldDraft } from "../../hooks/use-field-draft";
 import { Button } from "@shared/frontend/ui/button";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
-
-const INPUT_CLASS =
-  "h-[22px] w-full rounded-control border border-border-control bg-surface-input px-1.5 text-xs text-text-strong outline-none placeholder:text-text-disabled focus:border-selection";
+import { INPUT_CLASS } from "./input-class";
 
 interface LabelInspectorPanelProps {
   label: DesignerLabel;

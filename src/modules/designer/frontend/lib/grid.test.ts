@@ -1,18 +1,22 @@
 import { buildManhattanPathThroughAnchors } from "../../../../shared/schematic-routing/manhattan";
 import { expect, it } from "vitest";
-import { duplicateSchematicPositionNm, snapWireWaypointNm } from "./grid";
+import { copyPositionsNm, snapWireWaypointNm } from "./grid";
 
-it("duplication uses the selected policy without rewriting the source", () => {
+it("copies use the selected policy without rewriting the source", () => {
   const point = { x: -11_160_000, y: -3_305_000 };
-  expect(duplicateSchematicPositionNm(point, true)).toEqual({
-    x: -8_890_000,
-    y: -1_270_000,
-  });
-  expect(duplicateSchematicPositionNm(point, false)).toEqual({
-    x: -8_620_000,
-    y: -765_000,
-  });
+  expect(copyPositionsNm([point], [point], true)).toEqual([
+    { x: -8_890_000, y: -1_270_000 },
+  ]);
+  expect(copyPositionsNm([point], [point], false)).toEqual([
+    { x: -8_620_000, y: -765_000 },
+  ]);
   expect(point).toEqual({ x: -11_160_000, y: -3_305_000 });
+});
+
+it("copies move on together until none of them hides another part", () => {
+  const at = (steps: number) => ({ x: steps * 1_270_000, y: steps * 1_270_000 });
+  // One step on, the copy of the first would cover the second.
+  expect(copyPositionsNm([at(0), at(2)], [at(0), at(2)], true)).toEqual([at(4), at(6)]);
 });
 
 it("absorbs a sub-pixel corner jog without moving an off-grid pin", () => {

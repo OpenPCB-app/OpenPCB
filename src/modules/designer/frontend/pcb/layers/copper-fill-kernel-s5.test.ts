@@ -51,7 +51,6 @@ function params(p: Partial<CopperFillPourParams> = {}): CopperFillPourParams {
     clearanceMm: 0.5,
     clearanceForItem: () => 0,
     copperToBoardEdgeMm: 0.5,
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
     minIslandAreaMm2: 0,
     ...p,
@@ -321,7 +320,7 @@ describe("(a) extent = board region inset by the edge clearance (§3.1)", () => 
     const islands = islandsOf({ copperToBoardEdgeMm: EDGE });
     assertClearOfBoundary(islands, sampleRect(0, 0, 20, 12, 240));
     // 20×12 inset by EDGE + ε on all sides.
-    const inset = EDGE + 0.01;
+    const inset = EDGE + 0.004;
     expect(islands[0]!.areaMm2).toBeCloseTo(
       (20 - 2 * inset) * (12 - 2 * inset),
       1,
@@ -1226,35 +1225,12 @@ test("(t) copperToBoardEdgeMm: 0 never lets a vertex cross the true board edge (
   const islands = islandsOf({
     outline,
     copperToBoardEdgeMm: 0,
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
   });
   expect(islands.length).toBeGreaterThan(0);
   const trueRightEdge = 10.00006;
   for (const v of allVertices(islands)) {
     expect(v.x).toBeLessThanOrEqual(trueRightEdge + 1e-9);
-  }
-});
-
-// --- (u) the corner fillet never re-enters a keepout -------------------------
-
-test("(u) a rounded-corner fillet stays out of a keepout it would otherwise re-enter (§3.4)", () => {
-  const islands = islandsOf({
-    cornerRadiusMm: 0.4,
-    excludePolygonsMm: [
-      [
-        { x: -2, y: -2 },
-        { x: 2, y: -2 },
-        { x: 2, y: 2 },
-        { x: -2, y: 2 },
-      ],
-    ],
-  });
-  expect(islands.length).toBeGreaterThan(0);
-  const TOL = 1e-9;
-  for (const v of allVertices(islands)) {
-    const strictlyInside = Math.abs(v.x) < 2 - TOL && Math.abs(v.y) < 2 - TOL;
-    expect(strictlyInside).toBe(false);
   }
 });
 

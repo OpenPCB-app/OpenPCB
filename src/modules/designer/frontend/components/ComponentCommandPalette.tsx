@@ -27,6 +27,10 @@ interface ComponentCommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSelect: (componentId: string) => void;
+  /** Called when the dialog closed with a part to place: the canvas takes the keyboard. */
+  focusCanvas: () => void;
+  /** Reference of the part the choice replaces, instead of placing a new one. */
+  replacing?: string;
   searchComponents: (
     query: string,
     tags?: readonly string[],
@@ -50,6 +54,8 @@ export function ComponentCommandPalette({
   open,
   onOpenChange,
   onSelect,
+  focusCanvas,
+  replacing,
   searchComponents,
   loadDefaultComponents,
   fetchPlacementDetail,
@@ -66,6 +72,14 @@ export function ComponentCommandPalette({
     useState<LibraryComponentPlacementDetail | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pickedRef = useRef(false);
+  const pick = useCallback(
+    (componentId: string) => {
+      pickedRef.current = true;
+      onSelect(componentId);
+    },
+    [onSelect],
+  );
   const listRef = useRef<HTMLUListElement>(null);
   const itemRefs = useRef<(HTMLLIElement | null)[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -250,14 +264,14 @@ export function ComponentCommandPalette({
       if (event.key === "Enter") {
         event.preventDefault();
         const selected = results[highlightedIndex];
-        if (selected) onSelect(selected.id);
+        if (selected) pick(selected.id);
         return;
       }
       if (event.key === "Escape") {
         onOpenChange(false);
       }
     },
-    [highlightedIndex, results, onSelect, onOpenChange],
+    [highlightedIndex, results, pick, onOpenChange],
   );
 
   useEffect(() => {
@@ -292,10 +306,20 @@ export function ComponentCommandPalette({
           className="fixed left-1/2 top-[12vh] z-50 flex max-h-[80vh] w-[min(860px,94vw)] -translate-x-1/2 flex-col overflow-hidden rounded-float border border-border bg-surface-raised text-xs shadow-lg"
           onPointerDownOutside={() => onOpenChange(false)}
           onEscapeKeyDown={() => onOpenChange(false)}
+          onCloseAutoFocus={(event) => {
+            if (pickedRef.current && !replacing) {
+              event.preventDefault();
+              focusCanvas();
+            }
+            pickedRef.current = false;
+          }}
         >
           <DialogPrimitive.Title className="sr-only">
-            Place component
+            {replacing ? `Replace ${replacing}` : "Place component"}
           </DialogPrimitive.Title>
+          <DialogPrimitive.Description className="sr-only">
+            Type to search, choose with the arrow keys and press Enter.
+          </DialogPrimitive.Description>
 
           {/* Search bar */}
           <div className="flex h-[34px] shrink-0 items-center gap-2 border-b border-border px-3">
@@ -370,7 +394,7 @@ export function ComponentCommandPalette({
                       <button
                         type="button"
                         onMouseEnter={() => setHighlightedIndex(flatIndex)}
-                        onClick={() => onSelect(component.id)}
+                        onClick={() => pick(component.id)}
                         className={`flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors ${
                           active ? "bg-surface-selected" : "hover:bg-surface-hover"
                         }`}
@@ -519,11 +543,11 @@ export function ComponentCommandPalette({
               </div>
               <button
                 type="button"
-                onClick={() => highlighted && onSelect(highlighted.id)}
+                onClick={() => highlighted && pick(highlighted.id)}
                 disabled={!highlighted}
                 className="mx-3 mb-3 inline-flex h-[22px] shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-[10px] text-xs font-medium text-primary-foreground transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Place
+                {replacing ? `Replace ${replacing}` : "Place"}
                 <kbd className="font-mono text-2xs opacity-70">
                   ↵
                 </kbd>

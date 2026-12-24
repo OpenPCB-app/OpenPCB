@@ -238,3 +238,9 @@ it("keeps a part out of the BOM and the pick-and-place file separately", async (
   await act(async () => box("Exclude from pick-and-place file").click());
   expect(stored.propertiesJson).toEqual({ mpn: "X", excludeFromPosition: false, excludeFromBom: true });
 });
+
+it("the Mirrored box mirrors the part", async () => {
+  await show(<Panel part={part("U1")} />);
+  await act(async () => field("Mirrored").click());
+  expect(dispatch).toHaveBeenLastCalledWith({ type: "mirror_part", partId: "U1", mirrored: true });
+});

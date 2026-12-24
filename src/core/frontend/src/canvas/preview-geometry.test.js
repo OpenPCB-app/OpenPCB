@@ -68,4 +68,34 @@ describe("preview geometry segments", () => {
     });
     expect(bezier).toHaveLength(20);
   });
+
+  it("draws an arc through its middle point, from either end", () => {
+    const at = (turn) => ({
+      x: 3 + 2 * Math.cos(turn * 2 * Math.PI),
+      y: -1 + 2 * Math.sin(turn * 2 * Math.PI),
+    });
+    const wrong = [];
+    for (let from = 0; from < 1; from += 1 / 16) {
+      for (const sweep of [1 / 16, 1 / 4, 1 / 2, 3 / 4, -1 / 16, -1 / 4, -1 / 2, -3 / 4]) {
+        const mid = at(from + sweep / 2);
+        const lines = graphicStrokeSegments({
+          kind: "arc3",
+          start: at(from),
+          mid,
+          end: at(from + sweep),
+          strokeWidthMm: 0.1,
+        });
+        const missedBy = Math.min(
+          ...lines.map(([x1, y1, x2, y2]) => {
+            const [dx, dy] = [x2 - x1, y2 - y1];
+            const t = ((mid.x - x1) * dx + (mid.y - y1) * dy) / (dx * dx + dy * dy);
+            const on = Math.min(1, Math.max(0, t));
+            return Math.hypot(x1 + on * dx - mid.x, y1 + on * dy - mid.y);
+          }),
+        );
+        if (missedBy > 0.02) wrong.push([from, sweep, missedBy]);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
 });

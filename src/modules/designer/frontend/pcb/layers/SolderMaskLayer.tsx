@@ -23,7 +23,7 @@ interface SolderMaskLayerProps {
   side: Side;
   placements: ReadonlyArray<PcbPlacedPart>;
   outline: PcbBoardOutline;
-  /** IPC-7351 mask aperture expansion (mm, per side). Typ 0.075. */
+  /** IPC-7351 mask aperture expansion (mm, per side). */
   expansionMm: number;
   opacity?: number;
   /** Side-flip indicator. Drives renderOrder reversal (spec §5.2). */

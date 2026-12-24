@@ -4,7 +4,6 @@ import {
   area,
   difference,
   offsetRound,
-  removeOnlyFillet,
   splitIslands,
   union,
 } from "./copper-geometry-kernel";
@@ -57,26 +56,6 @@ describe("copper-geometry-kernel", () => {
     const shrunk = offsetRound([rect(0, 0, 10, 10)], -1);
     expect(area(shrunk)).toBeLessThan(100);
     expect(area(shrunk)).toBeGreaterThan(0);
-  });
-
-  test("removeOnlyFillet is anti-extensive (never adds copper)", () => {
-    const sq: PathsD = [rect(0, 0, 10, 10)];
-    const filleted = removeOnlyFillet(sq, 0.5);
-    // A round opening only trims convex corners → area must not exceed input.
-    expect(area(filleted)).toBeLessThanOrEqual(area(sq) + 1e-6);
-    expect(area(filleted)).toBeGreaterThan(area(sq) - 1); // only corners lost
-  });
-
-  test("removeOnlyFillet severs a sub-min-width neck (sliver removal)", () => {
-    // Two blobs bridged by a 0.1 mm-tall neck; opening by r=0.2 cuts it.
-    const dumbbell = union(
-      [rect(-3, 0, 4.2, 5)], // x ∈ [-5.1,-0.9]
-      [rect(3, 0, 4.2, 5)], //  x ∈ [ 0.9, 5.1]
-      [rect(0, 0, 2, 0.1)], //  bridge, overlaps both
-    );
-    expect(splitIslands(dumbbell)).toHaveLength(1); // connected before
-    const opened = removeOnlyFillet(dumbbell, 0.2);
-    expect(splitIslands(opened)).toHaveLength(2); // neck severed
   });
 
   test("fail-closed / empty-input invariants", () => {

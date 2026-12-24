@@ -1,18 +1,10 @@
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { GridControls } from "./GridControls";
 import type { GridEditor } from "../stores/grid-prefs";
 import { StatusBar, StatusSegment } from "@shared/frontend/ui/status-bar";
 import { SeverityDiamond } from "@shared/frontend/ui/severity-diamond";
-import {
-  PCB_LAYER_COLORS,
-  PCB_LAYER_LABELS,
-} from "../../../../shared/frontend/canvas/layers";
-import type { PcbLayerId } from "../../../../sdks";
 import { usePcbCursorStore } from "../pcb/pcb-cursor-store";
 import { useSchematicCursorStore } from "../stores/schematic-cursor-store";
-
-const LAYER_COLORS = PCB_LAYER_COLORS as Record<string, string | undefined>;
-const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 interface DesignerStatusBarProps {
   /** Snap/grid pitch; omit when the editor has no grid snapping in effect. */
@@ -21,31 +13,33 @@ interface DesignerStatusBarProps {
   /** Percent. Left out in views without a canvas. */
   zoom?: number;
   selection: string;
-  drcCount?: number;
+  /**
+   * Findings of the last check. `null` = the check has not run; that is said in
+   * words, because a 0 would read as "checked and clean".
+   */
+  drcCount: number | null;
   /** The worst severity in `drcCount`; it colours the segment. */
   drcSeverity?: "error" | "warning";
-  /** When provided, the DRC segment becomes a button that opens the DRC tab. */
-  onDrcClick?: () => void;
+  /** A check is queued or running. */
+  drcRunning?: boolean;
+  /** Opens the list of findings, where the check is started. */
+  onDrcClick: () => void;
+  /** Unread news of the check panel, next to its segment. */
+  drcNews?: ReactNode;
   /** Parts with no usable footprint (PCB only); chip hidden when 0/absent. */
   unresolvedFootprintCount?: number;
   /** Click handler for the unresolved-footprint chip (select + frame). */
   onUnresolvedFootprintsClick?: () => void;
   /** Label for the violation-count segment — "ERC" on the schematic. */
   drcLabel?: string;
-  /** Native tooltip for the violation-count segment. */
-  drcTitle?: string;
   /** Render the X / Y cursor segments. */
   showCursor?: boolean;
   /** Which editor's cursor store the X / Y readout subscribes to. */
   cursorSource?: "pcb" | "schematic";
-  /** Active copper layer chip (PCB only). */
-  activeLayer?: PcbLayerId | null;
   /** Edits sent but not yet confirmed by the backend. */
   savingCount?: number;
   /** Contextual tool hint; fills the remaining width. */
   hint?: string;
-  /** Board view side chip; omitted when unknown. */
-  viewSide?: "top" | "bottom" | null;
   /** Trailing unit segment. */
   unit?: string;
 }
@@ -103,20 +97,20 @@ export function DesignerStatusBar({
   unresolvedFootprintCount,
   onUnresolvedFootprintsClick,
   drcSeverity = "error",
+  drcRunning = false,
+  drcNews,
   drcLabel = "DRC",
-  drcTitle = "Design rule violations",
   showCursor = false,
   cursorSource = "pcb",
-  activeLayer,
   savingCount = 0,
   hint = "",
-  viewSide,
   unit = "mm",
 }: DesignerStatusBarProps): ReactElement {
-  const layerColor = activeLayer ? LAYER_COLORS[activeLayer] : undefined;
-  const layerLabel = activeLayer
-    ? (LAYER_LABELS[activeLayer] ?? activeLayer)
-    : null;
+  const drcStatus = drcRunning
+    ? `${drcLabel} running…`
+    : drcCount === null
+      ? `${drcLabel} not run`
+      : null;
 
   return (
     <StatusBar>
@@ -140,17 +134,6 @@ export function DesignerStatusBar({
           <span className="text-text-strong">{zoom.toFixed(0)}%</span>
         </StatusSegment>
       )}
-      {activeLayer ? (
-        <StatusSegment>
-          <span
-            aria-hidden="true"
-            className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
-            style={{ backgroundColor: layerColor }}
-          />
-          <span className="font-sans text-text-strong">{layerLabel}</span>
-          <span className="text-text-disabled">{activeLayer}</span>
-        </StatusSegment>
-      ) : null}
       <StatusSegment flex sans className="text-text-tertiary">
         {hint}
       </StatusSegment>
@@ -178,37 +161,35 @@ export function DesignerStatusBar({
           </span>
         </StatusSegment>
       ) : null}
-      {drcCount !== undefined ? (
-        <StatusSegment
-          title={drcTitle}
-          {...(onDrcClick
-            ? { onClick: onDrcClick, "aria-label": `${drcCount} ${drcLabel}` }
-            : {})}
-        >
-          <SeverityDiamond severity={drcCount > 0 ? drcSeverity : "info"} />
-          <span
-            className={
-              drcCount === 0
-                ? undefined
-                : drcSeverity === "error"
-                  ? "font-medium text-status-danger"
-                  : "font-medium text-status-warning"
-            }
-          >
-            {drcCount}
-          </span>
-          <span className="text-text-caps">{drcLabel}</span>
-        </StatusSegment>
-      ) : null}
+      {drcNews}
+      <StatusSegment
+        onClick={onDrcClick}
+        title={`Show the ${drcLabel} results`}
+        aria-label={drcStatus ?? `${drcCount} ${drcLabel}`}
+      >
+        {drcStatus ? (
+          <span>{drcStatus}</span>
+        ) : (
+          <>
+            <SeverityDiamond severity={drcCount ? drcSeverity : "info"} />
+            <span
+              className={
+                !drcCount
+                  ? undefined
+                  : drcSeverity === "error"
+                    ? "font-medium text-status-danger"
+                    : "font-medium text-status-warning"
+              }
+            >
+              {drcCount}
+            </span>
+            <span className="text-text-caps">{drcLabel}</span>
+          </>
+        )}
+      </StatusSegment>
       <StatusSegment sans className="max-w-[240px] truncate">
         {selection}
       </StatusSegment>
-      {viewSide ? (
-        <StatusSegment>
-          <span className="text-text-caps">view</span>
-          <span className="text-text-strong">{viewSide}</span>
-        </StatusSegment>
-      ) : null}
       <StatusSegment>{unit}</StatusSegment>
     </StatusBar>
   );

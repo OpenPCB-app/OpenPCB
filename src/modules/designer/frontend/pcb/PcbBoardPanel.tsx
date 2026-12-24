@@ -1,7 +1,13 @@
 import { Pencil } from "lucide-react";
 import { isUnresolvedFootprintWarning } from "../../../../shared/pcb-geometry/unresolved-footprints";
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import type { PcbBoardOutline, PcbPointMm } from "../../../../sdks";
+import type {
+  PcbBoardOutline,
+  PcbFabricatorId,
+  PcbLayerCount,
+  PcbPointMm,
+} from "../../../../sdks";
+import { FAB_PRESETS } from "../../../../shared/drc/fab-presets";
 import { Button } from "../../../../shared/frontend/ui/button";
 import { PanelSectionHeader } from "../../../../shared/frontend/ui/panel-section-header";
 import {
@@ -9,6 +15,8 @@ import {
   PropertyRow,
 } from "../../../../shared/frontend/ui/property-grid";
 import { SegmentedControl } from "../../../../shared/frontend/ui/segmented-control";
+import { Select } from "../../../../shared/frontend/ui/select";
+import { TidyNamesButton } from "./PcbReferenceTextControls";
 import { roundDimMm } from "./pcb-board-resize";
 import type { usePcbWorkspace } from "./usePcbWorkspace";
 
@@ -24,6 +32,14 @@ const SHAPE_OPTIONS: ReadonlyArray<{ id: ShapeType; label: string }> = [
   { id: "circle", label: "Circle" },
   { id: "oval", label: "Oval" },
 ];
+
+const FABRICATOR_OPTIONS: ReadonlyArray<{ id: PcbFabricatorId; label: string }> = [
+  ...Object.values(FAB_PRESETS).map(({ id, name }) => ({ id, label: name })),
+  { id: "custom", label: "Custom" },
+];
+
+/** What the editor draws and the export writes; an imported board may hold more. */
+const LAYER_COUNTS: readonly PcbLayerCount[] = [2, 4];
 
 /** Common board sizes (mm) offered as one-click presets in edit mode. */
 const SIZE_PRESETS: ReadonlyArray<{ w: number; h: number }> = [
@@ -88,6 +104,40 @@ function DimensionRow(props: {
         inputMode="decimal"
         aria-label={props.label}
         onChange={(event) => props.onChange(event.target.value)}
+        className={INPUT_CLASS}
+      />
+    </PropertyRow>
+  );
+}
+
+/** A stored millimetre value, saved when the field is left or Enter is pressed. */
+function SavedMmRow(props: {
+  label: string;
+  title: string;
+  value: number;
+  disabled: boolean;
+  onSave: (value: number) => void;
+}): ReactElement {
+  return (
+    <PropertyRow label={props.label} title={props.title} mono hint="mm">
+      <input
+        key={props.value}
+        defaultValue={props.value}
+        disabled={props.disabled}
+        inputMode="decimal"
+        aria-label={props.label}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+        onBlur={(event) => {
+          const text = event.target.value.trim();
+          const value = Number(text);
+          if (text === "" || !Number.isFinite(value)) {
+            event.target.value = String(props.value);
+          } else if (value !== props.value) {
+            props.onSave(value);
+          }
+        }}
         className={INPUT_CLASS}
       />
     </PropertyRow>
@@ -448,8 +498,26 @@ export function PcbBoardPanel({
 
           <PanelSectionHeader variant="uppercase" title="Stackup" />
           <PropertyGrid>
-            <PropertyRow label="Copper layers" mono>
-              {board?.layerCount ?? 2}
+            <PropertyRow label="Copper layers">
+              {board ? (
+                <Select
+                  size="sm"
+                  containerClassName="w-full"
+                  aria-label="Copper layers"
+                  disabled={workspace.saving}
+                  value={String(board.layerCount)}
+                  options={[...new Set([...LAYER_COUNTS, board.layerCount])].map(
+                    (count) => ({ id: String(count), label: String(count) }),
+                  )}
+                  onChange={(id) =>
+                    void workspace.updateBoardSettings({
+                      layerCount: Number(id) as PcbLayerCount,
+                    })
+                  }
+                />
+              ) : (
+                "—"
+              )}
             </PropertyRow>
             {/* `boardThicknessMm` is optional; 1.6 mm (FR4) is the documented
                 reader default — the rules dialog seeds the same value. */}
@@ -464,6 +532,48 @@ export function PcbBoardPanel({
               </PropertyRow>
             ) : null}
           </PropertyGrid>
+
+          {board ? (
+            <>
+              <PanelSectionHeader variant="uppercase" title="Fabrication" />
+              <PropertyGrid>
+                <PropertyRow
+                  label="Fabricator"
+                  title="DRC warns where the board is below this fab's limits. Your design rules stay as they are."
+                >
+                  <Select
+                    size="sm"
+                    containerClassName="w-full"
+                    aria-label="Fabricator"
+                    disabled={workspace.saving}
+                    value={board.fabricator}
+                    options={FABRICATOR_OPTIONS}
+                    onChange={(fabricator) =>
+                      void workspace.updateBoardSettings({ fabricator })
+                    }
+                  />
+                </PropertyRow>
+                <SavedMmRow
+                  label="Mask expansion"
+                  title="How far the solder mask opening extends beyond the pad on each side"
+                  value={board.solderMaskExpansionMm}
+                  disabled={workspace.saving}
+                  onSave={(solderMaskExpansionMm) =>
+                    void workspace.updateBoardSettings({ solderMaskExpansionMm })
+                  }
+                />
+                <SavedMmRow
+                  label="Paste expansion"
+                  title="How far the solder paste opening extends beyond the pad on each side. Negative makes it smaller"
+                  value={board.solderPasteExpansionMm}
+                  disabled={workspace.saving}
+                  onSave={(solderPasteExpansionMm) =>
+                    void workspace.updateBoardSettings({ solderPasteExpansionMm })
+                  }
+                />
+              </PropertyGrid>
+            </>
+          ) : null}
 
           <PanelSectionHeader variant="uppercase" title="Design rules" />
           <PropertyGrid>
@@ -504,6 +614,16 @@ export function PcbBoardPanel({
               {Object.keys(workspace.projection?.netNames ?? {}).length}
             </PropertyRow>
           </PropertyGrid>
+
+          {workspace.projection?.placements.length ? (
+            <>
+              <PanelSectionHeader variant="uppercase" title="Part names" />
+              <TidyNamesButton
+                projection={workspace.projection}
+                onEdit={(command) => workspace.runEdit("Names", command)}
+              />
+            </>
+          ) : null}
         </>
       )}
 

@@ -48,7 +48,9 @@ const connector = (over: Partial<PcbPlacedPart> = {}): PcbPlacedPart =>
           rotationDeg: 0,
           layer: "F.Cu",
         })),
-        graphics: [],
+        graphics: [
+          { kind: "rect", layer: "F.Fab", x: -13, y: -1, width: 26, height: 4, fill: "none", strokeWidthMm: 0 },
+        ],
         labels: [],
         bounds: { minX: -13, minY: -1, maxX: 13, maxY: 3 },
         warnings: [],

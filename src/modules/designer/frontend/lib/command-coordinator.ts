@@ -5,7 +5,6 @@ import type {
 } from "../../../../sdks";
 import {
   CommandDeclinedError,
-  CommandRejectedError,
   RevisionCommandQueue,
   RevisionConflictError,
 } from "../../../../shared/frontend/commands/revision-command-queue";
@@ -78,18 +77,9 @@ function withMergeConfirmation(command: DesignerCommand): DesignerCommand {
     : confirmMergeStep(command);
 }
 
-export interface DispatchOptions {
-  /**
-   * The caller tells the user why the server refused. A refusal wrote nothing, so
-   * there is nothing to keep for review and later edits need not wait for one.
-   */
-  refusalShown?: boolean;
-}
-
 export class DesignerCommandCoordinator {
   readonly queue = new RevisionCommandQueue<DesignerAction>();
   readonly scope: string;
-  private historyPending = new Map<string, Promise<void>>();
   private ownRevisions = new Map<string, Set<number>>();
   lastConflictAt: number | null = null;
   /** Asked once per refused merge, while the lane is held. */
@@ -116,17 +106,26 @@ export class DesignerCommandCoordinator {
     this.ownRevisions.set(designId, own.add(revision));
   }
 
+  /**
+   * `workedOutFor`: the one revision the command fits. On any other it is
+   * refused, and nothing is retained, since it would fit no later one either.
+   */
   dispatch(
     designId: string,
     command: DesignerCommand,
-    options: DispatchOptions = {},
+    workedOutFor?: number,
   ): Promise<DesignerDispatchResult> {
     const input: DesignerAction = {
       kind: "command",
       command,
       sessionId: commandSession(command),
     };
-    return this.queue.submit(designId, input, this.sender(designId, options));
+    return this.queue.submit(
+      designId,
+      input,
+      this.sender(designId, workedOutFor),
+      workedOutFor === undefined ? {} : { retainPolicy: "unknown-only" },
+    );
   }
 
   reapply(
@@ -136,7 +135,7 @@ export class DesignerCommandCoordinator {
     return this.queue.reapply(designId, retainedId, this.sender(designId));
   }
 
-  private sender(designId: string, options: DispatchOptions = {}) {
+  private sender(designId: string, workedOutFor?: number) {
     return async (
       action: DesignerAction,
       revision: number | null,
@@ -144,7 +143,9 @@ export class DesignerCommandCoordinator {
     ) => {
       if (action.kind !== "command") throw new Error("Expected design command");
       const baseRevision =
-        revision ?? (await this.api.getSchematicProjection(designId)).revision;
+        workedOutFor ??
+        revision ??
+        (await this.api.getSchematicProjection(designId)).revision;
       const send = (command: DesignerCommand, id: string) =>
         this.api.dispatch(designId, {
           aggregateId: designId,
@@ -164,7 +165,7 @@ export class DesignerCommandCoordinator {
           crypto.randomUUID(),
         );
       }
-      if (!result.ok) this.reject(result, options);
+      if (!result.ok) this.reject(result);
       this.recordOwnRevision(designId, baseRevision, result.revision);
       this.recordActivity(designId, result.revision, "command", result.netIdentity);
       return result;
@@ -199,10 +200,11 @@ export class DesignerCommandCoordinator {
     }
   }
 
-  private reject(
-    result: DesignerDispatchResult & { ok: false },
-    options: DispatchOptions,
-  ): never {
+  /**
+   * The caller tells the user why the server refused. A refusal wrote nothing, so there
+   * is nothing to keep for review and later edits need not wait; a conflict is kept.
+   */
+  private reject(result: DesignerDispatchResult & { ok: false }): never {
     const conflict =
       result.code === "REVISION_CONFLICT" && result.conflict.actual >= 0;
     if (conflict) this.lastConflictAt = Date.now();
@@ -211,23 +213,18 @@ export class DesignerCommandCoordinator {
       : dispatchFailureMessage("Edit", result);
     const error = conflict
       ? new RevisionConflictError(message)
-      : options.refusalShown
-        ? new CommandDeclinedError(message)
-        : new CommandRejectedError(message);
+      : new CommandDeclinedError(message);
     throw Object.assign(error, { dispatchResult: result });
   }
 
+  /** One press is one step, in the order of the presses; a press too many does nothing. */
   history(
     designId: string,
     sessionId: string,
     kind: "undo" | "redo",
     refresh: () => Promise<void>,
   ): Promise<void> {
-    // Repeated activation during the same history operation must not consume another entry.
-    const key = JSON.stringify([designId, sessionId]);
-    const existing = this.historyPending.get(key);
-    if (existing) return existing;
-    const task = this.queue
+    return this.queue
       .submit(designId, { kind, sessionId }, async (_input, revision) => {
         const expectedRevision =
           revision ??
@@ -244,16 +241,13 @@ export class DesignerCommandCoordinator {
               "Design changed before history could be applied. Refresh and review; no history was consumed.",
             );
           }
-          throw new CommandRejectedError(`Nothing to ${kind}`);
+          return { revision: expectedRevision };
         }
         this.recordOwnRevision(designId, expectedRevision, result.revision);
         this.recordActivity(designId, result.revision, kind, result.netIdentity);
         return result;
       })
-      .then(refresh)
-      .finally(() => this.historyPending.delete(key));
-    this.historyPending.set(key, task);
-    return task;
+      .then(refresh);
   }
 }
 

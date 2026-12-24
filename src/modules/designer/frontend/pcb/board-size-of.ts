@@ -5,5 +5,9 @@ export function boardSizeOf(
   command: DesignerCommand,
 ): { widthMm: number; heightMm: number } | null {
   if (command.type === "pcb_set_board_outline") return command.outline;
-  return command.type === "pcb_set_board_settings" ? command : null;
+  if (command.type !== "pcb_set_board_settings") return null;
+  const { widthMm, heightMm } = command;
+  return widthMm !== undefined && heightMm !== undefined
+    ? { widthMm, heightMm }
+    : null;
 }

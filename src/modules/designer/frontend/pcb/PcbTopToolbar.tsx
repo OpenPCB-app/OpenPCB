@@ -1,5 +1,4 @@
 import { formatShortcut } from "@shared/frontend/ui/shortcut";
-import { NetIdentityActivityBadge } from "../net-identity/NetIdentityActivityBadge";
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type { PcbLayerCount, PcbLayerId } from "../../../../sdks";
 import {
@@ -18,11 +17,10 @@ import {
   Network,
   Plus,
   Redo2,
-  Loader2,
-  ShieldCheck,
   Square,
   Type,
   Undo2,
+  Waypoints,
 } from "lucide-react";
 import type { PcbTraceSegmentMode } from "../../../../sdks";
 import {
@@ -32,14 +30,12 @@ import {
   ToolbarSpacer,
 } from "@shared/frontend/ui/toolbar";
 import { SegmentedControl } from "@shared/frontend/ui/segmented-control";
-import { PCB_LAYER_LABELS } from "../../../../shared/frontend/canvas/layers";
+import { layerName } from "./pcb-layer-name";
 import type { RoutePosture } from "./tools/route-tool-state";
 import { VIA_PRESETS, type PcbViaPreset } from "../../backend/pcb/via-presets";
 import { LAYER_PAIR_PRESETS } from "./tools/route-layer";
 import { usePcbViewStore } from "./pcb-view-store";
 import { promptPositiveMm } from "./pcb-prompts";
-
-const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 /** Shared look for the parameter row's dropdown triggers + value chips. */
 const CHIP_CLASS =
@@ -92,15 +88,6 @@ interface PcbTopToolbarProps {
   /** Figma-style alignment guides + magnetic snap (Shift+G). */
   alignmentGuidesVisible: boolean;
   onToggleAlignmentGuides: () => void;
-  /** Whether the right dock's DRC tab is showing. */
-  drcPanelOpen: boolean;
-  onToggleDrcPanel: () => void;
-  /** Findings of the last DRC run; the same number the dock and status bar show. */
-  drcSummary?: { errors: number; warnings: number };
-  /** A batch DRC run is queued or executing — swaps the icon for a spinner. */
-  drcRunning?: boolean;
-  netIdentityScope?: string;
-  netIdentityDesignId?: string | null;
   /** Whether DRC violation markers are drawn on the canvas. */
   drcMarkersVisible: boolean;
   onToggleDrcMarkers: () => void;
@@ -113,6 +100,9 @@ interface PcbTopToolbarProps {
   onExport: () => void;
   routeMode: boolean;
   onToggleRouteMode: () => void;
+  /** Whether the autoroute panel is open. */
+  autorouteOpen: boolean;
+  onToggleAutoroute: () => void;
   boardShapeMode: boolean;
   onToggleBoardShape: () => void;
   commentMode?: boolean;
@@ -662,8 +652,8 @@ function ViewToggleDropdown({
  * Frozen accessible names (`title` === `aria-label`, composed by
  * `ToolbarButton` as `label` or `label (hotkey)`) — E2E locators depend on
  * them verbatim: "Undo", "Redo", "Fit board", "Flip part", "Route (R)",
- * "Board (O)", "Export…", "DRC", "Add", "View". Zoom in / Zoom out moved to the
- * canvas-corner `CanvasZoomCluster` (same accessible names).
+ * "Autoroute", "Board (O)", "Export…", "Add", "View". Zoom in and Zoom out are in the
+ * canvas-corner `CanvasZoomCluster`; DRC opens from the status bar.
  */
 export function PcbTopToolbar({
   selectedPlacementCount,
@@ -672,12 +662,6 @@ export function PcbTopToolbar({
   onToggleRatsnest,
   alignmentGuidesVisible,
   onToggleAlignmentGuides,
-  drcPanelOpen,
-  onToggleDrcPanel,
-  drcSummary,
-  drcRunning = false,
-  netIdentityScope,
-  netIdentityDesignId,
   drcMarkersVisible,
   onToggleDrcMarkers,
   canUndo,
@@ -688,6 +672,8 @@ export function PcbTopToolbar({
   onExport,
   routeMode,
   onToggleRouteMode,
+  autorouteOpen,
+  onToggleAutoroute,
   boardShapeMode,
   onToggleBoardShape,
   commentMode = false,
@@ -703,7 +689,6 @@ export function PcbTopToolbar({
   keepoutMode,
   onToggleKeepoutMode,
 }: PcbTopToolbarProps): ReactElement {
-  const drcIssueCount = drcSummary ? drcSummary.errors + drcSummary.warnings : 0;
   return (
     <Toolbar aria-label="PCB tools" data-canvas-controls>
       <ToolbarButton
@@ -736,11 +721,23 @@ export function PcbTopToolbar({
       <ToolbarButton
         label="Route"
         hotkey="R"
+        title="Route tracks (X, or R with nothing selected)"
         icon={<Cable />}
         active={routeMode}
         pressable
         onClick={onToggleRouteMode}
-      />
+      >
+        Route
+      </ToolbarButton>
+      <ToolbarButton
+        label="Autoroute"
+        icon={<Waypoints />}
+        active={autorouteOpen}
+        pressable
+        onClick={onToggleAutoroute}
+      >
+        Autoroute
+      </ToolbarButton>
       <ToolbarButton
         label="Board"
         hotkey="O"
@@ -777,28 +774,6 @@ export function PcbTopToolbar({
         onClick={onExport}
       >
         Export…
-      </ToolbarButton>
-
-      {/* The DRC dock tab is a UI panel toggle (not a canvas overlay) — it
-          stays a toolbar button; the count flags outstanding violations. */}
-      <ToolbarButton
-        label="DRC"
-        icon={
-          drcRunning ? <Loader2 className="animate-spin" /> : <ShieldCheck />
-        }
-        active={drcPanelOpen}
-        pressable
-        onClick={onToggleDrcPanel}
-      >
-        DRC
-        {drcIssueCount > 0 ? (
-          <span
-            className={`font-mono text-2xs ${drcSummary?.errors ? "text-status-danger" : "text-status-warning"}`}
-          >
-            {drcIssueCount}
-          </span>
-        ) : null}
-        <NetIdentityActivityBadge scope={netIdentityScope} designId={netIdentityDesignId} />
       </ToolbarButton>
 
       <ViewToggleDropdown
@@ -908,16 +883,15 @@ export function PcbRouteParamRow({
 }: PcbRouteParamRowProps): ReactElement {
   return (
     <PcbParamRow tool="Route">
-      <span className={CHIP_CLASS} title={`Routing on ${layer}`}>
+      <span className={CHIP_CLASS} title={layer}>
         <span
           aria-hidden
           className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
           style={{ backgroundColor: layerColor }}
         />
         <span className="font-sans text-text-strong">
-          {LAYER_LABELS[layer] ?? layer}
+          {layerName(layer)}
         </span>
-        <span className="text-text-disabled">{layer}</span>
       </span>
       <WidthDropdown
         activeWidthMm={activeWidthMm}

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type ReactElement } from "react";
+import { useCallback, useMemo, useRef, type ReactElement } from "react";
 import { Trash2 } from "lucide-react";
 import type {
   DesignerSchematicProjection,
@@ -6,9 +6,12 @@ import type {
 } from "../../../../../sdks";
 import { Units } from "../../../../../shared/frontend/canvas/coords";
 import type { DesignerWorkspaceActions } from "../../hooks/useDesignerWorkspace";
+import { useFieldDraft } from "../../hooks/use-field-draft";
+import { renameNetCommands } from "../../lib/net-name";
 import { Button } from "@shared/frontend/ui/button";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
+import { INPUT_CLASS } from "./input-class";
 
 interface WireInspectorPanelProps {
   wire: DesignerWire;
@@ -27,6 +30,40 @@ export function WireInspectorPanel({
     () => projection.nets.find((net) => net.wireIds.includes(wire.id)) ?? null,
     [projection.nets, wire.id],
   );
+
+  const autoNamed = memberNet?.autoNamed ?? false;
+  const storedName = memberNet && !autoNamed ? memberNet.name : "";
+  const [nameDraft, setNameDraft, typeName] = useFieldDraft(
+    storedName,
+    wire.id,
+  );
+  const grounded =
+    memberNet !== null &&
+    renameNetCommands(projection, memberNet, wire, storedName) === null;
+  const cancelled = useRef(false);
+
+  const commitName = async (): Promise<void> => {
+    const name = cancelled.current ? "" : nameDraft.trim();
+    cancelled.current = false;
+    if (!memberNet || !name || name === storedName) {
+      setNameDraft(storedName);
+      return;
+    }
+    setNameDraft(name);
+    const commands = renameNetCommands(projection, memberNet, wire, name);
+    if (!commands) return;
+    try {
+      const result = await dispatchCommand(
+        commands.length === 1
+          ? commands[0]!
+          : { type: "batch_commands", commands },
+      );
+      if (!result.ok) setNameDraft(storedName);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Failed to name the net");
+      setNameDraft(storedName);
+    }
+  };
 
   const lengthMm = useMemo(() => {
     let total = 0;
@@ -57,9 +94,36 @@ export function WireInspectorPanel({
     <div className="flex flex-col">
       <PanelSectionHeader variant="uppercase" title="Connection" />
       <PropertyGrid>
-        <PropertyRow label="Net" mono title={memberNet?.name ?? "Unassigned"}>
-          {memberNet?.name ?? "Unassigned"}
-        </PropertyRow>
+        {memberNet && !grounded ? (
+          <PropertyRow label="Net" className="h-[26px]">
+            <input
+              value={nameDraft}
+              placeholder={memberNet.name}
+              onChange={(event) => typeName(event.target.value)}
+              onBlur={() => void commitName()}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== "Escape") return;
+                cancelled.current = event.key === "Escape";
+                event.currentTarget.blur();
+              }}
+              aria-label="Net name"
+              title="Name this net. Every label with the present name changes too."
+              className={INPUT_CLASS}
+            />
+          </PropertyRow>
+        ) : (
+          <PropertyRow
+            label="Net"
+            mono
+            title={
+              grounded
+                ? "A ground port names this net. It cannot be renamed."
+                : undefined
+            }
+          >
+            {memberNet?.name ?? "Unassigned"}
+          </PropertyRow>
+        )}
         <PropertyRow label="Length" mono hint="mm">
           {lengthMm.toFixed(2)}
         </PropertyRow>

@@ -21,7 +21,6 @@ import {
   NetMergeDeclinedError,
   SCHEMATIC_SESSION,
   type DesignerAction,
-  type DispatchOptions,
   type NetMergeRefusal,
 } from "../lib/command-coordinator";
 import { joinedNetMessages } from "../lib/joined-nets";
@@ -102,9 +101,10 @@ export interface DesignerWorkspaceActions {
   setSelectedLabelId(labelId: string | null): void;
   setSelectedWireId(wireId: string | null): void;
   setWireSourcePinId(pinId: string | null): void;
+  /** `workedOutFor`: see `DesignerCommandCoordinator.dispatch`. */
   dispatchCommand(
     command: DesignerCommand,
-    options?: DispatchOptions,
+    workedOutFor?: number,
   ): Promise<DesignerDispatchResult>;
   /** One atomic command, one revision and one undo entry. */
   dispatchCommandsBatch(commands: DesignerCommand[]): Promise<void>;
@@ -607,7 +607,7 @@ export function useDesignerWorkspace(params: {
   }, []);
 
   const dispatchCommand = useCallback(
-    async (command: DesignerCommand, options?: DispatchOptions) => {
+    async (command: DesignerCommand, workedOutFor?: number) => {
       // This callback belongs to the rendered document; delayed consumers cannot retarget it.
       const designId =
         selectedDesignId ??
@@ -615,11 +615,13 @@ export function useDesignerWorkspace(params: {
           ? await ensureDesignForPlacement()
           : null);
       if (!designId) throw new Error("No design selected");
+      // The view saves itself; any other command is the user's next step.
+      if (command.type !== "pcb_set_view_state") setError(null);
       pendingCommandsRef.current += 1;
       try {
         let result: DesignerDispatchResult;
         try {
-          result = await coordinator.dispatch(designId, command, options);
+          result = await coordinator.dispatch(designId, command, workedOutFor);
         } catch (error) {
           // Declined merge: not a failure; report the refusal, nothing changed.
           if (error instanceof NetMergeDeclinedError) return error.refusal;
@@ -673,6 +675,7 @@ export function useDesignerWorkspace(params: {
           command.type === "pcb_set_view_state" ||
           command.type === "pcb_apply_autolayout_candidate" ||
           command.type === "refresh_part_footprint" ||
+          command.type === "replace_part" ||
           command.type === "pcb_rebind_net_references"
         )
           throw new Error("This action cannot be included in an atomic batch");
@@ -685,6 +688,7 @@ export function useDesignerWorkspace(params: {
 
   const runHistory = useCallback(
     async (designId: string, sessionId: string, kind: "undo" | "redo") => {
+      setError(null);
       await coordinator.history(designId, sessionId, kind, async () => {
         await refreshProjectionForDesign(designId);
         await refreshHistoryForDesign(designId);
@@ -918,14 +922,8 @@ export function useDesignerWorkspace(params: {
       dragPlacementLoading,
       dragPlacementDetail,
       dragGhostNm,
-      canUndo:
-        canUndo &&
-        !!selectedDesignId &&
-        coordinator.queue.snapshot(selectedDesignId).pending === 0,
-      canRedo:
-        canRedo &&
-        !!selectedDesignId &&
-        coordinator.queue.snapshot(selectedDesignId).pending === 0,
+      canUndo: canUndo && !!selectedDesignId,
+      canRedo: canRedo && !!selectedDesignId,
       undoDepth,
       redoDepth,
     },

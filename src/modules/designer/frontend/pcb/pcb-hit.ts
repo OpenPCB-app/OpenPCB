@@ -9,6 +9,7 @@ import type {
   PcbTrace,
   PcbVia,
   PcbZone,
+  RatsnestSegment,
 } from "../../../../sdks";
 import { placementMirrorX } from "../../../../sdks/designer/pcb-helpers";
 import { flipLayerSide } from "../../../../shared/frontend/canvas/scene/layer-side";
@@ -214,6 +215,27 @@ export function hitTraceOnLayers(
     if (hit) return hit;
   }
   return null;
+}
+
+/** The nearest airwire within `toleranceMm` of the cursor. */
+export function hitAirwire(
+  ratsnest: readonly RatsnestSegment[],
+  cursorMm: PcbPointMm,
+  toleranceMm: number,
+): RatsnestSegment | null {
+  let best: RatsnestSegment | null = null;
+  let bestMm = toleranceMm;
+  for (const airwire of ratsnest) {
+    const { distance } = projectPointToSegment(
+      cursorMm,
+      airwire.fromMm,
+      airwire.toMm,
+    );
+    if (distance > bestMm) continue;
+    best = airwire;
+    bestMm = distance;
+  }
+  return best;
 }
 
 /** Hit-test free standalone holes. Uses drill radius + small padding. */

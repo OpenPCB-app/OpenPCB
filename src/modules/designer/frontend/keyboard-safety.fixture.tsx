@@ -100,6 +100,9 @@ export function KeyboardSafetyFixture() {
               moduleId="designer"
               designId="keyboard-fixture"
               dispatchCommand={dispatch}
+              settled={async () => {}}
+              selectedPartIds={new Set()}
+              onSelectedPartsChange={() => {}}
               selectionRequest={request}
               onHintChange={setHint}
             />
@@ -107,7 +110,7 @@ export function KeyboardSafetyFixture() {
             <SchematicCanvas
               projection={schematic}
               onZoomChange={setSchematicZoom}
-              selectedPartId={null}
+              selectedPartIds={new Set()}
               selectedPinId={null}
               selectedLabelId={null}
               wireSourcePinId={null}

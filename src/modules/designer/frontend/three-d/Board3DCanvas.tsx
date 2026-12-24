@@ -42,12 +42,14 @@ import { DEFAULT_BOARD_THICKNESS_MM } from "./primitives/geometry-utils";
 import { SOLDERMASK_GREEN, solderMaskOverCopper } from "./primitives/materials";
 import { ModelCacheProvider } from "./ModelCacheProvider";
 import { createPortal } from "react-dom";
+import { TriangleAlert } from "lucide-react";
+import { EmptyState } from "@shared/frontend/ui/empty-state";
+import { Spinner } from "@shared/frontend/ui/spinner";
 import {
   Board3DControls,
-  Board3DSceneOverlay,
   type CameraPreset,
   type DisplayToggles,
-} from "./Board3DOverlay";
+} from "./Board3DControls";
 
 const PRESET_POSITIONS: Record<CameraPreset, [number, number, number]> = {
   persp: [0, 30, 70],
@@ -211,24 +213,13 @@ interface Board3DCanvasProps {
   controlsTarget?: HTMLElement | null;
 }
 
-const THREE_D_THEME = {
-  canvasBackground: "bg-slate-950",
-  shellBorder: "border-slate-800",
-  panelBackground: "bg-slate-900/85",
-  mutedText: "text-slate-400",
-  bodyText: "text-slate-200",
-  accentBorder: "border-violet-500/60",
-  errorBackground: "bg-red-950/70",
-  errorText: "text-red-200",
-} as const;
-
 const THREE_D_SCENE_COLORS = {
   background: "#131313",
   gridMajor: "rgb(71, 85, 105)",
   gridMinor: "rgb(30, 41, 59)",
 } as const;
 
-// Soldermask tint per board-color preset (see Board3DOverlay BOARD_COLORS).
+// Soldermask tint per board-color preset (see Board3DControls BOARD_COLORS).
 const SOLDERMASK_COLOR_BY_ID: Record<string, string> = {
   green: "#1e6e4e",
   black: "#15171a",
@@ -278,40 +269,21 @@ function Board3DStatePanel({
   message: string;
   variant?: "default" | "loading" | "error";
 }): ReactElement {
-  const isError = variant === "error";
   return (
-    <div
-      className={`flex h-full items-center justify-center px-4 text-center ${
-        isError ? THREE_D_THEME.errorBackground : THREE_D_THEME.canvasBackground
-      }`}
-    >
-      <div
-        className={`max-w-sm rounded-lg border px-4 py-3 ${
-          isError
-            ? "border-red-800/80 bg-red-950/60"
-            : `${THREE_D_THEME.shellBorder} ${THREE_D_THEME.panelBackground}`
-        }`}
-      >
-        <div className="flex items-center justify-center gap-2">
-          {variant === "loading" ? (
-            <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-700 border-t-violet-400" />
-          ) : null}
-          <h3
-            className={`text-sm font-semibold ${
-              isError ? THREE_D_THEME.errorText : THREE_D_THEME.bodyText
-            }`}
-          >
-            {title}
-          </h3>
-        </div>
-        <p
-          className={`mt-2 text-xs ${
-            isError ? THREE_D_THEME.errorText : THREE_D_THEME.mutedText
-          }`}
-        >
-          {message}
-        </p>
-      </div>
+    <div className="flex h-full items-center justify-center bg-surface-canvas-well">
+      <EmptyState
+        well
+        titleAs="h3"
+        icon={
+          variant === "error" ? (
+            <TriangleAlert className="text-status-danger" />
+          ) : variant === "loading" ? (
+            <Spinner size="lg" />
+          ) : undefined
+        }
+        title={title}
+        description={message}
+      />
     </div>
   );
 }
@@ -631,7 +603,6 @@ export function Board3DCanvas({
     components: true,
     silkscreen: true,
     labels: true,
-    heatmap: false,
     grid: true,
   });
   const [boardColor, setBoardColor] = useState("green");
@@ -756,7 +727,7 @@ export function Board3DCanvas({
   return (
     <div
       data-testid="designer-3d-canvas"
-      className={`relative h-full w-full overflow-hidden ${THREE_D_THEME.canvasBackground}`}
+      className="relative h-full w-full overflow-hidden bg-surface-canvas-well"
     >
       <Canvas
         frameloop="demand"
@@ -820,26 +791,18 @@ export function Board3DCanvas({
               onScene={setScene}
               transparency={transparency}
               onTransparency={setTransparency}
+              onSnapshot={handleSnapshot}
+              board={{
+                widthMm: activeProjection.board.outline.widthMm,
+                heightMm: activeProjection.board.outline.heightMm,
+                layerCount: activeProjection.board.layerCount,
+                thicknessMm: DEFAULT_BOARD_THICKNESS_MM,
+                parts: activeProjection.placements.length,
+              }}
             />,
             controlsTarget,
           )
         : null}
-
-      <Board3DSceneOverlay
-        cameraPreset={cameraPreset}
-        scene={scene}
-        display={display}
-        onSnapshot={handleSnapshot}
-        board={{
-          widthMm: activeProjection.board.outline.widthMm,
-          heightMm: activeProjection.board.outline.heightMm,
-          layerCount: activeProjection.board.layerCount,
-          thicknessMm: DEFAULT_BOARD_THICKNESS_MM,
-          parts: activeProjection.placements.length,
-          traces: activeProjection.traces.length,
-          vias: activeProjection.vias.length,
-        }}
-      />
 
       {hasRenderableBoardContent(activeProjection) ? (
         <div
@@ -851,10 +814,8 @@ export function Board3DCanvas({
 
       {!hasRenderableBoardContent(activeProjection) ? (
         <div className="pointer-events-none absolute inset-x-0 top-4 flex justify-center px-4">
-          <div
-            className={`rounded-lg border px-3 py-2 text-xs ${THREE_D_THEME.accentBorder} ${THREE_D_THEME.panelBackground} ${THREE_D_THEME.mutedText}`}
-          >
-            Add PCB placements, traces, or vias to populate the 3D board.
+          <div className="rounded-float border border-border bg-surface-raised px-3 py-2 text-xs text-text-secondary">
+            Place parts on the PCB to see them here.
           </div>
         </div>
       ) : null}

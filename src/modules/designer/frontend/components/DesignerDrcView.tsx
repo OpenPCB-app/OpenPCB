@@ -17,6 +17,7 @@ import type {
   DrcViolation,
 } from "../../../../sdks";
 import { createDesignerApi } from "../api";
+import { layerName } from "../pcb/pcb-layer-name";
 import { isDrcRunActive, useDrcStore } from "../pcb/drc/drc-store";
 import { useDrcRun } from "../pcb/drc/use-drc-run";
 import {
@@ -205,7 +206,11 @@ export function DesignerDrcView({
       busy ||
       error !== null,
   });
-  const notice = validationReportNotice("DRC", reportState);
+  const notice = validationReportNotice(
+    "DRC",
+    reportState,
+    report?.revision === revision ? report?.staleReason : "revision",
+  );
 
   const onRun = (): void => {
     if (!designId) return;
@@ -273,8 +278,8 @@ export function DesignerDrcView({
           </span>
         </button>
         {v.layer ? (
-          <span className="mt-0.5 shrink-0 font-mono text-2xs text-text-disabled">
-            {v.layer}
+          <span className="mt-0.5 shrink-0 text-2xs text-text-disabled">
+            {layerName(v.layer)}
           </span>
         ) : null}
         {!NON_OVERRIDABLE.has(v.code) ? (

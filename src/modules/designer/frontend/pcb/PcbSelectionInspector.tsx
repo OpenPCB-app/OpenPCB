@@ -21,15 +21,12 @@ import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { Button } from "@shared/frontend/ui/button";
 import { overlayTextReadsBackwards } from "@shared/rendering/pcb/artwork/overlay-text";
-import {
-  PCB_LAYER_COLORS,
-  PCB_LAYER_LABELS,
-} from "../../../../shared/frontend/canvas/layers";
+import { PCB_LAYER_COLORS } from "../../../../shared/frontend/canvas/layers";
+import { layerName } from "./pcb-layer-name";
 import { netRefForPick } from "./tools/area-tool-options";
 import { routeLengthMm } from "./tools/route-hud-model";
 
 const LAYER_COLORS = PCB_LAYER_COLORS as Record<string, string | undefined>;
-const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 type PcbOverlayLayer =
   | "F.SilkS"
@@ -146,40 +143,67 @@ function DeleteRow({
 
 export function LayerValue({ layer }: { layer: string }): ReactElement {
   const color = LAYER_COLORS[layer];
-  const label = LAYER_LABELS[layer];
   return (
-    <span className="flex items-center gap-1.5">
+    <span className="flex items-center gap-1.5" title={layer}>
       <span
         aria-hidden
         className="inline-block h-2 w-2 shrink-0 ring-1 ring-black/40"
         style={{ backgroundColor: color }}
       />
-      <span className="truncate font-sans">{label ?? layer}</span>
-      <span className="shrink-0 font-mono text-text-disabled">{layer}</span>
+      <span className="truncate font-sans">{layerName(layer)}</span>
     </span>
   );
 }
 
-/** Net, layer, width and length of one trace; the width can be changed. */
+type NetList = ReadonlyArray<{ id: string; name: string }>;
+
+/** The net of one or several traces and vias. */
+export function CopperNetRow({
+  items,
+  nets,
+  onChange,
+}: {
+  items: ReadonlyArray<Pick<PcbTrace, "netId" | "netName">>;
+  nets: NetList;
+  onChange: (netId: string | null) => Promise<unknown>;
+}): ReactElement {
+  const [first] = items;
+  return (
+    <PropertyRow label="Net">
+      <NetSelect
+        value={{ netId: first?.netId ?? null, netName: first?.netName ?? null }}
+        mixed={items.some((item) => item.netId !== first?.netId)}
+        nets={nets}
+        onChange={({ netId }) => void onChange(netId)}
+      />
+    </PropertyRow>
+  );
+}
+
+/** Net, layer, width and length of one trace; net and width can be changed. */
 export function TracePanel({
   trace,
-  netName,
+  nets,
   onUpdate,
   onDelete,
 }: {
   trace: PcbTrace;
-  /** null = copper without a net. */
-  netName: string | null;
-  onUpdate: (patch: { widthMm: number }) => Promise<unknown>;
+  nets: NetList;
+  onUpdate: (patch: {
+    widthMm?: number;
+    netId?: string | null;
+  }) => Promise<unknown>;
   onDelete: () => Promise<void>;
 }): ReactElement {
   return (
     <div className="flex flex-col">
       <PanelSectionHeader variant="uppercase" title="Trace" />
       <PropertyGrid>
-        <PropertyRow label="Net" mono>
-          {netName ?? "No net"}
-        </PropertyRow>
+        <CopperNetRow
+          items={[trace]}
+          nets={nets}
+          onChange={(netId) => onUpdate({ netId })}
+        />
         <PropertyRow label="Layer">
           <LayerValue layer={trace.layer} />
         </PropertyRow>
@@ -199,19 +223,19 @@ export function TracePanel({
   );
 }
 
-/** Net, layers and size of one via; both diameters can be changed. */
+/** Net, layers and size of one via; net and both diameters can be changed. */
 export function ViaPanel({
   via,
-  netName,
+  nets,
   onUpdate,
   onDelete,
 }: {
   via: PcbVia;
-  /** null = copper without a net. */
-  netName: string | null;
+  nets: NetList;
   onUpdate: (patch: {
     diameterMm?: number;
     drillMm?: number;
+    netId?: string | null;
   }) => Promise<unknown>;
   onDelete: () => Promise<void>;
 }): ReactElement {
@@ -219,9 +243,11 @@ export function ViaPanel({
     <div className="flex flex-col">
       <PanelSectionHeader variant="uppercase" title="Via" />
       <PropertyGrid>
-        <PropertyRow label="Net" mono>
-          {netName ?? "No net"}
-        </PropertyRow>
+        <CopperNetRow
+          items={[via]}
+          nets={nets}
+          onChange={(netId) => onUpdate({ netId })}
+        />
         <PropertyRow label="Layers" mono>
           {via.fromLayer} – {via.toLayer}
         </PropertyRow>
@@ -369,7 +395,7 @@ export function FreePadPanel({
             {[...new Set([...copperLayersForCount(layerCount), pad.layer])].map(
               (l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {layerName(l)}
                 </option>
               ),
             )}
@@ -391,10 +417,7 @@ export function FreePadPanel({
   );
 }
 
-const OVERLAY_TEXT_LAYERS: Array<{ value: PcbOverlayLayer; label: string }> = [
-  { value: "F.SilkS", label: "Top Overlay (F.SilkS)" },
-  { value: "B.SilkS", label: "Bottom Overlay (B.SilkS)" },
-];
+const OVERLAY_TEXT_LAYERS: readonly PcbOverlayLayer[] = ["F.SilkS", "B.SilkS"];
 
 export function OverlayTextPanel({
   text,
@@ -455,8 +478,8 @@ export function OverlayTextPanel({
             className={FIELD_CLASS}
           >
             {OVERLAY_TEXT_LAYERS.map((l) => (
-              <option key={l.value} value={l.value}>
-                {l.label}
+              <option key={l} value={l}>
+                {layerName(l)}
               </option>
             ))}
           </select>
@@ -484,6 +507,9 @@ export function OverlayTextPanel({
   );
 }
 
+/** The selector value of items that are on different nets. */
+const SEVERAL_NETS = "several-nets";
+
 /**
  * Stored IDs stay authoritative across renames. An inactive ID is shown for
  * explicit repair; only ID-less legacy hints may match a display name.
@@ -492,25 +518,31 @@ export function NetSelect({
   value,
   nets,
   onChange,
+  mixed = false,
   disabled = false,
   ariaLabel = "Net",
 }: {
   value: PcbZoneNetRef;
-  nets: ReadonlyArray<{ id: string; name: string }>;
+  nets: NetList;
   onChange: (next: PcbZoneNetRef) => void;
+  /** Several items on different nets; `value` is then not shown. */
+  mixed?: boolean;
   disabled?: boolean;
   ariaLabel?: string;
 }): ReactElement {
   const missingId =
-    value.netId !== null && !nets.some((n) => n.id === value.netId)
+    !mixed &&
+    value.netId !== null &&
+    !nets.some((n) => n.id === value.netId)
       ? value.netId
       : null;
   const nameKey = value.netName?.trim().toUpperCase() ?? null;
-  const pick =
-    value.netId ??
-    (nameKey !== null
-      ? (nets.find((n) => n.name.trim().toUpperCase() === nameKey)?.id ?? "")
-      : "");
+  const pick = mixed
+    ? SEVERAL_NETS
+    : (value.netId ??
+      (nameKey !== null
+        ? (nets.find((n) => n.name.trim().toUpperCase() === nameKey)?.id ?? "")
+        : ""));
   return (
     <select
       value={pick}
@@ -519,6 +551,11 @@ export function NetSelect({
       onChange={(e) => onChange(netRefForPick(nets, e.target.value))}
       className={FIELD_CLASS}
     >
+      {mixed ? (
+        <option value={SEVERAL_NETS} disabled>
+          Several nets
+        </option>
+      ) : null}
       <option value="">No net</option>
       {missingId !== null ? (
         <option value={missingId} disabled>
@@ -749,7 +786,7 @@ export function ZonePanel({
           >
             {stackup.map((l) => (
               <option key={l} value={l}>
-                {l}
+                {layerName(l)}
               </option>
             ))}
           </select>
@@ -1007,7 +1044,7 @@ export function KeepoutPanel({
               >
                 <input
                   type="checkbox"
-                  aria-label={`Layer ${l}`}
+                  aria-label={`Layer ${layerName(l)}`}
                   checked={keepout.layers.includes(l)}
                   disabled={locked}
                   onChange={(e) => {
@@ -1022,7 +1059,7 @@ export function KeepoutPanel({
                   }}
                   className="cursor-pointer accent-[var(--selection)]"
                 />
-                {l}
+                {layerName(l)}
               </label>
             ))}
           </span>

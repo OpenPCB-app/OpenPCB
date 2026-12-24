@@ -394,6 +394,9 @@ export function PcbLayersPanel({
           const isRouting = routingLayer !== null && node.id === routingLayer;
           const isVisible = visibleSet.has(node.id);
           const color = PCB_LAYER_COLORS[node.id];
+          // The file-format id (Gerber, KiCad) is only in the tooltip.
+          const nodeName =
+            node.label === node.id ? node.label : `${node.label} (${node.id})`;
           const isChild =
             TOP_CHILDREN.includes(node.id) || BOTTOM_CHILDREN.includes(node.id);
           const copperLayer = isCopperLayer(node.id) ? node.id : null;
@@ -442,9 +445,9 @@ export function PcbLayersPanel({
                   title={`${
                     node.activatable
                       ? isActive
-                        ? `${node.label} is the active layer`
-                        : `Work on ${node.label}`
-                      : node.label
+                        ? `${nodeName} is the active layer`
+                        : `Work on ${nodeName}`
+                      : nodeName
                   }${
                     onToggleSoloLayer ? " · Alt+click to show only this" : ""
                   }`}
@@ -464,9 +467,6 @@ export function PcbLayersPanel({
                     }`}
                   >
                     {node.label}
-                  </span>
-                  <span className="shrink-0 font-mono text-2xs text-text-disabled">
-                    {node.id}
                   </span>
                   {isRouting ? (
                     <span className="ml-auto shrink-0 rounded-control bg-status-success-soft px-1 text-2xs font-medium uppercase tracking-[.04em] text-status-success">

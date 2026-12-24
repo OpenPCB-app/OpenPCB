@@ -103,7 +103,6 @@ interface DrcStoreActions {
   markCentered(seq: number): void;
   /** Open/close the in-PCB-tab DRC dock. */
   setPanelOpen(open: boolean): void;
-  togglePanel(): void;
   /** Show/hide DRC violation markers on the canvas. */
   setMarkersVisible(visible: boolean): void;
   toggleMarkersVisible(): void;
@@ -248,10 +247,6 @@ export const useDrcStore = create<DrcStoreState & DrcStoreActions>(
 
     setPanelOpen(open) {
       set({ panelOpen: open });
-    },
-
-    togglePanel() {
-      set((s) => ({ panelOpen: !s.panelOpen }));
     },
 
     setMarkersVisible(visible) {

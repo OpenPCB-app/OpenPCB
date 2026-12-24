@@ -126,13 +126,18 @@ const power: PcbNetClass = {
 };
 
 /** Opens the dialog on one class and returns helpers to type and save. */
-async function openOn(netClass: PcbNetClass, electrical?: PcbBoardSettings["designRules"]["electrical"]) {
+async function openOn(
+  netClass: PcbNetClass,
+  electrical?: PcbBoardSettings["designRules"]["electrical"],
+  fabricator: PcbBoardSettings["fabricator"] = "custom",
+) {
   await act(async () =>
     root.render(
       <PcbDesignRulesDialog
         open
         board={{
           ...board,
+          fabricator,
           designRules: { ...board.designRules, ...(electrical ? { electrical } : {}) },
           netClasses: [netClass],
         }}
@@ -198,10 +203,16 @@ test.each([
   expect(host.querySelector('[role="alert"]')?.textContent).toBe(message);
 });
 
+test("the inner weight left empty shows what the fabricator builds", async () => {
+  const { field } = await openOn(power, { copperWeightOz: 2 }, "jlcpcb_4l");
+  expect(field("inner").placeholder).toBe("0.5");
+});
+
 test("copper weights are saved beside the other electrical rules", async () => {
   const { field, type, save } = await openOn(power, { tempRiseC: 20, copperWeightOz: 2 });
   expect(field("outer").value).toBe("2");
-  expect(field("inner").placeholder).toBe("2");
+  // The outer weight says nothing about the inner layers.
+  expect(field("inner").placeholder).toBe("1");
   await type("outer", "");
   await type("inner", "0.5");
   expect((await save()).designRules.electrical).toEqual({

@@ -95,7 +95,7 @@ function refClass(row: BomLine): string {
 /** Severity is derived from component class (no JLCPCB data yet — Phase 2). */
 function severityOf(row: BomLine): Severity {
   if (row.dnp) return "dnp";
-  if (row.warnings.length === 0) return "sourced";
+  if (hasPartNumber(row)) return "sourced";
   const cls = refClass(row);
   if (CRITICAL_PREFIXES.includes(cls)) return "critical";
   if (["R", "C", "L", "D"].includes(cls)) return "suggested";
