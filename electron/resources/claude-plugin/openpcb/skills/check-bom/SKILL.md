@@ -19,6 +19,7 @@ have to check it.
 Files are saved by the user, not by you:
 
 - **The BOM:** with **Export** in the BOM view of the design.
-- **Gerbers, drills and placement:** with **Export manufacturing files** in the PCB editor. Before you send the user there, call
-  `designer_export_manufacturing` for the list of files and the warnings of the export, and `designer_run_drc`, because DRC
-  errors hold up the download. If the export is reported as unavailable, it is unavailable in the PCB editor too: say so.
+- **Gerbers, drills and placement:** with **Export…** in the toolbar of the PCB editor, then **Download ZIP**. Before you send
+  the user there, call `designer_run_drc`, because DRC errors hold up the download, and then `designer_export_manufacturing`
+  for the list of files, the warnings of the export and the state of the DRC. If the export is reported as unavailable, it is
+  unavailable in the PCB editor too: say so.

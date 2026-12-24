@@ -11,9 +11,8 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import path from "node:path";
 import type { ClaudeCodeSkills } from "../../../src/core/contracts/app/mcp-setup.js";
 import type { Claude, RunResult } from "./claude-code-cli.js";
+import { MARKETPLACE, PLUGIN } from "./mcp-launcher-content.js";
 
-export const MARKETPLACE = "openpcb-desktop";
-export const PLUGIN = `openpcb@${MARKETPLACE}`;
 
 type Run = (claude: Claude, args: string[]) => Promise<RunResult>;
 

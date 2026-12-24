@@ -52,7 +52,7 @@ export function prepareMcpSetup(appDataDir: string): void {
 export function mcpSetupConfig(backendUrl: string | null): McpSetupConfig {
   const server = launcher?.server ?? null;
   return {
-    snippets: server ? mcpSnippets(launcherPlatform(process.platform), server) : [],
+    snippets: server ? mcpSnippets(launcherPlatform(process.platform), server, skillsDir) : [],
     canConnect: server !== null,
     notice: launcher
       ? locationNotice(launcher.location)

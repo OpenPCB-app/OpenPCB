@@ -4,8 +4,14 @@ import type {
   AiToolResult,
 } from "agentkit/contracts";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
-import { MODULE_SDK_TOKENS, type DesignerSDK, type DrcReport } from "../../../../sdks";
-import { uncheckedElectrical } from "../../../../shared/drc/unchecked-electrical";
+import {
+  MODULE_SDK_TOKENS,
+  type DesignerSDK,
+} from "../../../../sdks";
+import { boardStateTool, drcTool } from "./board/board-read";
+import { bomSummary } from "./board/bom-summary";
+import { ercTool } from "./board/erc-tool";
+import { drcStateText, exportRefusalMessage } from "./board/export-tool";
 
 /**
  * Read tools that exist for MCP clients only.
@@ -31,12 +37,6 @@ const NO_DESIGNER: Omit<AiToolResult<null>, "limits"> = {
 
 function designerOf(ctx: CoreBackendModuleContext): DesignerSDK | undefined {
   return ctx.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER) ?? undefined;
-}
-
-function exportRefusalMessage(error: unknown): string | null {
-  if (!(error instanceof Error)) return null;
-  const status = (error as Error & { status?: unknown }).status;
-  return status === 422 ? error.message : null;
 }
 
 function missingDesign(designId: string | undefined): string {
@@ -101,181 +101,6 @@ function makeListDesignsTool(ctx: CoreBackendModuleContext): AiTool {
   };
 }
 
-function makeGetPcbStateTool(ctx: CoreBackendModuleContext): AiTool {
-  return {
-    definition: {
-      name: "designer_get_pcb_state",
-      version: "1",
-      effect: "read",
-      capability: "designer.read.pcb",
-      description:
-        "Summary of the PCB side of a design: board size/outline/layers, counts of placements, traces, vias and zones, unrouted ratsnest count, and the active net classes. Returns counts and settings, not full geometry — use designer_run_drc for violations.",
-      inputSchema: DESIGN_INPUT_SCHEMA,
-    },
-    async execute(execCtx, input): Promise<AiToolResult<unknown>> {
-      const { designId } = (input ?? {}) as DesignInput;
-      const designer = designerOf(ctx);
-      if (!designer) return { ...NO_DESIGNER, limits: execCtx.limits };
-      const pcb = designId ? await designer.getPcbProjection(designId) : null;
-      if (!pcb) {
-        return {
-          ok: false,
-          data: null,
-          sources: [],
-          warnings: [missingDesign(designId)],
-          truncated: false,
-          limits: execCtx.limits,
-        };
-      }
-      const board = pcb.board;
-      const state = {
-        designId: pcb.designId,
-        revision: pcb.revision,
-        board: {
-          // Every outline variant caches a bounding box, so this is the board
-          // footprint regardless of shape (see PcbBoardOutline).
-          widthMm: board.outline.widthMm,
-          heightMm: board.outline.heightMm,
-          outlineKind: board.outline.kind,
-          layerCount: board.layerCount,
-          activeLayer: board.activeLayer,
-          visibleLayers: board.visibleLayers,
-          boardThicknessMm: board.boardThicknessMm ?? 1.6,
-          fabricator: board.fabricator,
-        },
-        counts: {
-          placements: pcb.placements.length,
-          traces: pcb.traces.length,
-          vias: pcb.vias.length,
-          zones: pcb.zones.length,
-          keepouts: pcb.keepouts.length,
-          freeHoles: pcb.freeHoles.length,
-          freePads: pcb.freePads.length,
-          unroutedConnections: pcb.ratsnest.length,
-        },
-        netClasses: board.netClasses?.map((nc) => ({
-          id: nc.id,
-          name: nc.name,
-        })),
-        warnings: pcb.warnings,
-      };
-      return {
-        ok: true,
-        data: state,
-        modelData: state,
-        summary: `PCB rev ${pcb.revision}: ${state.counts.placements} placements, ${state.counts.traces} traces, ${state.counts.unroutedConnections} unrouted.`,
-        sources: [],
-        warnings: pcb.warnings,
-        truncated: false,
-        limits: execCtx.limits,
-      };
-    },
-  };
-}
-
-const SEVERITY_ORDER = ["error", "warning", "info"];
-
-/** Open errors first: a long report reaches the client cut from the end. */
-function byRelevance<T extends { severity: string; waived?: boolean }>(violations: T[]): T[] {
-  const rank = (item: T) => (item.waived ? SEVERITY_ORDER.length : 0) + SEVERITY_ORDER.indexOf(item.severity);
-  return [...violations].sort((a, b) => rank(a) - rank(b));
-}
-
-function drcSummary(report: DrcReport): string {
-  const waived = report.violations.filter((item) => item.waived).length;
-  const { errors, warnings, infos } = report.summary;
-  const counts = `DRC: ${report.violations.length - waived} active violation(s) ` +
-    `(${errors} error(s), ${warnings} warning(s), ${infos} info), ${waived} waived.`;
-  const classes = report.evidence?.ignoredRuleClasses ?? [];
-  const codes = report.evidence?.ignoredRuleCodes ?? [];
-  if (classes.length + codes.length === 0) return counts;
-  const ignored = [classes.length ? `rule classes ${classes.join(", ")}` : "", codes.length ? `rule codes ${codes.join(", ")}` : ""];
-  return `${counts} INCOMPLETE: the design ignores ${ignored.filter(Boolean).join(" and ")}. ` +
-    "Violations of these are not reported, so this result does not show that the board is free of them.";
-}
-
-function makeRunErcTool(ctx: CoreBackendModuleContext): AiTool {
-  return {
-    definition: {
-      name: "designer_run_erc",
-      version: "1",
-      effect: "read",
-      capability: "designer.read.erc",
-      description:
-        "Run Electrical Rule Check over the schematic and return the violations (unconnected pins, conflicting drivers, missing power). Read-only — it computes from the current projection and persists nothing.",
-      inputSchema: DESIGN_INPUT_SCHEMA,
-    },
-    async execute(execCtx, input): Promise<AiToolResult<unknown>> {
-      const { designId } = (input ?? {}) as DesignInput;
-      const designer = designerOf(ctx);
-      if (!designer) return { ...NO_DESIGNER, limits: execCtx.limits };
-      const report = designId ? await designer.runErc(designId) : null;
-      if (!report) {
-        return {
-          ok: false,
-          data: null,
-          sources: [],
-          warnings: [missingDesign(designId)],
-          truncated: false,
-          limits: execCtx.limits,
-        };
-      }
-      return {
-        ok: true,
-        data: report,
-        modelData: { ...report, violations: byRelevance(report.violations) },
-        summary: `ERC: ${report.violations.length} violation(s).`,
-        sources: [],
-        warnings: [],
-        truncated: false,
-        limits: execCtx.limits,
-      };
-    },
-  };
-}
-
-function makeRunDrcTool(ctx: CoreBackendModuleContext): AiTool {
-  return {
-    definition: {
-      name: "designer_run_drc",
-      version: "1",
-      effect: "read",
-      capability: "designer.read.drc",
-      description:
-        "Run Design Rule Check over the PCB and return the violations (clearance, width, annular ring, unrouted nets). OpenPCB stays the authoritative DRC engine — always re-run this after applying layout changes rather than trusting an external calculation.",
-      inputSchema: DESIGN_INPUT_SCHEMA,
-    },
-    async execute(execCtx, input): Promise<AiToolResult<unknown>> {
-      const { designId } = (input ?? {}) as DesignInput;
-      const designer = designerOf(ctx);
-      if (!designer) return { ...NO_DESIGNER, limits: execCtx.limits };
-      const report = designId ? await designer.runDrc(designId) : null;
-      const board = report && (await designer.getPcbProjection(report.designId))?.board;
-      const unchecked = board ? uncheckedElectrical(board.netClasses) : null;
-      if (!report) {
-        return {
-          ok: false,
-          data: null,
-          sources: [],
-          warnings: [missingDesign(designId)],
-          truncated: false,
-          limits: execCtx.limits,
-        };
-      }
-      return {
-        ok: true,
-        data: report,
-        modelData: { ...report, violations: byRelevance(report.violations) },
-        summary: drcSummary(report),
-        sources: [],
-        warnings: unchecked ? [unchecked] : [],
-        truncated: false,
-        limits: execCtx.limits,
-      };
-    },
-  };
-}
-
 function makeGetBomTool(ctx: CoreBackendModuleContext): AiTool {
   return {
     definition: {
@@ -284,7 +109,8 @@ function makeGetBomTool(ctx: CoreBackendModuleContext): AiTool {
       effect: "read",
       capability: "designer.read.bom",
       description:
-        "Bill of materials for a design: grouped lines with reference designators, value, footprint, quantity and MPN, plus a summary of unique/total parts and unresolved rows.",
+        "Bill of materials: one line per kind of part with its references, quantity, value, footprint, manufacturer, MPN and LCSC number, then the totals. " +
+        "The warnings name the parts that still lack a value or a part number; set those with designer_edit_parts.",
       inputSchema: DESIGN_INPUT_SCHEMA,
     },
     async execute(execCtx, input): Promise<AiToolResult<unknown>> {
@@ -302,13 +128,14 @@ function makeGetBomTool(ctx: CoreBackendModuleContext): AiTool {
           limits: execCtx.limits,
         };
       }
+      const { data, warnings } = bomSummary(bom);
       return {
         ok: true,
         data: bom,
-        modelData: bom,
-        summary: `BOM rev ${bom.revision}: ${bom.rows.length} line(s).`,
+        modelData: data,
+        summary: `BOM: ${bom.rows.length} line(s), ${bom.summary.partCount} part(s).`,
         sources: [],
-        warnings: bom.warnings,
+        warnings,
         truncated: false,
         limits: execCtx.limits,
       };
@@ -324,7 +151,7 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
       effect: "read",
       capability: "designer.read.export",
       description:
-        "Generate the manufacturing bundle (Gerbers, Excellon drills, optional BOM and pick-and-place) and return its manifest: bundle name, per-file names and byte sizes, and any preflight warnings. File contents are NOT returned — the user exports the files themselves from the PCB editor.",
+        "Check what the manufacturing export of this board would contain: Gerbers, Excellon drills and, unless you leave them out, the BOM and the pick-and-place file. Returns the bundle name, the name and size of every file, warnings, and drc: whether the last DRC passed, failed, is stale (the board changed since) or was not run. A board that cannot be made as drawn is refused with the reason. Saves nothing. To get the files, call designer_save_manufacturing_files if it is offered; or the user opens this design in OpenPCB, clicks Export… in the toolbar of the PCB editor and then Download ZIP.",
       inputSchema: {
         type: "object",
         properties: {
@@ -376,13 +203,17 @@ function makeExportManufacturingTool(ctx: CoreBackendModuleContext): AiTool {
           limits: execCtx.limits,
         };
       }
+      const drc = drcStateText(summary.drc);
       return {
         ok: true,
         data: summary,
         modelData: summary,
-        summary: `Export '${summary.bundleName}': ${summary.files.length} file(s), ${summary.warnings.length} warning(s).`,
+        summary: `Export '${summary.bundleName}': ${summary.files.length} file(s), ${summary.warnings.length} warning(s). ${drc}`,
         sources: [],
-        warnings: summary.warnings,
+        warnings:
+          summary.drc.state === "passed"
+            ? summary.warnings
+            : [drc, ...summary.warnings],
         truncated: false,
         limits: execCtx.limits,
       };
@@ -395,9 +226,9 @@ export function registerExtendedReadTools(
   ctx: CoreBackendModuleContext,
 ): void {
   registry.register(makeListDesignsTool(ctx));
-  registry.register(makeGetPcbStateTool(ctx));
-  registry.register(makeRunErcTool(ctx));
-  registry.register(makeRunDrcTool(ctx));
+  registry.register(boardStateTool({ context: ctx }));
+  registry.register(ercTool({ context: ctx }));
+  registry.register(drcTool({ context: ctx }));
   registry.register(makeGetBomTool(ctx));
   registry.register(makeExportManufacturingTool(ctx));
 }

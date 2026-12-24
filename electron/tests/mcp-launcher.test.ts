@@ -201,18 +201,38 @@ describe("setting a client up by hand", () => {
     mkdirSync(join(dir, "bin"));
     script("bin/claude", 'printf "%s\\n" "$@"');
     const launcherPath = join(dir, "openpcb-mcp");
-    const [terminal, desktop] = mcpSnippets("linux", stdioServer("linux", { exec: "/x", shimPath: "/y", launcherPath }));
+    const [terminal, , desktop] = mcpSnippets("linux", stdioServer("linux", { exec: "/x", shimPath: "/y", launcherPath }));
     const { stdout } = await run(["/bin/sh", "-c", terminal!.value], { PATH: `${join(dir, "bin")}${delimiter}/bin` });
     expect(stdout.trim().split("\n")).toEqual(["mcp", "add", "--scope", "user", "openpcb", "--", launcherPath]);
     expect(JSON.parse(desktop!.value)).toEqual({ mcpServers: { openpcb: { command: launcherPath, args: [] } } });
   });
 
+  test.if(posix)("the commands for Codex register the launcher and add the skills", async () => {
+    mkdirSync(join(dir, "bin"));
+    script("bin/codex", 'printf "%s|" "$@"; echo');
+    const launcherPath = join(dir, "openpcb-mcp");
+    const skills = join(dir, "claude-plugin");
+    const server = stdioServer("linux", { exec: "/x", shimPath: "/y", launcherPath });
+    const codex = (skillsDir?: string) => mcpSnippets("linux", server, skillsDir).find((snippet) => snippet.id === "codex")!;
+    const { stdout } = await run(["/bin/sh", "-c", codex(skills).value], { PATH: `${join(dir, "bin")}${delimiter}/bin` });
+    expect(stdout.trim().split("\n")).toEqual([
+      `mcp|add|openpcb|--|${launcherPath}|`,
+      `plugin|marketplace|add|${skills}|`,
+      "plugin|add|openpcb@openpcb-desktop|",
+    ]);
+    expect(codex().value.split("\n")).toHaveLength(1);
+    expect(codex().hint).not.toContain("skills");
+  });
+
   test("the PowerShell command quotes paths, and an option separates -e from what follows", () => {
     const server = stdioServer("win32", { exec: "C:\\Jo & Ann's\\OpenPCB.exe", shimPath: "C:\\Data\\shim.js", launcherPath: "" });
-    const [terminal, desktop] = mcpSnippets("win32", server);
+    const [terminal, codex, desktop] = mcpSnippets("win32", server);
     expect(terminal!.hint).toContain("PowerShell");
     expect(terminal!.value).toBe(
       "claude mcp add -e ELECTRON_RUN_AS_NODE=1 --scope user openpcb -- 'C:\\Jo & Ann''s\\OpenPCB.exe' C:\\Data\\shim.js",
+    );
+    expect(codex!.value).toBe(
+      "codex mcp add openpcb --env ELECTRON_RUN_AS_NODE=1 -- 'C:\\Jo & Ann''s\\OpenPCB.exe' C:\\Data\\shim.js",
     );
     expect(JSON.parse(desktop!.value).mcpServers.openpcb).toEqual(server);
   });

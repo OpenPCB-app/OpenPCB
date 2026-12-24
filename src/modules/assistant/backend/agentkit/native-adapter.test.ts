@@ -618,7 +618,9 @@ describe("real native domain through AgentKit proposal pipeline", () => {
     const foreign = { ...proposal, envelope: { ...proposal.envelope, nativeIdentity: {
       ...(proposal.envelope.nativeIdentity as Record<string, unknown>), actorScope: "external" } } };
     expect(await applier.apply({ proposal: foreign, operationId: "foreign" })).toMatchObject({ status: "failed", appliedOps: 0 });
-    expect(commandRisk([{ type: "batch_commands", commands: [{ type: "pcb_delete_trace", traceId: "t" }] }])).toBe("destructive");
+    expect(commandRisk([{ type: "batch_commands", commands: [{ type: "pcb_delete_zone", zoneId: "z" }] }])).toBe("destructive");
+    // Rip-up and reroute is how a board gets routed, and one undo brings it back.
+    expect(commandRisk([{ type: "batch_commands", commands: [{ type: "pcb_delete_trace", traceId: "t" }, { type: "pcb_delete_via", viaId: "v" }] }])).toBe("medium");
     expect(commandRisk([{ type: "duplicate_part", partId: "part-1" }])).toBe("medium");
     expect(commandRisk([{ type: "set_pin_electrical_intent", pinId: "part-1:pin-1", intent: "no_connect" }])).toBe("medium");
     expect(commandRisk([{ type: "batch_commands", commands: [

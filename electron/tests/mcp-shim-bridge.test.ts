@@ -8,6 +8,9 @@ import { BRIDGE_INSTRUCTIONS, OFFLINE_NOTICE } from "../src/mcp-shim/instruction
 import { defaultDiscoveryEnv, discoverPortfile, PORTFILE_NAME, SUPPORTED_PORTFILE_VERSION } from "../src/mcp-shim/portfile";
 import { LineReader } from "../src/mcp-shim/stdio";
 import { readJsonRpcSse, type JsonRpcMessage } from "../src/mcp-shim/sse";
+import { imageField, withImages, type McpImages } from "../../src/modules/assistant/backend/agentkit/native-mcp-images";
+
+const PICTURE = new Uint8Array(300_000).map((_value, index) => index % 251);
 
 const TOKEN_A = "bridge-test-token-a";
 const TOKEN_B = "bridge-test-token-b";
@@ -24,6 +27,7 @@ class FakeApp {
   calls: Array<{ session: string; name: string; args: Record<string, unknown> }> = [];
   designs = new Set(["A", "B"]);
   gate: Promise<void> | null = null;
+  private readonly images: McpImages = new Map();
   requests: Array<{ http: string; rpc?: string; session: string | null; signal: AbortSignal }> = [];
   private handler: McpServerHandler | null = null;
   private server: ReturnType<typeof Bun.serve> | null = null;
@@ -55,7 +59,7 @@ class FakeApp {
       return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "MCP is off. See Settings." } }, { status: 503 });
     }
     this.handler ??= this.build();
-    return this.handler.fetch(request);
+    return withImages(await this.handler.fetch(request), this.images);
   }
 
   private build(): McpServerHandler {
@@ -66,7 +70,7 @@ class FakeApp {
     });
     const entries = [definition("designer_list_designs", "read", false), definition("designer_run_erc", "read", true),
       definition("designer_use_design", "read", true), definition("designer_resolve_design", "read", false), definition("designer_create_design", "write", false),
-      definition("compile_circuit", "write", true)];
+      definition("compile_circuit", "write", true), definition("pcb_render", "read", true)];
     const source = {
       catalog: { listTools: async () => entries },
       execute: async (name: string, input: unknown, scope?: { actorId?: string }) => {
@@ -74,7 +78,7 @@ class FakeApp {
         this.calls.push({ session: scope?.actorId ?? "", name, args });
         if (this.gate) await this.gate;
         const ok = typeof args.designId !== "string" || this.designs.has(args.designId);
-        return { ok, summary: ok ? "done" : "no such design", data: { ok, name } };
+        return { ok, summary: ok ? "done" : "no such design", data: { ok, name, ...(name === "pcb_render" ? imageField(this.images, PICTURE) : {}) } };
       },
       closeSession: async () => { this.closedSessions += 1; },
     } as unknown as McpToolSource;
@@ -163,6 +167,18 @@ describe("without the app", () => {
     const call = await client.call("designer_list_designs");
     expect(call.isError).toBe(true);
     expect(call.text).toContain("not running");
+  });
+
+  test("a picture reaches the client whole, as an image and not as text", async () => {
+    launch();
+    const client = connect();
+    await client.open();
+    const { answer } = await client.call("pcb_render");
+    const content = (answer.result as { content: Array<{ type: string; text?: string; data?: string; mimeType?: string; _meta?: unknown }> }).content;
+    expect(content.map((block) => block.type)).toEqual(["text", "text", "image"]);
+    expect(content[1]!.text).not.toContain("image_block");
+    expect(content[2]).toMatchObject({ mimeType: "image/png", _meta: { "codex/imageDetail": "original" } });
+    expect(Buffer.from(content[2]!.data!, "base64").equals(Buffer.from(PICTURE))).toBe(true);
   });
 
   test("a late start is announced once, and calls then work without a reconnect", async () => {
@@ -711,7 +727,7 @@ describe("instructions", () => {
       "../../src/core/backend/tests/fixtures/assistant-parity/catalog.current.json"), "utf8")) as {
       data: { mcpWithWrites: { tools: Array<{ name: string }> } } };
     const known = new Set(catalog.data.mcpWithWrites.tools.map((tool) => tool.name));
-    const named = BRIDGE_INSTRUCTIONS.match(/\b(?:designer|library|compile|assistant|knowledge)_\w+/g) ?? [];
+    const named = BRIDGE_INSTRUCTIONS.match(/\b(?:designer|library|compile|assistant|knowledge|pcb|schematic)_\w+/g) ?? [];
     expect(named.length).toBeGreaterThan(4);
     expect(named.filter((name) => !known.has(name))).toEqual([]);
   });

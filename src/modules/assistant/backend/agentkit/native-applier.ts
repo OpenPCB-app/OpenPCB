@@ -1,14 +1,15 @@
 import type { ApplyOutcome, ApplyProposalInput, AssistantStore, ProposalApplier, ProposalRecord } from "agentkit/host";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
-import { MODULE_SDK_TOKENS, type DesignerSDK, type DesignerCommandEnvelope,
+import { MODULE_SDK_TOKENS, type DesignerSDK, type DesignerCommand, type DesignerCommandEnvelope,
   type DesignerOperationIdentity, type DesignerOperationReceipt, type AssistantPlacementProposal } from "../../../../sdks";
+import { DESIGNER_EDITOR_SESSIONS, type DesignerDispatchResult } from "../../../../sdks/designer";
 import type { ContextResolver } from "../context-resolver";
 import { applyDesignerPlaceComponentsProposal, applySchematicProposalOperations,
   type SchematicProposalEnvelope } from "../tools/designer-tools";
 import { applyCompiledPlan } from "../compiler/apply";
 import type { CompiledPlan } from "../compiler/lowering";
-import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, isMcpScope, nativeIdentity } from "./native-identity";
-import { isMalformedActionWarning, nativeScope } from "./native-stage";
+import { argumentFingerprint, authorizeNativeProposal, dispatchedContent, dispatchedRisk, editorOf, isEditorEdit, isMcpScope, nativeIdentity } from "./native-identity";
+import { leavesNothingOut, nativeScope } from "./native-stage";
 
 export interface NativeProposalApplierOptions {
   context: CoreBackendModuleContext;
@@ -64,7 +65,7 @@ class NativeProposalApplier implements ProposalApplier {
       const commandId = `native:${operationId}:${index}`;
       const result = await this.designer.dispatchOperation(identity.designId, { ...envelope, commandId }, { ...identity, expectedRevision: envelope.baseRevision }, { actor: "assistant", groupId: operationId });
       if (!result.ok) {
-        errors.push({ opIndex: index, error: result.code });
+        errors.push({ opIndex: index, error: failureText(result) });
         if (result.code === "OPERATION_IDENTITY_CONFLICT" || result.code === "REVISION_CONFLICT") throw new Error(result.code);
       }
       return result;
@@ -123,6 +124,12 @@ class NativeProposalApplier implements ProposalApplier {
         allowPartial: true, dispatchCommand });
       return;
     }
+    if (isEditorEdit(proposal.kind)) {
+      const [command] = envelope.operations as DesignerCommand[];
+      await dispatchCommand({ commandId: "", sessionId: DESIGNER_EDITOR_SESSIONS[editorOf(proposal.kind)], aggregateId: identity.designId,
+        baseRevision: identity.expectedRevision, issuedAt: Date.now(), command: command! });
+      return;
+    }
     await applySchematicProposalOperations({ designer: this.designer, designId: identity.designId,
       baseRevision: identity.expectedRevision, envelope: envelope as unknown as SchematicProposalEnvelope,
       allowPartial: true, dispatchCommand });
@@ -142,15 +149,14 @@ class NativeProposalApplier implements ProposalApplier {
     const committed = new Set(receipts.map((receipt) => unitOf(receipt.commandId)));
     if (creations.length) committed.add(0);
     const failedOps = receipts.filter((receipt) => !receipt.result.ok).map((receipt) => ({
-      opIndex: unitOf(receipt.commandId), error: receipt.result.ok ? "" : receipt.result.code,
+      opIndex: unitOf(receipt.commandId), error: receipt.result.ok ? "" : failureText(receipt.result),
     }));
     for (let opIndex = 0; opIndex < expected; opIndex++) {
       if (!committed.has(opIndex)) failedOps.push({ opIndex,
         error: errors.find((item) => item.opIndex === opIndex)?.error ?? "INTERRUPTED: unit has no committed receipt." });
     }
     for (const error of errors) if (!failedOps.some((item) => item.opIndex === error.opIndex)) failedOps.push(error);
-    // The other warnings name parts of the request that were left out. This one costs nothing but the approval it causes.
-    const leftOut = proposal.warnings.filter((warning) => !isMalformedActionWarning(warning));
+    const leftOut = proposal.warnings.filter((warning) => !leavesNothingOut(warning));
     failedOps.push(...leftOut.map((error, index) => ({ opIndex: expected + index, error })));
     const successes = receipts.filter((receipt) => receipt.result.ok);
     const appliedOps = successes.length + creations.length;
@@ -164,6 +170,17 @@ class NativeProposalApplier implements ProposalApplier {
 
 function failure(error: string): ApplyOutcome {
   return { status: "failed", appliedOps: 0, failedOps: [{ opIndex: 0, error }] };
+}
+
+/** The code, and what the domain knows about the cause: a code alone leaves the caller guessing. */
+function failureText(result: Extract<DesignerDispatchResult, { ok: false }>): string {
+  if (result.code === "NET_MERGE_REQUIRES_CONFIRM") {
+    const nets = result.nets.map((net) => net.name ?? `an unnamed net of ${net.pinCount} pins`).join(" and ");
+    return `${result.code}: this would join ${nets} into one net, so it was not done. If that is intended, first delete the port or label that names one of them.`;
+  }
+  // Callers compare these two with the code itself.
+  if (result.code === "REVISION_CONFLICT" || result.code === "OPERATION_IDENTITY_CONFLICT") return result.code;
+  return "detail" in result && typeof result.detail === "string" ? `${result.code}: ${result.detail}` : result.code;
 }
 
 function unitOf(commandId: string): number {

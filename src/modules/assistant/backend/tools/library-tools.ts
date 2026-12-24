@@ -180,7 +180,7 @@ function detectFamily(
 }
 
 function extractPassiveValue(query: string): string | null {
-  const match = /\b\d+(?:\.\d+)?\s*(?:[kKmM]?\s*(?:Ω|ohm|r)|[pPnNuUµμmM]?\s*f|v|ma|a|hz)\b/.exec(query);
+  const match = /\b\d+(?:\.\d+)?\s*(?:[kKmM]?\s*(?:Ω|ohm|r)|[pPnNuUµμmM]?\s*[fFhH]|v|ma|a|hz)\b/.exec(query);
   return match ? match[0].replace(/\s+/g, "") : null;
 }
 
@@ -206,6 +206,9 @@ function buildSearchPlan(input: LibrarySearchComponentsInput): NormalizedSearchP
   if (family) searchQueries.add(family.family);
   const meaningfulTokens = tokens.filter((token) => !COLOR_WORDS.has(token) && token !== passiveValue?.toLowerCase());
   if (meaningfulTokens.length > 0) searchQueries.add(meaningfulTokens.join(" "));
+  // The library writes "2x03" for "2x3"; and a size it does not have must not hide the parts of that kind.
+  const padded = meaningfulTokens.map((token) => token.replace(/^(\d+)x(\d)$/, "$1x0$2"));
+  for (const words of [padded, padded.filter((token) => !/\d/.test(token))]) if (words.length > 0) searchQueries.add(words.join(" "));
   const rewrittenQuery = family?.family ?? (meaningfulTokens.join(" ") || rawQuery);
   if (rewrittenQuery.length > 0) searchQueries.add(rewrittenQuery);
   searchQueries.add("");
@@ -251,7 +254,7 @@ function scoreComponent(
   normalized: Record<string, string | string[]>,
   familyHints?: { categoryTags: string[]; avoidTags: string[] },
   exactQueries?: string[],
-): { score: number; reasons: string[] } {
+): { score: number; reasons: string[]; isMatch: boolean } {
   const reasons: string[] = [];
   let score = 0;
   const q = query.trim().toLowerCase();
@@ -268,6 +271,8 @@ function scoreComponent(
     .filter(Boolean);
   let nameScore = 0;
   let nameReason: string | null = null;
+  // "led" is in "controlled" too: that ranks a part, but does not make it the one that was asked for.
+  const isNamed = nameCandidates.some((candidate) => mentions(name, candidate) || mentions(desc, candidate));
   for (const candidate of nameCandidates) {
     if (name === candidate && nameScore < 5) {
       nameScore = 5;
@@ -284,22 +289,19 @@ function scoreComponent(
     score += nameScore;
     reasons.push(nameReason);
   }
-  if (queryTokens.length > 0) {
-    let matchedTokens = 0;
-    for (const token of queryTokens) {
-      if (name.includes(token) || desc.includes(token) || tags.has(token)) matchedTokens++;
-    }
-    if (matchedTokens > 0) {
-      score += matchedTokens;
-      reasons.push(`matches ${matchedTokens}/${queryTokens.length} query token(s)`);
-    }
+  const matchedTokens = queryTokens.filter(
+    (token) => mentions(name, token) || mentions(desc, token) || tags.has(token),
+  ).length;
+  if (matchedTokens > 0) {
+    score += matchedTokens;
+    reasons.push(`matches ${matchedTokens}/${queryTokens.length} query token(s)`);
   }
-  if (
+  const hasFunction =
     typeof normalized.function === "string" &&
     (name.includes(normalized.function) ||
       desc.includes(normalized.function) ||
-      tags.has(normalized.function))
-  ) {
+      tags.has(normalized.function));
+  if (hasFunction) {
     score += 2;
     reasons.push(`matches function "${normalized.function}"`);
   }
@@ -341,35 +343,70 @@ function scoreComponent(
     }
   }
   if (component.isBuiltin) score += 0.2;
-  return { score, reasons };
+  // Voltage, package and category narrow a choice down; alone they fit any part.
+  const isMatch =
+    isNamed || hasFunction || matchedTokens * 2 > queryTokens.length;
+  return { score, reasons, isMatch };
+}
+
+/** A word where it begins, so that "test" is not in "latest"; a number only as a whole; "2x3" also as "2x03". */
+function mentions(text: string, token: string): boolean {
+  if (/^\d+x\d+$/.test(token)) return new RegExp(`(?<!\\d)0*${token.replace(/0*(\d+)x0*(\d+)/, "$1x0*$2")}(?!\\d)`).test(text);
+  const word = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (/^\d+$/.test(token)) return new RegExp(`(?<!\\d)${word}(?!\\d)`).test(text);
+  return /\d/.test(token) ? text.includes(token) : new RegExp(`(?<![a-z])${word}`).test(text);
+}
+
+/** Words that say nothing about the kind of part. */
+const FILLER = /^(?:an?|and|for|in|of|or|the|to|with|[km]?ohms?)$/;
+
+/**
+ * What the query asks for and the component does not have: a part number, a rating, a size, or a kind such as
+ * "schottky". The value of a passive does not count, since one component stands for all values, and neither does
+ * a package code such as 0603.
+ */
+function unmentionedTokens(query: string, component: ComponentHit): string[] {
+  const text = `${component.name} ${component.description} ${component.tags.join(" ")}`.toLowerCase();
+  const isPassive = component.tags.includes("passive");
+  const isPartNumber = (token: string) => token.length > 3 && /[a-z].*\d|\d.*[a-z].*\d/.test(token);
+  const isFamilyWord = (token: string) => FAMILY_SYNONYMS.some(({ patterns }) => patterns.some((pattern) => pattern.test(token)));
+  const isDemand = (token: string) => /\d/.test(token)
+    ? !/^\d{4}$/.test(token) && (!isPassive || isPartNumber(token))
+    : /[a-z]{2}/.test(token) && !COLOR_WORDS.has(token) && !FILLER.test(token) && !isFamilyWord(token);
+  return tokenizeQuery(query).filter((token) => isDemand(token) && !mentions(text, token.replace(/(?<=[a-z]{3})s$/, "")));
 }
 
 async function searchAndRankComponents(
   library: LibrarySDK,
   input: LibrarySearchComponentsInput,
   limit: number,
-): Promise<{ plan: NormalizedSearchPlan; results: ComponentHit[]; truncated: boolean }> {
+): Promise<{
+  plan: NormalizedSearchPlan;
+  results: ComponentHit[];
+  /** The best result, when it is what was asked for and not only has a word in common. */
+  match: ComponentHit | null;
+  truncated: boolean;
+}> {
   const plan = buildSearchPlan(input);
   const isListAll = plan.originalQuery.length === 0 || plan.originalQuery === "*";
   const candidates = new Map<string, Awaited<ReturnType<LibrarySDK["searchComponents"]>>[number]>();
   const tagFilters = plan.tags.length > 0 ? plan.tags : undefined;
 
   for (const query of plan.searchQueries) {
-    const useTags = query.length === 0 || query === plan.rewrittenQuery;
     const components = await library.searchComponents({
       query: isListAll ? "" : query,
       limit: Math.max(limit * 4, 25),
-      tags: useTags ? tagFilters : undefined,
+      tags: query.length === 0 ? tagFilters : undefined,
     });
     for (const component of components) candidates.set(component.id, component);
-    if (candidates.size >= limit && query === plan.rewrittenQuery) break;
   }
 
+  const matches = new Set<string>();
   const scored: ComponentHit[] = [...candidates.values()]
     .map((component) => {
       const queryForScore = isListAll ? "" : [plan.originalQuery, plan.rewrittenQuery, plan.tags.join(" ")].join(" ");
       const s = isListAll
-        ? { score: 1 + (component.isBuiltin ? 0.2 : 0), reasons: ["listed (no query)"] }
+        ? { score: 1 + (component.isBuiltin ? 0.2 : 0), reasons: ["listed (no query)"], isMatch: true }
         : scoreComponent(
             component,
             queryForScore,
@@ -380,6 +417,7 @@ async function searchAndRankComponents(
             },
             [plan.originalQuery, plan.rewrittenQuery],
           );
+      if (s.isMatch) matches.add(component.id);
       return {
         componentId: component.id,
         name: component.name,
@@ -391,18 +429,20 @@ async function searchAndRankComponents(
         detailAvailable: true,
       };
     })
-    .filter((hit) => isListAll || hit.score > 0)
+    .filter((hit) => isListAll || (hit.score > 0 && hit.reasons.length > 0))
     // Deterministic tie-break: score desc, then builtin/generic parts first, then
     // name — replaces the old alphabetical DB order that let "LDR" beat "Resistor".
     .sort((a, b) =>
       isListAll
         ? a.name.localeCompare(b.name)
-        : b.score - a.score ||
+        : Number(matches.has(b.componentId)) - Number(matches.has(a.componentId)) ||
+          b.score - a.score ||
           Number(b.isBuiltin) - Number(a.isBuiltin) ||
           a.name.localeCompare(b.name),
     );
   const { items, truncated } = truncateArray(scored, limit);
-  return { plan, results: items, truncated };
+  const best = items[0];
+  return { plan, results: items, match: best && matches.has(best.componentId) ? best : null, truncated };
 }
 
 /**
@@ -417,8 +457,8 @@ export async function resolveRoleToComponentId(
   library: LibrarySDK,
   role: string,
 ): Promise<string | undefined> {
-  const { results } = await searchAndRankComponents(library, { query: role }, 1);
-  return results[0]?.componentId;
+  const { match } = await searchAndRankComponents(library, { query: role }, 1);
+  return match?.componentId;
 }
 
 function genericSuggestionsFor(
@@ -516,12 +556,12 @@ export function makeLibrarySearchComponentsTool(
         };
       }
       const limit = Math.min(input.limit ?? 10, 50);
-      const { plan, results: top, truncated } = await searchAndRankComponents(
+      const { plan, results: top, match, truncated } = await searchAndRankComponents(
         library,
         input,
         limit,
       );
-      const noLocalMatch = top.length === 0;
+      const noLocalMatch = match === null;
       const sources: AiSourceRef[] = top.map((h) => ({
         id: `lib_${h.componentId}`,
         kind: "library-component",
@@ -546,7 +586,7 @@ export function makeLibrarySearchComponentsTool(
         importGuidance: noLocalMatch
           ? isListAll
             ? "Your local OpenPCB library has no installed components. Use the Library module to import KiCad symbols/footprints or create new components."
-            : "No installed component matches. Use the Library module to import KiCad symbols/footprints or create a new component."
+            : `No installed component matches${top.length > 0 ? "; the results only have a word in common with the query" : ""}. Use the Library module to import KiCad symbols/footprints or create a new component.`
           : null,
       };
       return {
@@ -644,14 +684,14 @@ export function makeLibraryResolveBomTool(
           },
           limit: limitPerItem,
         };
-        const { plan, results } = await searchAndRankComponents(
+        const { plan, results, match: selected } = await searchAndRankComponents(
           library,
           searchInput,
           limitPerItem,
         );
         const value = item.value ?? item.values?.join(", ") ?? (typeof plan.attributes.value === "string" ? plan.attributes.value : null);
         const attributes = { ...plan.attributes, ...(item.attributes ?? {}) };
-        const selected = results[0] ?? null;
+        const unmentioned = selected ? unmentionedTokens(item.query, selected) : [];
         if (selected) {
           sources.push({
             id: `lib_${selected.componentId}`,
@@ -669,11 +709,15 @@ export function makeLibraryResolveBomTool(
           value,
           attributes,
           selected,
-          alternatives: results.slice(1),
-          assumptions: [...plan.assumptions, ...bomItemAssumptions(item.role, attributes, defaults)],
+          alternatives: results.filter((hit) => hit !== selected),
+          assumptions: [
+            ...plan.assumptions,
+            ...bomItemAssumptions(item.role, attributes, defaults),
+            ...(unmentioned.length > 0 ? [`${selected!.name} does not mention ${unmentioned.join(", ")}: it may be only the same kind of part. Check its pins, size and ratings.`] : []),
+          ],
           importSuggestions: selected ? [] : genericSuggestionsFor(item.query, item.requirements),
           status: selected
-            ? Object.keys(attributes).length > 0 || value
+            ? Object.keys(attributes).length > 0 || value || unmentioned.length > 0
               ? "generic-resolved"
               : "resolved"
             : "missing",

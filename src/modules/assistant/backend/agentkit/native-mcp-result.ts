@@ -68,6 +68,7 @@ function narrowing(definition: AiToolDefinition): string {
   const kind = COMPLETE_RESOURCE[name];
   if (!kind) return `Ask for less with this tool's arguments (${args}).`;
   const complete = `For the rest, read the resource openpcb://design/{designId}/${kind}, which is not cut`;
+  if (name === "designer_get_schematic_connectivity") return `For every net with its pins in a short form, call designer_get_pcb_state with include ["nets"]; for one part, designer_get_part_detail. ${complete}.`;
   if (kind !== "schematic" || name === "designer_get_part_detail") return `${complete}.`;
   return `${complete}, or call designer_get_part_detail for one part at a time, by reference or part id.` +
     (args ? ` Setting ${args} to false only leaves that data out.` : "");

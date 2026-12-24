@@ -1,11 +1,11 @@
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { CoreBackendModuleContext } from "../../../core/contracts/modules/backend-module";
-import { ValidationError } from "../../../core/contracts/errors";
 import {
   createOpenPcbAgentKitHost,
   type OpenPcbAgentKitHost,
   type OpenPcbAgentKitHostOptions,
 } from "./agentkit-host";
+import { appDataDirectory } from "./app-data-directory";
 import { NativeContextStore } from "./agentkit/native-context-store";
 import { createNativeToolContributor } from "./agentkit/native-tools";
 import { createNativeMcpProposalApplier } from "./agentkit/native-mcp-applier";
@@ -35,15 +35,7 @@ export interface AgentKitService extends AgentKitHttpService {
 
 export function agentKitDatabasePath(options: AgentKitServiceOptions): string {
   if (options.databasePath) return resolve(options.databasePath);
-  const appDirectory = process.env.APP_DATA_DIR;
-  if (appDirectory) return resolve(appDirectory, "agentkit.sqlite");
-  const applicationPath =
-    options.applicationDatabasePath ?? process.env.OPENPCB_DB_PATH;
-  if (applicationPath && applicationPath !== ":memory:")
-    return resolve(dirname(applicationPath), "agentkit.sqlite");
-  if (process.env.NODE_ENV === "production")
-    throw new ValidationError("AgentKit data directory is not configured");
-  return resolve("dev-data", "agentkit.sqlite");
+  return resolve(appDataDirectory(options.applicationDatabasePath), "agentkit.sqlite");
 }
 
 /** Composition creates one framework host; native code retains domain rules and storage. */

@@ -2,7 +2,8 @@ import type { AiToolExecutionContext } from "agentkit/core";
 import type { AiToolResult } from "agentkit/contracts";
 import type { AssistantStore, ProposalRecord, ProposalService } from "agentkit/host";
 import type { NativeContextStore } from "./native-context-store";
-import { argumentFingerprint, commandRisk, dispatchedContent, nativeIdentity, authorizeNativeProposal } from "./native-identity";
+import { argumentFingerprint, commandRisk, dispatchedContent, isMcpScope, nativeIdentity, authorizeNativeProposal } from "./native-identity";
+import { PROPOSAL_NOTE } from "../tools/designer-tools";
 
 export interface NativeStageDeps {
   store: AssistantStore;
@@ -29,13 +30,22 @@ export function nativeScope(actorScope: string, designId: string, chatId: string
   return `${actorScope}:chat:${chatId}:design:${designId}`;
 }
 
-/** The one warning of a proposal that leaves nothing of the request out. */
 export function isMalformedActionWarning(warning: string): boolean {
   return warning.startsWith("Ignored malformed action_id");
 }
 
+/** Most warnings of a proposal name parts of the request that were left out. These two do not. */
+export function leavesNothingOut(warning: string): boolean {
+  return isMalformedActionWarning(warning) || warning.startsWith(PROPOSAL_NOTE);
+}
+
 export function scopeDesign(scopeKey: string): string {
   return scopeKey.slice(scopeKey.lastIndexOf(":design:") + ":design:".length);
+}
+
+/** Why a used action_id was refused, and what to do. */
+export function actionReuse(toolName: string, otherDesign = false): string {
+  return `OPERATION_IDENTITY_CONFLICT: This action_id was already used by ${toolName} ${otherDesign ? "for another design" : "with other arguments"}. Use a new one.`;
 }
 
 export function nativeToolFailure(message: string, context: AiToolExecutionContext): AiToolResult<null> {
@@ -51,7 +61,7 @@ export async function findNativeDuplicate(
   if (!prior) return null;
   if (prior.chatId !== context.chatId || prior.toolName !== toolName || nativeIdentity(prior).actorScope !== deps.actorScope ||
       nativeIdentity(prior).argumentFingerprint !== argumentFingerprint(input)) {
-    return nativeToolFailure("OPERATION_IDENTITY_CONFLICT: action_id arguments changed.", context);
+    return nativeToolFailure(actionReuse(prior.toolName), context);
   }
   const outcome = prior.operationId ? await deps.store.proposals.getOutcome(prior.operationId) : null;
   const status = prior.status === "applied" ? outcome?.status === "partial" ? "partial" : "already_applied" :
@@ -73,12 +83,15 @@ export async function stageNativeProposal(
   let risk: ReturnType<typeof commandRisk>;
   try { risk = commandRisk(built.operations); }
   catch (error) { return nativeToolFailure(error instanceof Error ? error.message : String(error), context); }
+  const cut = built.warnings.filter((warning) => warning.startsWith("Only the first"));
+  const truncated = cut.length > 0;
+  // Nobody has to decide about a harmless edit that is too long: a client sends it again in parts.
+  if (truncated && risk !== "destructive" && isMcpScope(deps.actorScope)) return nativeToolFailure(`${cut.map((warning) => warning.replace("were included", "fit into one call")).join(" ")} Nothing was changed. Send everything again in smaller calls.`, context);
   const proposalId = built.id;
   try {
     deps.contextStore?.reserveAction({ actorScope: deps.actorScope, chatId: context.chatId,
       actionId, designId: built.designId, toolName: built.toolName, argumentFingerprint: fingerprint, proposalId });
   } catch (error) { return nativeToolFailure(error instanceof Error ? error.message : String(error), context); }
-  const truncated = built.warnings.some((warning) => warning.startsWith("Only the first"));
   let proposal: ProposalRecord;
   try { proposal = await deps.proposals.stage({
     id: proposalId, chatId: context.chatId, runId: context.runId, scopeKey, actionId,
@@ -140,6 +153,8 @@ function cutAdvice(proposal: ProposalRecord): string {
       "Do not wait for this proposal or ask the user to apply it: it is replaced by those calls.";
 }
 
+const REPEATED = ". This action_id was carried out before, so nothing was changed now. To make the edit again, for example after an undo, send a new action_id.";
+
 function proposalResult(
   proposal: ProposalRecord, context: AiToolExecutionContext,
   status: "ok" | "partial" | "pending" | "already_applied" | "rejected" | "failed" | "invalidated",
@@ -157,9 +172,9 @@ function proposalResult(
     data: { proposalId: proposal.id, status: proposal.status, kind: proposal.kind, risk: proposal.risk,
       operationCount: proposal.operations.length, envelope: proposal.envelope, outcome },
     modelData: { status, ...(reason ? { reason } : {}), appliedCount: outcome?.appliedOps ?? 0, ...modelDomainOutcome(outcome),
-      skipped: [...warnings.map((reason) => ({ id: "build", reason })),
+      skipped: [...warnings.filter((warning) => !warning.startsWith(PROPOSAL_NOTE)).map((reason) => ({ id: "build", reason })),
         ...(outcome?.failedOps.map((item) => ({ id: String(item.opIndex), reason: item.error })) ?? [])] },
-    summary: `${status}: ${proposal.toolName}`, warnings, sources: [],
+    summary: `${status}: ${proposal.toolName}${status === "already_applied" && isMcpScope(nativeIdentity(proposal).actorScope) ? REPEATED : ""}`, warnings, sources: [],
     truncated: proposal.truncated, limits: context.limits,
   };
 }

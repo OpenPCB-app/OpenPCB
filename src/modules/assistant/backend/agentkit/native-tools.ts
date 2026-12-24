@@ -7,7 +7,7 @@ import type { PlacementProposalEnvelope, SchematicProposalEnvelope } from "../to
 import { buildOpenpcbToolRegistry } from "../tools/openpcb-tool-registry";
 import { isValidActionId } from "../tools/action-id";
 import { deterministicDesignId, argumentFingerprint, isMcpScope } from "./native-identity";
-import { findNativeDuplicate, nativeScope, nativeToolFailure, stageNativeProposal, type NativeStageDeps } from "./native-stage";
+import { actionReuse, findNativeDuplicate, nativeScope, nativeToolFailure, stageNativeProposal, type NativeStageDeps } from "./native-stage";
 import type { makeDesignerCompileCircuitTool } from "../compiler/compile-circuit-tool";
 import { requiredNetsForItem } from "../verification/required-nets";
 import { NativeContextStore } from "./native-context-store";
@@ -64,7 +64,7 @@ async function executeNativeTool(
     const reservation = options.contextStore?.getAction(options.actorScope, context.chatId, actionId);
     if (reservation && (reservation.designId !== designId || reservation.toolName !== tool.definition.name ||
         reservation.argumentFingerprint !== argumentFingerprint(input))) {
-      return nativeToolFailure("OPERATION_IDENTITY_CONFLICT: action_id arguments or target changed.", context);
+      return nativeToolFailure(actionReuse(reservation.toolName, reservation.designId !== designId), context);
     }
   }
   if (actionId && designId) {
