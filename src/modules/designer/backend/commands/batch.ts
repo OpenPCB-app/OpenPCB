@@ -41,8 +41,9 @@ const NOT_BATCHABLE: ReadonlySet<string> = new Set([
   "place_part",
   "pcb_set_view_state",
   "pcb_apply_autolayout_candidate",
-  // Needs freshly resolved library detail the batch executor does not carry.
+  // These need freshly resolved library detail the batch executor does not carry.
   "refresh_part_footprint",
+  "replace_part",
   "pcb_rebind_net_references",
 ]);
 
@@ -60,6 +61,43 @@ export function commandTouchesPcb(command: DesignerCommand): boolean {
     return command.commands.some((step) => step.type.startsWith("pcb_"));
   }
   return command.type.startsWith("pcb_");
+}
+
+/**
+ * Steps whose copper the commit gate judges against the rows as they are now.
+ * No other step reads them, and loading a dense board once per deleted track
+ * is what made a large rip-up slow.
+ */
+const GATED_STEPS: ReadonlySet<string> = new Set<DesignerCommand["type"]>([
+  "pcb_add_trace",
+  "pcb_add_via",
+  "pcb_add_trace_via",
+  "pcb_add_manual_via",
+  "pcb_commit_route",
+]);
+
+/** Whether a step can change what the schematic projection derives from. */
+function touchesSchematic(step: DesignerBatchableCommand): boolean {
+  return !step.type.startsWith("pcb_");
+}
+
+/**
+ * Whether a step reads the schematic projection. Where it does not, the nets are
+ * not derived anew before it: that is what makes wiring up a whole circuit, or
+ * deleting a large selection, fast.
+ */
+function readsSchematic(step: DesignerBatchableCommand): boolean {
+  switch (step.type) {
+    case "delete_entity":
+    case "place_gnd_port":
+    case "place_pwr_port":
+    case "place_net_portal":
+      return false;
+    case "create_wire":
+      return !step.pointsNm?.length;
+    default:
+      return true;
+  }
 }
 
 const VIEW_ONLY: ReadonlySet<string> = new Set([
@@ -100,6 +138,29 @@ export function isPlacementCommand(
   );
 }
 
+/** Commands that change tracks or vias that are on the board. */
+export type CopperEditCommand = Extract<
+  DesignerBatchableCommand,
+  {
+    type:
+      | "pcb_update_trace"
+      | "pcb_update_trace_geometry"
+      | "pcb_update_via"
+      | "pcb_move_copper";
+  }
+>;
+
+export function isCopperEditCommand(
+  command: DesignerCommand,
+): command is CopperEditCommand {
+  return (
+    command.type === "pcb_update_trace" ||
+    command.type === "pcb_update_trace_geometry" ||
+    command.type === "pcb_update_via" ||
+    command.type === "pcb_move_copper"
+  );
+}
+
 /** Executes a run of placement commands as one step (see the executor). */
 export type BatchPlacementExecutor = (group: {
   tx: DbClient;
@@ -107,19 +168,40 @@ export type BatchPlacementExecutor = (group: {
   commands: readonly PlacementCommand[];
 }) => DesignerDispatchResult;
 
+/** Executes a run of copper edits as one step (see the executor). */
+export type BatchCopperEditExecutor = (group: {
+  tx: DbClient;
+  projection: DesignerSchematicProjection;
+  commands: readonly [CopperEditCommand, ...CopperEditCommand[]];
+  pcbBefore: PcbRowsBefore;
+}) => DesignerDispatchResult;
+
+type BatchStep =
+  | { kind: "single"; command: DesignerBatchableCommand }
+  | { kind: "placements"; commands: PlacementCommand[] }
+  | { kind: "copper"; commands: [CopperEditCommand, ...CopperEditCommand[]] };
+
 /**
  * The batch's steps in order, with neighbouring placement commands taken
- * together: a dragged selection is one move, not one move per part.
+ * together: a dragged selection is one move, not one move per part. So are
+ * neighbouring copper edits that ask for the same verdict: they are judged
+ * once, in the state they leave behind.
  */
-function groupSteps(
-  commands: readonly DesignerBatchableCommand[],
-): Array<DesignerBatchableCommand | PlacementCommand[]> {
-  const steps: Array<DesignerBatchableCommand | PlacementCommand[]> = [];
+function groupSteps(commands: readonly DesignerBatchableCommand[]): BatchStep[] {
+  const steps: BatchStep[] = [];
   for (const command of commands) {
     const last = steps.at(-1);
-    if (!isPlacementCommand(command)) steps.push(command);
-    else if (Array.isArray(last)) last.push(command);
-    else steps.push([command]);
+    if (isPlacementCommand(command)) {
+      if (last?.kind === "placements") last.commands.push(command);
+      else steps.push({ kind: "placements", commands: [command] });
+    } else if (isCopperEditCommand(command)) {
+      if (
+        last?.kind === "copper" &&
+        last.commands[0].legality === command.legality
+      )
+        last.commands.push(command);
+      else steps.push({ kind: "copper", commands: [command] });
+    } else steps.push({ kind: "single", command });
   }
   return steps;
 }
@@ -202,6 +284,7 @@ export function executeBatchCommands(params: {
   projection: DesignerSchematicProjection;
   executeStep: BatchStepExecutor;
   executePlacements: BatchPlacementExecutor;
+  executeCopperEdits: BatchCopperEditExecutor;
   /** Called once, after the last step, when the batch deleted anything. */
   afterDeletes: (tx: DbClient) => void;
 }): DesignerDispatchResult {
@@ -215,44 +298,49 @@ export function executeBatchCommands(params: {
       let stale = false;
       let applied = 0;
       let legality: { refused: number; warnings: number } | undefined;
+      const count = (result: DesignerDispatchResult): void => {
+        if (!result.ok) throw new BatchAborted(result);
+        applied += 1;
+        if (!result.legality) return;
+        legality = {
+          refused: (legality?.refused ?? 0) + result.legality.refused,
+          warnings: (legality?.warnings ?? 0) + result.legality.warnings,
+        };
+      };
       for (const step of groupSteps(command.commands)) {
-        // `delete_entity` never reads the projection, so a run of deletes (the
-        // bulk case) does not re-derive every net once per step.
-        if (stale && (Array.isArray(step) || step.type !== "delete_entity")) {
+        if (stale && (step.kind !== "single" || readsSchematic(step.command))) {
           projection = loadSchematicProjection(tx, designId) ?? projection;
           stale = false;
         }
-        if (Array.isArray(step)) {
-          const placed = params.executePlacements({
-            tx,
-            projection,
-            commands: step,
-          });
-          if (!placed.ok) throw new BatchAborted(placed);
-          applied += step.length;
+        if (step.kind === "placements") {
+          count(
+            params.executePlacements({ tx, projection, commands: step.commands }),
+          );
           stale = true;
+          continue;
+        }
+        if (step.kind === "copper") {
+          count(
+            params.executeCopperEdits({
+              tx,
+              projection,
+              commands: step.commands,
+              pcbBefore: loadPcbRows(tx, designId, timestamp),
+            }),
+          );
           continue;
         }
         const result = params.executeStep({
           tx,
-          command: step,
+          command: step.command,
           projection,
-          ...(step.type.startsWith("pcb_")
+          ...(GATED_STEPS.has(step.command.type)
             ? { pcbBefore: loadPcbRows(tx, designId, timestamp) }
             : {}),
         });
-        if (!result.ok) {
-          if (isAlreadyDeleted(step, result, initialIds)) continue;
-          throw new BatchAborted(result);
-        }
-        applied += 1;
-        if (result.legality) {
-          legality = {
-            refused: (legality?.refused ?? 0) + result.legality.refused,
-            warnings: (legality?.warnings ?? 0) + result.legality.warnings,
-          };
-        }
-        stale = true;
+        if (isAlreadyDeleted(step.command, result, initialIds)) continue;
+        count(result);
+        stale ||= touchesSchematic(step.command);
       }
       if (command.commands.some((step) => step.type === "delete_entity"))
         params.afterDeletes(tx);

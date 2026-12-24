@@ -7,7 +7,9 @@
  *      syncPcbPlacementsFromSchematic helper), then override each placement's
  *      positionMm / rotationDeg / layer with the values from the .kicad_pcb.
  *      Every KiCad coordinate and angle goes through the import's one
- *      `KicadBoardFrame` (KF1); none is read directly here.
+ *      `KicadBoardFrame` (KF1); none is read directly here. The footprint's
+ *      assembly attributes go to its schematic part, where the BOM and the
+ *      position file read them, and its reference text stays on the placement.
  *   2. Insert PcbTrace entities — one polyline per KiCad segment with two
  *      points. Retain the parser's source net name beside a null id; commit
  *      resolves it inside the same transaction after all copper is inserted,
@@ -15,6 +17,7 @@
  *   3. Insert PcbVia entities with the same source-name provenance.
  */
 
+import type { SExpr } from "@openpcb/kicad-parsers";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
   KicadProjectImportWarning,
@@ -27,13 +30,17 @@ import type {
   PcbZone,
 } from "../../../../../sdks/designer";
 import { isCopperLayerId } from "../../../../../sdks/designer";
+import { DEFAULT_POUR_TO_COPPER_MM } from "../../../../../shared/drc/rule-resolver";
 import {
   isZoneHoleInvalidity,
   zoneRegionValidity,
   zoneRingValidity,
 } from "../../../../../shared/pcb-areas/zone-parse";
 import {
+  insertPcbFreePad,
   insertPcbKeepout,
+  insertPcbOverlayShape,
+  insertPcbOverlayText,
   insertPcbTrace,
   insertPcbVia,
   insertPcbZone,
@@ -44,6 +51,7 @@ import {
 import type {
   ParsedKicadPcb,
   ParsedKicadPcbFootprint,
+  ParsedKicadPcbGraphic,
   ParsedKicadPcbZone,
 } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import { schematicParts } from "../../schema";
@@ -53,6 +61,10 @@ import {
   type KicadBoardFrame,
   type KicadSide,
 } from "./kicad-frame";
+import { boardDrawings } from "./board-drawings";
+import { takeFootprintApart } from "./board-only-footprints";
+import { importedReferenceText } from "./reference-text";
+import { kicadImportWarning } from "./report";
 
 const COPPER_LAYERS: readonly PcbCopperLayerId[] = [
   "F.Cu",
@@ -71,12 +83,16 @@ export interface PcbInsertResult {
   zonesInserted: number;
   keepoutsInserted: number;
   segmentsDropped: number;
+  /** Free pad id → its net's name in KiCad, for `resolveImportedNetHints`. */
+  freePadNets: Map<string, string>;
   warnings: KicadProjectImportWarning[];
 }
 
 export interface PcbInsertOptions {
   designId: string;
   pcb: ParsedKicadPcb;
+  /** Every `(footprint …)` node in file order (`readBoardFootprintNodes`). */
+  footprintNodes: readonly SExpr[][];
   /** refdes → partId map produced by insert-schematic. */
   partIdByRefdes: Map<string, string>;
   /** Board centre, already in OpenPCB coordinates. */
@@ -99,6 +115,7 @@ export function insertPcbEntities(
     zonesInserted: 0,
     keepoutsInserted: 0,
     segmentsDropped: 0,
+    freePadNets: new Map(),
     warnings: [],
   };
 
@@ -118,7 +135,7 @@ export function insertPcbEntities(
       row.footprintSnapshotJson,
     ) as PcbPlacedPart["footprint"],
   }));
-  const seeded = syncPcbPlacementsFromSchematic({
+  const { placements: seeded } = syncPcbPlacementsFromSchematic({
     db: tx,
     designId: options.designId,
     schematicParts: seedInput,
@@ -132,38 +149,70 @@ export function insertPcbEntities(
   const placedPartIds = new Set<string>();
 
   // Reposition each seeded placement using the .kicad_pcb footprint's at/layer.
+  const boardOnly = { taken: [] as string[], dropped: [] as string[], graphics: [] as ParsedKicadPcbGraphic[] };
   for (const fp of options.pcb.footprints) {
+    const side = footprintSide(fp);
+    const placed = {
+      positionMm: frame.pointMm(fp.at),
+      rotationDeg: frame.placementRotationDeg(fp.rotationDeg, side),
+      layer: side === "back" ? ("B.Cu" as const) : ("F.Cu" as const),
+      mirrored: frame.placementMirrored(side),
+    };
     const partId = options.partIdByRefdes.get(fp.reference);
-    if (!partId) {
-      result.warnings.push({
-        code: "pcb_placement_skipped_no_part",
-        severity: "warning",
-        message: `PCB footprint '${fp.reference}' (${fp.libId}) has no matching schematic part; placement skipped.`,
-      });
-      continue;
-    }
-    const placement = placementByPartId.get(partId);
-    if (!placement) continue;
-    // The library footprint was taken from the first instance of a reference.
-    if (placedPartIds.has(partId)) {
-      result.warnings.push({
-        code: "pcb_placement_skipped_no_part",
-        severity: "warning",
-        message: `PCB footprint '${fp.reference}' (${fp.libId}) repeats a reference that is already placed; placement skipped.`,
-      });
+    const placement = partId ? placementByPartId.get(partId) : undefined;
+    // The library footprint was taken from the first instance of a reference,
+    // so a second one is no part either.
+    if (!partId || !placement || placedPartIds.has(partId)) {
+      const node = options.footprintNodes[fp.sourceIndex] ?? [];
+      const loose = takeFootprintApart(fp, node, placed, frame, options.pcb.copperLayerCount);
+      if (loose.blockers.length > 0) {
+        boardOnly.dropped.push(`${fp.reference} (${loose.blockers.join("; ")})`);
+        continue;
+      }
+      boardOnly.taken.push(fp.reference);
+      boardOnly.graphics.push(...loose.graphics);
+      for (const pad of loose.pads) insertPcbFreePad(tx, options.designId, pad, timestamp);
+      for (const [id, net] of loose.padNets) result.freePadNets.set(id, net);
+      for (const loss of loose.losses) {
+        result.warnings.push({
+          code: "footprint_detail_not_imported",
+          severity: "warning",
+          message: `${fp.reference}: ${loss}`,
+        });
+      }
       continue;
     }
     placedPartIds.add(partId);
-    const side = footprintSide(fp);
-    const repositioned: PcbPlacedPart = {
-      ...placement,
-      positionMm: frame.pointMm(fp.at),
-      rotationDeg: frame.placementRotationDeg(fp.rotationDeg, side),
-      layer: side === "back" ? "B.Cu" : "F.Cu",
-      mirrored: frame.placementMirrored(side),
-    };
+    const repositioned: PcbPlacedPart = { ...placement, ...placed };
+    const referenceText = importedReferenceText(fp, repositioned, frame);
+    if (referenceText) repositioned.referenceText = referenceText;
     upsertPcbPlacement(tx, options.designId, repositioned, timestamp);
+    const { dnp, excludeFromBom, excludeFromPosFiles } = fp.attr;
+    if (dnp || excludeFromBom || excludeFromPosFiles) {
+      const row = schematicPartRows.find((part) => part.id === partId)!;
+      const properties = {
+        ...(JSON.parse(row.propertiesJson) as Record<string, unknown>),
+        ...(dnp && { dnp }),
+        ...(excludeFromBom && { excludeFromBom }),
+        ...(excludeFromPosFiles && { excludeFromPosition: true }),
+      };
+      tx.update(schematicParts)
+        .set({ propertiesJson: JSON.stringify(properties) })
+        .where(eq(schematicParts.id, partId))
+        .run();
+    }
     result.placementsRepositioned += 1;
+  }
+
+  if (boardOnly.taken.length > 0) {
+    result.warnings.push(
+      kicadImportWarning("board_only_footprint_decomposed", { details: { items: boardOnly.taken } }),
+    );
+  }
+  if (boardOnly.dropped.length > 0) {
+    result.warnings.push(
+      kicadImportWarning("board_only_footprint_dropped", { details: { items: boardOnly.dropped } }),
+    );
   }
 
   // ─── Traces ───
@@ -206,6 +255,8 @@ export function insertPcbEntities(
   }
 
   // ─── Vias ───
+  const { tenting, viasOnMask } = options.pcb.setup;
+  const openVias = tenting ? !tenting.front && !tenting.back : viasOnMask;
   for (const v of options.pcb.vias) {
     const fromLayer = pickCopperLayer(v.layers[0]);
     const toLayer = pickCopperLayer(v.layers[1]);
@@ -223,11 +274,18 @@ export function insertPcbEntities(
       // §5.3): the span tells them apart — `blind` touches exactly one outer
       // copper layer, `buried` touches none.
       viaType: resolveImportedViaType(v.type, fromLayer, toLayer),
-      protection: "tented",
+      protection: openVias ? "none" : "tented",
       provenance: "route",
     };
     insertPcbVia(tx, options.designId, via, timestamp);
     result.viasInserted += 1;
+  }
+
+  const ringless = options.pcb.vias.filter((v) => v.removesUnusedLayers);
+  if (ringless.length > 0) {
+    result.warnings.push(
+      kicadImportWarning("via_unused_layers_kept", { details: { items: [`${ringless.length} vias`] } }),
+    );
   }
 
   const tracesWithoutName =
@@ -251,6 +309,15 @@ export function insertPcbEntities(
       message: `Imported ${result.zonesInserted} copper zone(s) and ${result.keepoutsInserted} keepout(s).`,
     });
   }
+
+  // ─── Board text and drawings ───
+  const drawings = boardDrawings(
+    [...options.pcb.graphics, ...boardOnly.graphics],
+    frame,
+  );
+  for (const shape of drawings.shapes) insertPcbOverlayShape(tx, options.designId, shape, timestamp);
+  for (const text of drawings.texts) insertPcbOverlayText(tx, options.designId, text, timestamp);
+  result.warnings.push(...drawings.warnings);
 
   // Silence unused — kept for future ratsnest / projection wiring.
   void loadPcbPlacements;
@@ -306,6 +373,7 @@ function insertZones(
   timestamp: string,
   result: PcbInsertResult,
 ): void {
+  const priorities = zonePriorities(options.pcb.zones);
   for (const z of options.pcb.zones) {
     const layers = warnNonCopperLayers(z.layers, "Zone", z.name, result);
     if (layers.length === 0) continue;
@@ -351,12 +419,40 @@ function insertZones(
         tx,
         options.designId,
         // A fresh region per row: two layers must not alias one points array.
-        buildZone(z, layer, buildZoneRegion(pointsMm, holesMm), holesUsable, timestamp),
+        buildZone(z, layer, buildZoneRegion(pointsMm, holesMm), priorities.get(z)!, holesUsable, timestamp),
         timestamp,
       );
       result.zonesInserted += 1;
     }
   }
+}
+
+/**
+ * Where areas of two nets meet at the same priority, KiCad gives the copper to
+ * the one with the greater uuid. Here neither would get it, so that one takes
+ * the next number, and all above it move up.
+ */
+function zonePriorities(
+  zones: readonly ParsedKicadPcbZone[],
+): Map<ParsedKicadPcbZone, number> {
+  const ordered = [...zones].sort(
+    (a, b) => a.priority - b.priority || ((a.uuid ?? "") < (b.uuid ?? "") ? -1 : 1),
+  );
+  let raised = 0;
+  return new Map(
+    ordered.map((zone, index) => {
+      const tied = ordered
+        .slice(0, index)
+        .some(
+          (below) =>
+            below.priority === zone.priority &&
+            below.netName !== zone.netName &&
+            below.layers.some((layer) => zone.layers.includes(layer)),
+        );
+      if (tied) raised += 1;
+      return [zone, zone.priority + raised];
+    }),
+  );
 }
 
 /** Outline plus its cutouts; an empty cutout list leaves the key off (§11). */
@@ -378,6 +474,7 @@ function buildZone(
   z: ParsedKicadPcbZone,
   layer: PcbCopperLayerId,
   region: PcbZone["region"],
+  priority: number,
   enabled: boolean,
   timestamp: string,
 ): PcbZone {
@@ -393,15 +490,18 @@ function buildZone(
     netId: null,
     netName: z.netName,
     region,
-    priority: z.priority,
+    priority,
   };
   // Overrides are written only when the file carried the token — an absent
   // override inherits the board rule (contract §6).
   if (z.padConnection !== null) zone.padConnection = z.padConnection;
-  if (z.clearanceMm !== null) zone.clearanceMm = z.clearanceMm;
+  // KiCad reads an area without this token as 0.5 mm.
+  zone.clearanceMm = z.clearanceMm ?? DEFAULT_POUR_TO_COPPER_MM;
   if (z.minThicknessMm !== null) zone.minWidthMm = z.minThicknessMm;
   if (z.thermal !== null) zone.thermal = z.thermal;
-  if (z.islandRemoval !== null) zone.islandRemoval = z.islandRemoval;
+  // KiCad leaves the token out for "always", and keeps every piece of an area
+  // without a net (contract 03 §8).
+  zone.islandRemoval = z.netName ? (z.islandRemoval ?? "always") : "never";
   return zone;
 }
 

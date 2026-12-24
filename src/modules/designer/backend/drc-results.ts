@@ -32,6 +32,8 @@ export interface StoredDrcResult {
   report: DrcReport;
   ranAtRevision: number;
   ranAt: string;
+  /** Null for a legacy row, or a stamp that does not describe this row. */
+  provenance: DrcResultProvenance | null;
 }
 
 /**
@@ -247,6 +249,7 @@ export function getDrcResult(
     },
     ranAtRevision: row.ranAtRevision,
     ranAt: row.ranAt,
+    provenance: parseProvenance(row),
   };
 }
 
@@ -275,7 +278,7 @@ const STAMP_STRING_FIELDS = [
   "rawFootprintDigest",
 ] as const;
 
-function parseProvenance(row: DrcResultRow): DrcResultProvenance | null {
+export function parseProvenance(row: DrcResultRow): DrcResultProvenance | null {
   if (row.provenanceJson === null) return null;
   const stamp = asRecord(parseJson(row.provenanceJson));
   if (!stamp || stamp.v !== 1) return null;

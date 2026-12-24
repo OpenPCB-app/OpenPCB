@@ -17,7 +17,9 @@ import {
   type DesignerCommandEnvelope,
   type DesignerCommandLookup,
   type DesignerDesignRecord,
+  type DesignerCopyDesignResult,
   type DesignerDesignSummary,
+  type DesignerCommandPreview,
   type DesignerDispatchResult,
   type DesignerOperationIdentity,
   type DesignerOperationReceipt,
@@ -27,6 +29,9 @@ import {
   type DesignerDesignCreationReceipt,
   type DesignerHistoryActionResult,
   type DesignerHistorySnapshot,
+  type DesignerRefreshPartFootprintCommand,
+  type DesignerReplacePartCommand,
+  type DesignerSDK,
   type DesignerPcbProjection,
   type DesignerRecoveryHead,
   type DrcReport,
@@ -106,7 +111,12 @@ import {
   replacePcbVias,
   replacePcbZones,
 } from "./pcb/pcb-store";
-import { loadPcbProjection, netNamesFromSchematic } from "./pcb/pcb-projection";
+import {
+  fillPcbProjection,
+  netNamesFromSchematic,
+  readPcbProjection,
+  type UnfilledPcbProjection,
+} from "./pcb/pcb-projection";
 import type { FootprintFrameReport } from "./export/footprint-frame-gate";
 import { historyEmpty, summarizeHistory } from "./history-state";
 import {
@@ -129,6 +139,7 @@ import {
   toDesignRecordFromProjection,
 } from "./projection-read";
 import {
+  commandFailed,
   conflict,
   inspectLoggedResult,
   invalidWirePath,
@@ -155,6 +166,7 @@ import {
   readDesignCreationReceipt,
   listDesignCreationReceipts,
 } from "./design-creation-receipts";
+import { copyDesignRows } from "./design-copy";
 import { insertDesign } from "./design-initialization";
 import { designEventsFor } from "./design-events";
 import { deleteDesignNetIdentity } from "./net-identity/state-store";
@@ -206,9 +218,11 @@ function isMirroredKicadImport(db: DbClient, designId: string): boolean {
 
 /**
  * Attach `footprintStale` to every part: the library's current default
- * footprint id or sourceHash differs from the part's snapshot, or the snapshot
- * is mirrored and the library's copy no longer is. A component the library no
- * longer has is NOT stale. `footprintFrame` goes on parts that block export.
+ * footprint id or sourceHash differs from the part's snapshot, or the library's
+ * copy was corrected since (it is no longer mirrored, or got back holes or pad
+ * angles). A footprint chosen for the part is compared with itself, not with the
+ * default. A component or footprint the library no longer has is NOT stale.
+ * `footprintFrame` goes on parts that block export.
  */
 async function markStaleFootprints(
   ctx: CoreBackendModuleContext,
@@ -219,19 +233,27 @@ async function markStaleFootprints(
   const refs = await library.getDefaultFootprintRefs(
     projection.parts.map((part) => part.componentId),
   );
+  const chosen = await library.getFootprintRefs(
+    projection.parts.flatMap(({ footprint }) =>
+      footprint.overridesDefault ? [footprint.footprintId] : [],
+    ),
+  );
   const frames = await library.classifyPlacedFootprintFrames(
     projection.parts.map((part) => ({ key: part.id, snapshot: part.footprint })),
   );
   return {
     ...projection,
     parts: projection.parts.map((part) => {
-      const ref = refs[part.componentId];
+      const ref = part.footprint.overridesDefault
+        ? chosen[part.footprint.footprintId]
+        : refs[part.componentId];
       const frame = frames[part.id];
       const wrongFrame = frame === "mirrored" || frame === "unproven";
       const stale =
         !!ref &&
         (ref.footprintId !== part.footprint.footprintId ||
           (ref.sourceHash ?? null) !== (part.footprint.sourceHash ?? null) ||
+          frame === "changed" ||
           (wrongFrame && ref.frameClass === "kicad-converted"));
       return {
         ...part,
@@ -242,21 +264,43 @@ async function markStaleFootprints(
   };
 }
 
-async function resolveRefreshDetails(
+async function resolvePartDetails(
   store: Pick<DesignerStore, "resolveLibraryComponentForPlacement" | "getSchematicProjection">,
   designId: string,
-  partIds: readonly string[],
+  command: DesignerRefreshPartFootprintCommand | DesignerReplacePartCommand,
 ): Promise<Map<string, LibraryComponentPlacementDetail>> {
   const details = new Map<string, LibraryComponentPlacementDetail>();
+  const resolved = new Map<string, LibraryComponentPlacementDetail | null>();
+  const resolve = async (componentId: string, footprintId?: string) => {
+    const key = JSON.stringify([componentId, footprintId]);
+    if (!resolved.has(key)) {
+      resolved.set(
+        key,
+        await store.resolveLibraryComponentForPlacement(componentId, footprintId),
+      );
+    }
+    return resolved.get(key) ?? null;
+  };
+  if (command.type === "replace_part") {
+    for (const { partId, componentId } of command.replacements) {
+      const detail = await resolve(componentId);
+      if (detail) details.set(partId, detail);
+    }
+    return details;
+  }
+  const { partIds, footprintIds } = command;
   const projection = await store.getSchematicProjection(designId);
   if (!projection) return details;
   const wanted = new Set(partIds);
-  for (const part of projection.parts) {
-    if (!wanted.has(part.id) || details.has(part.componentId)) continue;
-    const detail = await store.resolveLibraryComponentForPlacement(
-      part.componentId,
-    );
-    if (detail) details.set(part.componentId, detail);
+  for (const { id, componentId, footprint } of projection.parts) {
+    if (!wanted.has(id)) continue;
+    const asked = footprintIds?.[id];
+    const kept = footprint.overridesDefault ? footprint.footprintId : undefined;
+    const detail =
+      (await resolve(componentId, asked ?? kept)) ??
+      // The library dropped the footprint chosen earlier: back to the default.
+      (kept && !asked ? await resolve(componentId) : null);
+    if (detail) details.set(id, detail);
   }
   return details;
 }
@@ -276,6 +320,7 @@ export interface BomPartBinding {
 }
 
 export interface DesignerStore {
+  copyDesign(designId: string, input: { name: string }): Promise<DesignerCopyDesignResult>;
   createDesign(input?: { name?: string }): Promise<DesignerDesignSummary>;
   createDesignOperation(input: { name?: string }, identity: DesignerOperationIdentity): Promise<DesignerDesignCreationResult>;
   getDesignCreationReceipt(identity: DesignerOperationIdentity): Promise<DesignerDesignCreationReceiptLookup>;
@@ -322,6 +367,7 @@ export interface DesignerStore {
   ): Promise<LibraryComponent[]>;
   resolveLibraryComponentForPlacement(
     componentId: string,
+    footprintId?: string,
   ): Promise<LibraryComponentPlacementDetail | null>;
   listLibraryTags(options?: LibraryListTagsOptions): Promise<LibraryTagStat[]>;
   dispatchCommand(
@@ -330,7 +376,15 @@ export interface DesignerStore {
     cloud?: { bearer?: string; apiUrl?: string },
     captureMeta?: DispatchCaptureMeta,
     identity?: DesignerOperationIdentity,
+    /** Set by `previewCommand` only: run the command, read the outcome, roll back. */
+    preview?: CommandPreviewSink,
   ): Promise<DesignerDispatchResult>;
+  /** Runs a command against the current design and rolls every write back. */
+  previewCommand(
+    designId: string,
+    command: DesignerCommand,
+    sessionId: string,
+  ): Promise<DesignerCommandPreview>;
   dispatchOperation(
     designId: string,
     envelope: DesignerCommandEnvelope,
@@ -376,6 +430,7 @@ export interface DesignerStore {
     designId: string,
     sessionId: string,
   ): Promise<DesignerHistorySnapshot>;
+  peekHistory: DesignerSDK["peekHistory"];
   undo(
     designId: string,
     sessionId: string,
@@ -386,6 +441,19 @@ export interface DesignerStore {
     sessionId: string,
     expectedRevision?: number,
   ): Promise<DesignerHistoryActionResult>;
+}
+
+/** What a design would look like after a command that was only tried. */
+export interface CommandPreviewSink {
+  pcb: UnfilledPcbProjection | null;
+  schematic: DesignerSchematicProjection | null;
+}
+
+/** Aborts a preview's transaction once its outcome has been read. */
+class PreviewRollback extends Error {
+  constructor(readonly result: DesignerDispatchResult) {
+    super("preview rolled back");
+  }
 }
 
 /** One `designer_command_log` row, as the autolayout apply replay reads it. */
@@ -674,6 +742,20 @@ export function createDesignerStore(
       return listDesignCreationReceipts(db, actorScope, operationId);
     },
 
+    async copyDesign(designId, input) {
+      // Tracks are bound to durable nets on the first read of an older design.
+      ensureNetIdentity(db, designId, ctx.logger);
+      const id = crypto.randomUUID();
+      const copied = ctx.db.transaction((txRaw) => {
+        const tx = txRaw as DbClient;
+        // The mark that keeps such a board from being exported is not part of the drawing.
+        if (isMirroredKicadImport(tx, designId)) return { ok: false, code: "MIRRORED_IMPORT" } as const;
+        return copyDesignRows(tx, designId, { id, name: input.name, timestamp: nowIso() });
+      });
+      if (copied.ok) events.publish({ type: "design.created", designId: id, revision: copied.design.revision });
+      return copied;
+    },
+
     async createDesign(input) {
       const id = crypto.randomUUID();
       const timestamp = nowIso();
@@ -873,13 +955,14 @@ export function createDesignerStore(
 
     async getPcbProjection(designId) {
       ensureNetIdentity(db, designId, ctx.logger);
-      return ctx.db.transaction((txRaw) => {
+      const board = ctx.db.transaction((txRaw) => {
         const tx = txRaw as DbClient;
         const identityMode = resolveIdentityMode(tx, designId).mode;
         const head = tx.select().from(designHeads).where(eq(designHeads.id, designId)).get();
         if (!head) return null;
-        return loadPcbProjection({ db: tx, designId, revision: head.revision, timestamp: nowIso(), identityMode });
+        return readPcbProjection({ db: tx, designId, revision: head.revision, timestamp: nowIso(), identityMode });
       });
+      return board && fillPcbProjection(board);
     },
 
     async getBomProjection(designId) {
@@ -890,8 +973,8 @@ export function createDesignerStore(
         const schematic = loadSchematicProjection(tx, designId);
         const head = tx.select().from(designHeads).where(eq(designHeads.id, designId)).get();
         if (!head) return null;
-        const pcb = loadPcbProjection({ db: tx, designId, revision: head.revision, timestamp: nowIso(), identityMode });
-        return buildBomProjection(pcb, schematic, listBomOverrides(tx, designId));
+        const { projection } = readPcbProjection({ db: tx, designId, revision: head.revision, timestamp: nowIso(), identityMode });
+        return buildBomProjection(projection, schematic, listBomOverrides(tx, designId));
       });
     },
 
@@ -934,9 +1017,11 @@ export function createDesignerStore(
       });
     },
 
-    async resolveLibraryComponentForPlacement(componentId) {
+    async resolveLibraryComponentForPlacement(componentId, footprintId) {
       const library = resolveLibrarySdk(ctx);
-      return library.resolveComponentForPlacement(componentId);
+      return library.resolveComponentForPlacement(componentId, {
+        ...(footprintId === undefined ? {} : { footprintId }),
+      });
     },
 
     async listLibraryTags(options) {
@@ -1032,7 +1117,31 @@ export function createDesignerStore(
       };
     },
 
-    async dispatchCommand(designId, envelope, cloud, captureMeta, identity) {
+    async previewCommand(designId, command, sessionId) {
+      const preview: CommandPreviewSink = { pcb: null, schematic: null };
+      const result = await this.dispatchCommand(
+        designId,
+        {
+          commandId: `preview:${crypto.randomUUID()}`,
+          sessionId,
+          aggregateId: designId,
+          baseRevision: null,
+          issuedAt: Date.now(),
+          command,
+        },
+        undefined,
+        undefined,
+        undefined,
+        preview,
+      );
+      return {
+        result,
+        pcb: preview.pcb && (await fillPcbProjection(preview.pcb)),
+        schematic: preview.schematic,
+      };
+    },
+
+    async dispatchCommand(designId, envelope, cloud, captureMeta, identity, preview) {
       const replay = (row: typeof commandLog.$inferSelect): DesignerDispatchResult => {
         if (identity || row.operationIdentityJson) {
           if (!identity || !operationRowMatches(row, identity, envelope)) {
@@ -1075,13 +1184,10 @@ export function createDesignerStore(
             )
           : null;
 
-      const refreshComponentDetails =
-        envelope.command.type === "refresh_part_footprint"
-          ? await resolveRefreshDetails(
-              this,
-              designId,
-              envelope.command.partIds,
-            )
+      const partComponentDetails =
+        envelope.command.type === "refresh_part_footprint" ||
+        envelope.command.type === "replace_part"
+          ? await resolvePartDetails(this, designId, envelope.command)
           : undefined;
 
       const completedDuringLibraryRead = db.select().from(commandLog)
@@ -1257,7 +1363,7 @@ export function createDesignerStore(
             projection,
             timestamp,
             placeComponentDetail,
-            ...(refreshComponentDetails ? { refreshComponentDetails } : {}),
+            ...(partComponentDetails ? { partComponentDetails } : {}),
             ...(pcbBefore ? { pcbBefore } : {}),
             ...(isNetRebind ? { onNetRebindApplied: (delta: RawNetRebindDelta) => { rebindDelta.current = delta; } } : {}),
           });
@@ -1270,11 +1376,9 @@ export function createDesignerStore(
           // the executor's writes, revision bump and command-log row all roll
           // back (a refusal leaves no trace).
           const mergePolicy = getNetMergePolicy(command);
-          if (result.ok && mergePolicy) {
-            const after = loadSchematicProjection(tx, designId);
-            const merge = after
-              ? detectNetMerge(projection.nets, after.nets, mergePolicy)
-              : null;
+          const nextProjection = result.ok ? loadSchematicProjection(tx, designId) : null;
+          if (nextProjection && mergePolicy) {
+            const merge = detectNetMerge(projection.nets, nextProjection.nets, mergePolicy);
             if (merge) throw new NetMergeRefusal(merge.nets);
           }
 
@@ -1294,7 +1398,6 @@ export function createDesignerStore(
           }
           let partIdsAfterDelete: Set<string> | null = null;
           if (result.ok && !viewOnly && !isNetRebind) {
-            const nextProjection = loadSchematicProjection(tx, designId);
             if (nextProjection) {
               const partIds = new Set(nextProjection.parts.map((part) => part.id));
               if (projection.parts.some((part) => !partIds.has(part.id))) {
@@ -1406,6 +1509,23 @@ export function createDesignerStore(
             }
           }
 
+          if (preview) {
+            // The whole command ran exactly as it would for real; read the
+            // outcome, then roll every write back (nothing is published, no
+            // log row and no undo entry survive).
+            if (result.ok) {
+              preview.pcb = readPcbProjection({
+                db: tx,
+                designId,
+                revision: result.revision,
+                timestamp,
+                identityMode: resolveIdentityMode(tx, designId).mode,
+              });
+              preview.schematic = loadSchematicProjection(tx, designId);
+            }
+            throw new PreviewRollback(result);
+          }
+
           if (result.ok && result.revision !== head.revision)
             changedRevision = result.revision;
           return result;
@@ -1448,6 +1568,7 @@ export function createDesignerStore(
         return result;
       } catch (error) {
         if (!committed) history.restore(previousHistory);
+        if (error instanceof PreviewRollback) return error.result;
         if (error instanceof CircuitChangeRefusal)
           return invalidWirePath(`${error.message}; nothing was changed`);
         if (error instanceof NetMergeRefusal) {
@@ -1458,11 +1579,6 @@ export function createDesignerStore(
             nets: error.nets,
           };
         }
-        // The returned shape stays a conflict — a caller retrying is the right
-        // recovery either way — but a THROW is not a conflict: an aborted
-        // transaction (a DRC kernel throw inside the commit gate, a constraint)
-        // would otherwise be indistinguishable from a lost race, with nothing
-        // in the log to attribute it to.
         ctx.logger.error("designer: dispatchCommand threw", {
           designId,
           commandId: envelope.commandId,
@@ -1478,7 +1594,7 @@ export function createDesignerStore(
           return replay(racedLog);
         }
 
-        return conflict(envelope.baseRevision, -1);
+        return commandFailed(error);
       }
     },
 
@@ -1486,6 +1602,18 @@ export function createDesignerStore(
       ensureNetIdentity(db, designId, ctx.logger);
       const history = resolveSessionHistory(designId, sessionId);
       return summarizeHistory(history);
+    },
+
+    async peekHistory(designId, sessionId) {
+      ensureNetIdentity(db, designId, ctx.logger);
+      const { undoStack, redoStack } = resolveSessionHistory(designId, sessionId).snapshot();
+      const steps = (stack: typeof undoStack) =>
+        [...stack].reverse().map(({ envelope, revision }) => ({
+          commandId: envelope.commandId,
+          command: envelope.command,
+          revision,
+        }));
+      return { undo: steps(undoStack), redo: steps(redoStack) };
     },
 
     async undo(designId, sessionId, expectedRevision) {

@@ -86,7 +86,6 @@ export function netIsConnected(
 /** Inputs that float when nothing is attached. */
 const INPUT_TYPES = new Set([
   "input",
-  "bidirectional",
   "tri_state",
   "power_in",
 ]);
@@ -94,6 +93,7 @@ const INPUT_TYPES = new Set([
 /** The rest that should lead somewhere. `free` pins have nothing behind them. */
 const OTHER_CONNECTABLE_TYPES = new Set([
   "output",
+  "bidirectional",
   "passive",
   "power_out",
   "open_collector",

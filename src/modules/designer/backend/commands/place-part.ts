@@ -1,9 +1,11 @@
+import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
   DesignerPin,
   DesignerPlacedPart,
   LibraryComponentPlacementDetail,
 } from "../../../../sdks";
 import type { PersistedPartPayload } from "../payload-types";
+import { schematicPins } from "../schema";
 import { normalizeRotationDeg } from "../../../../shared/pcb-geometry/rotation";
 
 // Re-export so the many backend importers of `normalizeRotationDeg` from this
@@ -65,7 +67,7 @@ export function transformLocalPointNm(
   }
 }
 
-function buildPins(
+export function buildPins(
   partId: string,
   detail: LibraryComponentPlacementDetail,
   positionNm: { x: number; y: number },
@@ -95,6 +97,36 @@ function buildPins(
       },
     };
   });
+}
+
+export function insertPins(
+  tx: BetterSQLite3Database<Record<string, unknown>>,
+  designId: string,
+  partId: string,
+  pins: readonly DesignerPin[],
+  timestamp: string,
+): void {
+  for (const pin of pins) {
+    tx.insert(schematicPins)
+      .values({
+        id: pin.id,
+        designId,
+        partId,
+        originPinKey: pin.originPinKey,
+        number: pin.number,
+        name: pin.name,
+        electricalType: pin.electricalType,
+        electricalIntent: pin.electricalIntent ?? null,
+        unit: pin.unit,
+        localXNm: pin.localPositionNm.x,
+        localYNm: pin.localPositionNm.y,
+        worldXNm: pin.worldPositionNm.x,
+        worldYNm: pin.worldPositionNm.y,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      })
+      .run();
+  }
 }
 
 export function recomputePinWorldPositions(

@@ -37,13 +37,14 @@ import type { SchematicSource } from "./projection-read";
 import type { BindResult } from "./net-identity/bind";
 import type { ActiveNetRecord } from "./net-identity/types";
 import type { RawNetRebindDelta } from "./net-identity/rebind-history-types";
-import { readWorldIdentities, writeWorldIdentities } from "./net-identity/world-records";
+import { identityEntries, readWorldIdentities } from "./net-identity/world-records";
 import { pcbStateFromWorld } from "./net-identity/world-pcb";
 import { normalizeRotationDeg } from "./commands/place-part";
 import {
   orthogonalProjection,
   pointStrictlyInsideOrthogonalSegment,
 } from "./routing/manhattan";
+import { SegmentGrid } from "../../../shared/schematic-routing/segment-grid";
 import {
   asPrimitiveFromPayload,
   insertPrimitiveRow,
@@ -115,7 +116,7 @@ export type DesignerWorldComponent =
       payload: Record<string, unknown>;
     };
 
-class UnionFind {
+export class UnionFind {
   private readonly parent = new Map<string, string>();
 
   add(key: string): void {
@@ -149,6 +150,8 @@ class UnionFind {
   }
 }
 
+type Point = { x: number; y: number };
+
 function pointKey(point: { x: number; y: number }): string {
   return `${point.x}:${point.y}`;
 }
@@ -162,71 +165,43 @@ function toWorldEntityId(kind: DesignerEntityKind, entityId: string): EntityId {
   return asEntityId(`${kind}:${entityId}`);
 }
 
-function cloneRecord(value: Record<string, unknown>): Record<string, unknown> {
-  if (typeof structuredClone === "function") {
-    return structuredClone(value);
-  }
-  return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+interface WorldEntry {
+  entityId: EntityId;
+  component: DesignerWorldComponent;
 }
 
-function toPayloadRecord(value: unknown): Record<string, unknown> {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return cloneRecord(value as Record<string, unknown>);
-  }
-  return {};
-}
+/** `world.setComponent` copies what it is given, so entries refer to the projection itself. */
+const payloadOf = (value: object) => value as Record<string, unknown>;
 
-function projectionEntityComponents(
+function schematicEntries(
   projection: DesignerSchematicProjection,
-): Array<{ entityId: EntityId; component: DesignerWorldComponent }> {
+  active: readonly ActiveNetRecord[] = [],
+): WorldEntry[] {
+  const entries = (kind: DesignerEntityKind, items: ReadonlyArray<{ id: string }>) =>
+    items.map((item): WorldEntry => ({
+      entityId: toWorldEntityId(kind, item.id),
+      component: { type: "designer.entity", kind, payload: payloadOf(item) },
+    }));
   return [
-    ...projection.parts.map((part) => ({
-      entityId: toWorldEntityId("part", part.id),
-      component: {
-        type: "designer.entity" as const,
-        kind: "part" as const,
-        payload: toPayloadRecord(part as unknown as Record<string, unknown>),
-      },
-    })),
-    ...projection.wires.map((wire) => ({
-      entityId: toWorldEntityId("wire", wire.id),
-      component: {
-        type: "designer.entity" as const,
-        kind: "wire" as const,
-        payload: toPayloadRecord(wire as unknown as Record<string, unknown>),
-      },
-    })),
-    ...projection.labels.map((label) => ({
-      entityId: toWorldEntityId("label", label.id),
-      component: {
-        type: "designer.entity" as const,
-        kind: "label" as const,
-        payload: toPayloadRecord(label as unknown as Record<string, unknown>),
-      },
-    })),
-    ...projection.primitives.map((primitive) => ({
-      entityId: toWorldEntityId("primitive", primitive.id),
-      component: {
-        type: "designer.entity" as const,
-        kind: "primitive" as const,
-        payload: toPayloadRecord(
-          primitive as unknown as Record<string, unknown>,
-        ),
-      },
-    })),
+    ...entries("part", projection.parts),
+    ...entries("wire", projection.wires),
+    ...entries("label", projection.labels),
+    ...entries("primitive", projection.primitives),
+    ...identityEntries(active),
   ];
+}
+
+function worldOf(entries: readonly WorldEntry[]): EcsWorld<DesignerWorldComponent> {
+  const world = new EcsWorld<DesignerWorldComponent>();
+  for (const { entityId, component } of entries) world.setComponent(entityId, component);
+  return world;
 }
 
 export function projectionToWorld(
   projection: DesignerSchematicProjection,
   active?: readonly ActiveNetRecord[],
 ): EcsWorld<DesignerWorldComponent> {
-  const world = new EcsWorld<DesignerWorldComponent>();
-  for (const entry of projectionEntityComponents(projection)) {
-    world.setComponent(entry.entityId, entry.component);
-  }
-  if (active) writeWorldIdentities(world, active);
-  return world;
+  return worldOf(schematicEntries(projection, active));
 }
 
 function componentEquals(
@@ -243,81 +218,48 @@ function componentEquals(
   return JSON.stringify(left.payload) === JSON.stringify(right.payload);
 }
 
-function worldEntityComponents(
-  world: EcsWorld<DesignerWorldComponent>,
-): Array<{ entityId: EntityId; component: DesignerWorldComponent }> {
-  return world
-    .snapshots()
-    .map((snapshot) => {
-      const component =
-        snapshot.components.get("designer.entity") ??
-        snapshot.components.get("designer.pcb_settings") ??
-        snapshot.components.get("designer.pcb_placement") ??
-        snapshot.components.get("designer.pcb_trace") ??
-        snapshot.components.get("designer.pcb_via") ??
-        snapshot.components.get("designer.pcb_free_hole") ??
-        snapshot.components.get("designer.pcb_free_pad") ??
-        snapshot.components.get("designer.pcb_overlay_text") ??
-        snapshot.components.get("designer.pcb_overlay_shape") ??
-        snapshot.components.get("designer.pcb_zone") ??
-        snapshot.components.get("designer.pcb_keepout") ??
-        snapshot.components.get("designer.net_identity");
-      return component ? { entityId: snapshot.id, component } : null;
-    })
-    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-}
-
-function buildWorldDiffPatches(
-  beforeWorld: EcsWorld<DesignerWorldComponent>,
-  afterWorld: EcsWorld<DesignerWorldComponent>,
-): EcsPatch<DesignerWorldComponent>[] {
-  const beforeMap = new Map<string, DesignerWorldComponent>();
-  const afterMap = new Map<string, DesignerWorldComponent>();
-  for (const entry of worldEntityComponents(beforeWorld))
-    beforeMap.set(entry.entityId, entry.component);
-  for (const entry of worldEntityComponents(afterWorld))
-    afterMap.set(entry.entityId, entry.component);
-
-  const patches: EcsPatch<DesignerWorldComponent>[] = [];
-  for (const entityKey of [...afterMap.keys()].sort((a, b) =>
-    a.localeCompare(b),
-  )) {
-    const nextComponent = afterMap.get(entityKey);
-    const previousComponent = beforeMap.get(entityKey);
-    if (
-      nextComponent &&
-      (!previousComponent || !componentEquals(previousComponent, nextComponent))
-    ) {
-      patches.push({
-        kind: "component.set",
-        entityId: asEntityId(entityKey),
-        component: nextComponent,
-      });
-    }
-  }
-  for (const entityKey of [...beforeMap.keys()].sort((a, b) =>
-    a.localeCompare(b),
-  )) {
-    if (!afterMap.has(entityKey)) {
-      patches.push({ kind: "entity.delete", entityId: asEntityId(entityKey) });
-    }
-  }
-  return patches;
+/**
+ * The patches between two states and their inverse. Only entities that differ
+ * are copied: a sheet carries every symbol drawing, and copying all of them for
+ * each edit made one edit on a sheet of 60 parts take 0.2 s.
+ */
+function historyPatchSet(
+  before: readonly WorldEntry[],
+  after: readonly WorldEntry[],
+): {
+  forwardPatches: EcsPatch<DesignerWorldComponent>[];
+  inversePatches: EcsPatch<DesignerWorldComponent>[];
+} {
+  const was = new Map(before.map((entry) => [entry.entityId, entry]));
+  const is = new Map(after.map((entry) => [entry.entityId, entry]));
+  const inOrder = (ids: Iterable<EntityId>) => [...ids].sort((a, b) => a.localeCompare(b));
+  const set = inOrder(is.keys()).filter((id) => {
+    const previous = was.get(id);
+    return !previous || !componentEquals(previous.component, is.get(id)!.component);
+  });
+  const deleted = inOrder(was.keys()).filter((id) => !is.has(id));
+  const forwardPatches: EcsPatch<DesignerWorldComponent>[] = [
+    ...set.map((entityId) => ({
+      kind: "component.set" as const,
+      entityId,
+      component: structuredClone(is.get(entityId)!.component),
+    })),
+    ...deleted.map((entityId) => ({ kind: "entity.delete" as const, entityId })),
+  ];
+  const touched = [...set, ...deleted].flatMap((id) => was.get(id) ?? []);
+  const applied = applyPatches(worldOf(touched), forwardPatches);
+  return { forwardPatches, inversePatches: invertPatchBatch(applied) };
 }
 
 export function buildHistoryPatchSet(
   before: DesignerSchematicProjection,
   after: DesignerSchematicProjection,
   identities?: { before: readonly ActiveNetRecord[]; after: readonly ActiveNetRecord[] },
-): {
-  forwardPatches: EcsPatch<DesignerWorldComponent>[];
-  inversePatches: EcsPatch<DesignerWorldComponent>[];
-} {
-  const beforeWorld = projectionToWorld(before, identities?.before);
-  const afterWorld = projectionToWorld(after, identities?.after);
-  const forwardPatches = buildWorldDiffPatches(beforeWorld, afterWorld);
-  const applied = applyPatches(beforeWorld, forwardPatches);
-  return { forwardPatches, inversePatches: invertPatchBatch(applied) };
+): ReturnType<typeof historyPatchSet> {
+  return historyPatchSet(
+    schematicEntries(before, identities?.before),
+    schematicEntries(after, identities?.after),
+  );
 }
 
 const PCB_SETTINGS_ENTITY_ID = asEntityId("pcb:board_settings");
@@ -349,11 +291,7 @@ export interface DesignerCombinedState {
   identityBinding?: { bind: BindResult; previousActive: ActiveNetRecord[] };
 }
 
-export function combinedStateToWorld(
-  state: DesignerCombinedState,
-): EcsWorld<DesignerWorldComponent> {
-  const world = projectionToWorld(state.schematic, state.activeNetIdentities);
-  world.ensureEntity(PCB_SETTINGS_ENTITY_ID);
+function combinedEntries(state: DesignerCombinedState): WorldEntry[] {
   // Strip `viewState` from the snapshot fed into the history patch builder.
   // View state (viewSide / displayMode / fill toggles / opacities) is
   // display-only and changes via a non-undoable `pcb_set_view_state`
@@ -370,85 +308,36 @@ export function combinedStateToWorld(
     viewState: _viewState,
     activeLayer: _activeLayer,
     visibleLayers: _visibleLayers,
-    ...pcbWithoutViewState
+    ...settings
   } = state.pcb;
-  world.setComponent(PCB_SETTINGS_ENTITY_ID, {
-    type: "designer.pcb_settings",
-    payload: toPayloadRecord(pcbWithoutViewState as typeof state.pcb),
-  });
-  for (const placement of state.placements) {
-    const entityId = asEntityId(`${PCB_PLACEMENT_PREFIX}${placement.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_placement",
-      payload: toPayloadRecord(placement),
-    });
-  }
-  for (const trace of state.traces) {
-    const entityId = asEntityId(`${PCB_TRACE_PREFIX}${trace.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_trace",
-      payload: toPayloadRecord(trace),
-    });
-  }
-  for (const via of state.vias) {
-    const entityId = asEntityId(`${PCB_VIA_PREFIX}${via.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_via",
-      payload: toPayloadRecord(via),
-    });
-  }
-  for (const hole of state.freeHoles) {
-    const entityId = asEntityId(`${PCB_FREE_HOLE_PREFIX}${hole.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_free_hole",
-      payload: toPayloadRecord(hole),
-    });
-  }
-  for (const pad of state.freePads) {
-    const entityId = asEntityId(`${PCB_FREE_PAD_PREFIX}${pad.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_free_pad",
-      payload: toPayloadRecord(pad),
-    });
-  }
-  for (const overlay of state.overlayTexts) {
-    const entityId = asEntityId(`${PCB_OVERLAY_TEXT_PREFIX}${overlay.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_overlay_text",
-      payload: toPayloadRecord(overlay),
-    });
-  }
-  for (const overlay of state.overlayShapes) {
-    const entityId = asEntityId(`${PCB_OVERLAY_SHAPE_PREFIX}${overlay.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_overlay_shape",
-      payload: toPayloadRecord(overlay),
-    });
-  }
-  for (const zone of state.zones) {
-    const entityId = asEntityId(`${PCB_ZONE_PREFIX}${zone.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_zone",
-      payload: toPayloadRecord(zone),
-    });
-  }
-  for (const keepout of state.keepouts) {
-    const entityId = asEntityId(`${PCB_KEEPOUT_PREFIX}${keepout.id}`);
-    world.ensureEntity(entityId);
-    world.setComponent(entityId, {
-      type: "designer.pcb_keepout",
-      payload: toPayloadRecord(keepout),
-    });
-  }
-  return world;
+  const entries = (
+    type: Exclude<DesignerWorldComponent["type"], "designer.entity" | "designer.net_identity" | "designer.net_reference_rebind">,
+    prefix: string,
+    items: ReadonlyArray<{ id: string }>,
+  ) =>
+    items.map((item): WorldEntry => ({
+      entityId: asEntityId(`${prefix}${item.id}`),
+      component: { type, payload: payloadOf(item) },
+    }));
+  return [
+    ...schematicEntries(state.schematic, state.activeNetIdentities),
+    { entityId: PCB_SETTINGS_ENTITY_ID, component: { type: "designer.pcb_settings", payload: payloadOf(settings) } },
+    ...entries("designer.pcb_placement", PCB_PLACEMENT_PREFIX, state.placements),
+    ...entries("designer.pcb_trace", PCB_TRACE_PREFIX, state.traces),
+    ...entries("designer.pcb_via", PCB_VIA_PREFIX, state.vias),
+    ...entries("designer.pcb_free_hole", PCB_FREE_HOLE_PREFIX, state.freeHoles),
+    ...entries("designer.pcb_free_pad", PCB_FREE_PAD_PREFIX, state.freePads),
+    ...entries("designer.pcb_overlay_text", PCB_OVERLAY_TEXT_PREFIX, state.overlayTexts),
+    ...entries("designer.pcb_overlay_shape", PCB_OVERLAY_SHAPE_PREFIX, state.overlayShapes),
+    ...entries("designer.pcb_zone", PCB_ZONE_PREFIX, state.zones),
+    ...entries("designer.pcb_keepout", PCB_KEEPOUT_PREFIX, state.keepouts),
+  ];
+}
+
+export function combinedStateToWorld(
+  state: DesignerCombinedState,
+): EcsWorld<DesignerWorldComponent> {
+  return worldOf(combinedEntries(state));
 }
 
 export function combinedStateFromWorld(
@@ -469,15 +358,8 @@ export function combinedStateFromWorld(
 export function buildCombinedHistoryPatchSet(
   before: DesignerCombinedState,
   after: DesignerCombinedState,
-): {
-  forwardPatches: EcsPatch<DesignerWorldComponent>[];
-  inversePatches: EcsPatch<DesignerWorldComponent>[];
-} {
-  const beforeWorld = combinedStateToWorld(before);
-  const afterWorld = combinedStateToWorld(after);
-  const forwardPatches = buildWorldDiffPatches(beforeWorld, afterWorld);
-  const applied = applyPatches(beforeWorld, forwardPatches);
-  return { forwardPatches, inversePatches: invertPatchBatch(applied) };
+): ReturnType<typeof historyPatchSet> {
+  return historyPatchSet(combinedEntries(before), combinedEntries(after));
 }
 
 export type NetDerivationWarning = DesignerNetDiagnostic;
@@ -522,25 +404,24 @@ function attachLabels(
   },
 ): Set<string> {
   const attached = new Set<string>();
-  for (const [labelNode, point] of labelCoords) {
-    for (const wire of wires) {
-      const pts = wire.pointsNm;
-      const touches =
-        pts.length === 1
-          ? withinLabelTolerance(point, pts[0]!, pts[0]!)
-          : pts.some(
-              (b, i) => i > 0 && withinLabelTolerance(point, pts[i - 1]!, b),
-            );
-      if (touches) {
-        graph.union(labelNode, graph.wireNode(wire.id));
-        attached.add(labelNode);
-      }
+  if (labelCoords.size === 0) return attached;
+  type Target = { a: Point; b: Point; node: string };
+  const wireSegments = new SegmentGrid<Target>(SCHEMATIC_LABEL_ATTACH_TOLERANCE_NM);
+  const pins = new SegmentGrid<Target>(SCHEMATIC_LABEL_ATTACH_TOLERANCE_NM);
+  for (const wire of wires) {
+    const pts = wire.pointsNm;
+    const node = graph.wireNode(wire.id);
+    for (let i = Math.min(1, pts.length - 1); i >= 0 && i < pts.length; i += 1) {
+      const [a, b] = [pts[Math.max(0, i - 1)]!, pts[i]!];
+      wireSegments.add(a, b, { a, b, node });
     }
-    for (const [pinNode, pin] of pinCoords) {
-      if (withinLabelTolerance(point, pin, pin)) {
-        graph.union(labelNode, pinNode);
-        attached.add(labelNode);
-      }
+  }
+  for (const [node, pin] of pinCoords) pins.add(pin, pin, { a: pin, b: pin, node });
+  for (const [labelNode, point] of labelCoords) {
+    for (const { a, b, node } of [...wireSegments.near(point), ...pins.near(point)]) {
+      if (!withinLabelTolerance(point, a, b)) continue;
+      graph.union(labelNode, node);
+      attached.add(labelNode);
     }
   }
   return attached;
@@ -702,25 +583,28 @@ export function deriveNetComponents(
 
   // Wires passing strictly through a coordinate (no vertex there) — each such
   // wire contributes 2 branches at that point and is a T-touch target.
-  const passThroughSegments = (
-    point: { x: number; y: number },
-    excludeWireId?: string,
-  ): Array<{ wireId: string; segStartIdx: number }> => {
-    const hits: Array<{ wireId: string; segStartIdx: number }> = [];
-    for (const wire of wires) {
-      if (wire.id === excludeWireId) continue;
-      const pts = wire.pointsNm;
-      for (let i = 1; i < pts.length; i += 1) {
-        const a = pts[i - 1];
-        const b = pts[i];
-        if (!a || !b) continue;
-        if (pointStrictlyInsideOrthogonalSegment(point, a, b)) {
-          hits.push({ wireId: wire.id, segStartIdx: i - 1 });
-        }
-      }
+  const segments = new SegmentGrid<{
+    wireId: string;
+    segStartIdx: number;
+    a: Point;
+    b: Point;
+  }>();
+  for (const wire of wires) {
+    const pts = wire.pointsNm;
+    for (let i = 1; i < pts.length; i += 1) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      if (a && b) segments.add(a, b, { wireId: wire.id, segStartIdx: i - 1, a, b });
     }
-    return hits;
-  };
+  }
+  const passThroughSegments = (point: Point, excludeWireId?: string) =>
+    segments
+      .near(point)
+      .filter(
+        ({ wireId, a, b }) =>
+          wireId !== excludeWireId &&
+          pointStrictlyInsideOrthogonalSegment(point, a, b),
+      );
 
   // T-TOUCH unions for wire termini: pt-nodes at the same coordinate, other
   // wires' vertices at the same coordinate, and other wires' segment

@@ -31,6 +31,7 @@ import {
   QUALIFIED_KICAD_TRANSFORM_VERSIONS,
   parseFootprintFrame,
 } from "../../../../../shared/pcb-geometry/footprint-frame";
+import { transformPadCenterMm } from "../../../../../shared/pcb-geometry/pad-geometry";
 
 export { norm360 };
 
@@ -190,6 +191,24 @@ export const KICAD_LEGACY_FRAME: KicadBoardFrame = Object.freeze({
     mirrored: false,
   }),
 });
+
+/** A point of a board footprint in the board's own frame K; its angles turn Y-down. */
+export function footprintPointOnBoard(
+  fp: { at: KicadPointMm; rotationDeg: number },
+  p: KicadPointMm,
+): KicadPointMm {
+  const { x, y } = transformPadCenterMm(
+    { x: p.xMm, y: -p.yMm },
+    fp.rotationDeg,
+    false,
+  );
+  return { xMm: fp.at.xMm + x, yMm: fp.at.yMm - y };
+}
+
+/** The four corners between two opposite ones, in order around the rectangle. */
+export function rectCorners(a: KicadPointMm, b: KicadPointMm): KicadPointMm[] {
+  return [a, { xMm: b.xMm, yMm: a.yMm }, b, { xMm: a.xMm, yMm: b.yMm }];
+}
 
 /**
  * KiCad 8.0.4 (gitlab.com/kicad/code/kicad/-/raw/8.0.4):

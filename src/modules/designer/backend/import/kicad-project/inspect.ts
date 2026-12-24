@@ -18,15 +18,17 @@ import type {
 } from "../../../../../sdks/designer";
 import { extractZipEntries } from "../../../../library/backend/import/archive/extract-zip";
 import { parseKicadProject } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-project-parser";
-import { parseKicadSchematic } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
 import { parseKicadPcb } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import { KicadProjectImportError, parseProjectFile } from "./errors";
+import { kicadImportWarning } from "./report";
+import { buildSheetInstances } from "./sheet-instances";
 
 export interface ResolvedProjectFiles {
   projectFileName: string;
   projectContent: string;
   pcbFileName: string;
   pcbContent: string;
+  /** The root sheet first; the names are paths from the project folder. */
   schematicSheets: Array<{ fileName: string; content: string }>;
   /**
    * The archive carried a `.kicad_dru` custom-rules file. OpenPCB does not
@@ -46,16 +48,24 @@ export function resolveProjectFiles(
   archiveBytes: Uint8Array,
 ): ResolvedProjectFiles {
   const entries = extractZipEntries(archiveBytes).filter(isMeaningfulEntry);
-  const project = entries.find((e) => e.extension === ".kicad_pro");
-  // Pick the .kicad_pcb at the same directory depth as the .kicad_pro, falling
-  // back to any .kicad_pcb. Same for the root schematic sheet (matching base
-  // name is the canonical root in KiCad).
+  // A copy of the project in a folder of its own lies deeper.
+  const depth = (e: { path: string }) => e.path.split("/").length;
+  const project = entries
+    .filter((e) => e.extension === ".kicad_pro")
+    .sort((a, b) => depth(a) - depth(b))[0];
   const projectDir = project ? dirOf(project.path) : "";
   const projectBaseStem = project ? withoutExt(project.baseName) : "";
-  const pcb =
-    entries.find(
-      (e) => e.extension === ".kicad_pcb" && dirOf(e.path) === projectDir,
-    ) ?? entries.find((e) => e.extension === ".kicad_pcb");
+  // KiCad opens the board and the root sheet that lie next to the project and
+  // have its name. Another file only counts where that one is missing.
+  const rank = (e: { path: string; baseName: string }) =>
+    dirOf(e.path) !== projectDir
+      ? 2
+      : withoutExt(e.baseName) === projectBaseStem
+        ? 0
+        : 1;
+  const pcb = entries
+    .filter((e) => e.extension === ".kicad_pcb")
+    .sort((a, b) => rank(a) - rank(b))[0];
   const schematics = entries
     .filter((e) => e.extension === ".kicad_sch")
     // Prefer sheets in the same dir as .kicad_pro; if there are nested
@@ -96,14 +106,10 @@ export function resolveProjectFiles(
     );
   }
 
-  // Sort sheets so the project-matching root sheet comes first; the inserters
-  // process sheets in this order for deterministic refdes ordering on retry.
-  schematics.sort((a, b) => {
-    const aIsRoot = withoutExt(a.baseName) === projectBaseStem ? 0 : 1;
-    const bIsRoot = withoutExt(b.baseName) === projectBaseStem ? 0 : 1;
-    if (aIsRoot !== bIsRoot) return aIsRoot - bIsRoot;
-    return a.path.localeCompare(b.path);
-  });
+  // The root sheet comes first.
+  schematics.sort(
+    (a, b) => rank(a) - rank(b) || a.path.localeCompare(b.path),
+  );
 
   const customRules = entries.find((e) => e.extension === ".kicad_dru");
 
@@ -113,7 +119,10 @@ export function resolveProjectFiles(
     pcbFileName: pcb.baseName,
     pcbContent,
     schematicSheets: schematics.map((s) => ({
-      fileName: s.baseName,
+      fileName:
+        projectDir && s.path.startsWith(`${projectDir}/`)
+          ? s.path.slice(projectDir.length + 1)
+          : s.path,
       content: decode(s.bytes),
     })),
     ...(customRules ? { customRulesFileName: customRules.baseName } : {}),
@@ -213,7 +222,11 @@ export async function buildInspectReport(
   );
   pushWarnings(warnings, pcb.warnings, "warning");
 
-  // --- Parse schematic sheets ---
+  // --- Schematic sheets, each as often as the project uses it ---
+  const { sheets, warnings: sheetWarnings } = buildSheetInstances(
+    files.schematicSheets,
+  );
+  warnings.push(...sheetWarnings);
   const allSymbols: Array<{ libId: string; reference: string }> = [];
   let totalWires = 0;
   let totalLabels = 0;
@@ -221,12 +234,7 @@ export async function buildInspectReport(
   let totalPowerSymbols = 0;
   let totalJunctions = 0;
   let totalNoConnects = 0;
-  let totalSheets = 0;
-  for (const sheet of files.schematicSheets) {
-    const parsed = parseProjectFile(sheet.fileName, () =>
-      parseKicadSchematic(sheet.content),
-    );
-    pushWarnings(warnings, parsed.warnings, "info");
+  for (const { schematic: parsed } of sheets) {
     for (const sym of parsed.symbols) {
       allSymbols.push({ libId: sym.libId, reference: sym.reference });
     }
@@ -236,18 +244,36 @@ export async function buildInspectReport(
     totalPowerSymbols += parsed.powerSymbols.length;
     totalJunctions += parsed.junctions.length;
     totalNoConnects += parsed.noConnects.length;
-    totalSheets += parsed.hierarchicalSheets.length;
   }
 
-  // Hierarchical sheets are flattened in v1; we keep only the root sheet.
-  // Surface the count as info for the user.
-  if (totalSheets > 0) {
-    warnings.push({
-      code: "hierarchical_sheets_flattened_summary",
-      severity: "info",
-      message: `Project contains ${totalSheets} hierarchical sheet(s) across ${files.schematicSheets.length} file(s); v1 flattens them.`,
-    });
-  }
+  // What OpenPCB's one sheet has no counterpart for.
+  const warnAboutSheets = (
+    code: Parameters<typeof kicadImportWarning>[0],
+    concerned: typeof sheets,
+  ) => {
+    if (concerned.length === 0) return;
+    warnings.push(
+      kicadImportWarning(code, {
+        details: { items: concerned.map((sheet) => sheet.name) },
+      }),
+    );
+  };
+  warnAboutSheets(
+    "hierarchical_sheets_flattened_summary",
+    sheets.length > 1 ? sheets : [],
+  );
+  warnAboutSheets(
+    "schematic_bus_not_drawn",
+    sheets.filter(({ schematic }) => schematic.buses.length > 0),
+  );
+  warnAboutSheets(
+    "kicad_netclass_flag_unsupported",
+    sheets.filter(({ schematic }) => schematic.netclassFlags.length > 0),
+  );
+  warnAboutSheets(
+    "schematic_drawing_ignored",
+    sheets.filter(({ schematic }) => schematic.drawingCount > 0),
+  );
 
   // --- Component reuse/ingest table ---
   // Collect unique lib_ids referenced by either schematic symbols (symbol lib_id)
@@ -281,13 +307,9 @@ export async function buildInspectReport(
       row.status = "reuse";
       row.componentId = matched;
     } else {
-      // v1 does not ingest the project's embedded symbols/footprints into the
-      // OpenPCB library automatically. Surface the gap so the wizard can show
-      // "N components missing; will be skipped on commit" until library
-      // ingestion lands.
       row.status = "missing";
       row.reason =
-        "Component not found in OpenPCB library; will be deferred until library ingestion is wired.";
+        "Not in the library. The import adds it with the project's own symbol and footprint.";
     }
   }
 
@@ -299,7 +321,7 @@ export async function buildInspectReport(
     schematicPowerSymbols: totalPowerSymbols,
     schematicJunctions: totalJunctions,
     schematicNoConnects: totalNoConnects,
-    hierarchicalSheets: totalSheets,
+    hierarchicalSheets: sheets.length - 1,
     pcbFootprints: pcb.footprints.length,
     pcbSegments: pcb.segments.length,
     pcbVias: pcb.vias.length,
@@ -314,11 +336,16 @@ export async function buildInspectReport(
       trackWidthMm: nc.trackWidthMm,
       viaDiameterMm: nc.viaDiameterMm,
       viaDrillMm: nc.viaDrillMm,
+      diffPairGapMm: nc.diffPairGapMm,
       unknownRules: nc.unknownRules,
     }),
   );
 
-  const netClassAssignments = foldNetClassAssignments(project, warnings);
+  const netClassAssignments = foldNetClassAssignments(
+    project,
+    pcb.nets.map((net) => net.name),
+    warnings,
+  );
 
   return {
     projectName:
@@ -342,19 +369,40 @@ export async function buildInspectReport(
   };
 }
 
-/** KiCad pattern wildcards; a pattern carrying one names no single net. */
-const NETCLASS_PATTERN_WILDCARD = /[*?[]/;
+/** KiCad's wildcard match: `*` stands for any characters, `?` for one. */
+function matchesWildcard(pattern: string, name: string): boolean {
+  let p = 0;
+  let star = -1;
+  let resume = 0;
+  for (let n = 0; n < name.length; ) {
+    if (pattern[p] === "*") {
+      star = p++;
+      resume = n;
+    } else if (pattern[p] === "?" || pattern[p] === name[n]) {
+      p += 1;
+      n += 1;
+    } else if (star >= 0) {
+      p = star + 1;
+      n = ++resume;
+    } else {
+      return false;
+    }
+  }
+  return /^\**$/.test(pattern.slice(p));
+}
 
 /**
  * Fold the three KiCad per-net assignment formats into one net NAME → class
  * NAME map (rule-semantics contract §12.3). Precedence follows KiCad's own
  * file order: `classes[].nets` (v6) first, then `netclass_patterns` (v7/8),
  * then `netclass_assignments` (v9) — each later, more specific format
- * overrides. Only patterns free of wildcard characters name a real net; a
- * wildcard pattern warns rather than matching nothing silently.
+ * overrides. Of the patterns that name a net the first one counts, as in KiCad.
+ * A pattern with special characters that matches no net of the board may be one
+ * of KiCad's regular expressions, which are not evaluated: it warns.
  */
 function foldNetClassAssignments(
   project: ReturnType<typeof parseKicadProject>,
+  boardNets: readonly string[],
   warnings: KicadProjectImportWarning[],
 ): Record<string, string> {
   const knownClasses = new Set(project.netClasses.map((c) => c.name));
@@ -373,16 +421,23 @@ function foldNetClassAssignments(
   for (const netClass of project.netClasses) {
     for (const netName of netClass.nets) assign(netName, netClass.name);
   }
+  const matched = new Set<string>();
   for (const { pattern, netclass } of project.netClassPatterns) {
-    if (NETCLASS_PATTERN_WILDCARD.test(pattern)) {
+    const names = /[*?[]/.test(pattern)
+      ? boardNets.filter((name) => name && matchesWildcard(pattern, name))
+      : [pattern];
+    if (names.length === 0) {
       warnings.push({
         code: "kicad_netclass_pattern_unsupported",
         severity: "warning",
-        message: `Net-class pattern '${pattern}' → '${netclass}' uses wildcards, which are not imported; assign those nets manually.`,
+        message: `Net-class pattern '${pattern}' → '${netclass}' matches no net of the board; if it is a regular expression, assign those nets manually.`,
       });
-      continue;
     }
-    assign(pattern, netclass);
+    for (const netName of names) {
+      if (matched.has(netName)) continue;
+      matched.add(netName);
+      assign(netName, netclass);
+    }
   }
   for (const [netName, className] of Object.entries(
     project.netClassAssignments ?? {},

@@ -19,7 +19,18 @@ import {
   collectKeepouts,
   zonePourNets,
 } from "../../../../shared/pcb-areas";
-import { boardPourSpecs, buildBoardPourFills } from "./board-connectivity";
+import { withPartValue } from "../../../../shared/rendering/pcb/footprint-labels";
+import { withReferenceText } from "../../../../shared/rendering/pcb/reference-text";
+import {
+  boardPourSpecs,
+  fillBoardPours,
+  prepareBoardPours,
+  type BoardCopperInput,
+  type BoardFillInput,
+  type PreparedBoardPour,
+} from "./board-connectivity";
+import { fillOnDrcWorker } from "../../../../shared/drc/worker/drc-worker-client";
+import { missingFillKey } from "../../../../shared/rendering/copper-fill/copper-fill-geometry";
 import { loadSchematicProjection } from "../projection-read";
 import { collectUnresolvedFootprints } from "../../../../shared/pcb-geometry/unresolved-footprints";
 import { correlateNetPads } from "./net-pad-correlation";
@@ -143,13 +154,59 @@ export function assemblePcbLegalityInput(
   };
 }
 
-export function loadPcbProjection(params: {
+interface LoadPcbParams {
   db: DbClient;
   designId: string;
   revision: number;
   timestamp: string;
   identityMode: NetIdentityMode;
-}): DesignerPcbProjection {
+}
+
+/** The board as stored. Its ratsnest follows from the zone fills, which take the time. */
+export interface UnfilledPcbProjection {
+  projection: Omit<DesignerPcbProjection, "ratsnest">;
+  copper: BoardCopperInput;
+  fill: BoardFillInput;
+}
+
+export function loadPcbProjection(params: LoadPcbParams): DesignerPcbProjection {
+  const board = readPcbProjection(params);
+  return withRatsnest(board, prepareBoardPours(board.copper, board.fill));
+}
+
+/**
+ * The same projection, with the zones filled on the DRC worker, so that the
+ * main thread stays free for the rest of the app.
+ */
+export async function fillPcbProjection(
+  board: UnfilledPcbProjection,
+): Promise<DesignerPcbProjection> {
+  const pours = prepareBoardPours(board.copper, board.fill);
+  await fillOnDrcWorker(pours.flatMap(({ pour }) => missingFillKey(pour) ?? []));
+  return withRatsnest(board, pours);
+}
+
+function withRatsnest(
+  { projection, copper }: UnfilledPcbProjection,
+  pours: readonly PreparedBoardPour[],
+): DesignerPcbProjection {
+  const { board, netNames } = projection;
+  // ONE kernel run per net-bound zone (contract §9) — the ratsnest reasons
+  // about the very islands the fill produced, never a second fill of its own.
+  return {
+    ...projection,
+    ratsnest: computeRatsnest({
+      ...copper,
+      netNames: new Map(Object.entries(netNames)),
+      netClasses: board.netClasses,
+      perNetClassAssignments: board.perNetClassAssignments,
+      pours: fillBoardPours(pours),
+    }),
+  };
+}
+
+/** Reads the rows inside the caller's transaction, and repairs what it must. */
+export function readPcbProjection(params: LoadPcbParams): UnfilledPcbProjection {
   assertIdentityMode(params.identityMode);
   const ruleReadDiagnostics = readStoredPcbRuleDiagnostics(
     params.db,
@@ -177,7 +234,7 @@ export function loadPcbProjection(params: {
   // PCB placements — they are not parts, have no footprint, and exist only on
   // the schematic. The mapper below iterates `schematic.parts` only, so this
   // is a structural guarantee rather than an explicit filter.
-  const placements = schematic
+  const { placements: storedPlacements, restaged } = schematic
     ? syncPcbPlacementsFromSchematic({
         db: params.db,
         designId: params.designId,
@@ -192,7 +249,19 @@ export function loadPcbProjection(params: {
         defaultLayer: "F.Cu",
         timestamp: params.timestamp,
       })
-    : [];
+    : { placements: [], restaged: [] };
+  // Only here, on the way out: the stored footprint stays the library's, or the
+  // sync above would take the moved name for an outdated footprint.
+  const valueByPartId = new Map(
+    schematic?.parts.map((part) => [part.id, part.value]),
+  );
+  const placements = storedPlacements.map(withReferenceText).map((placement) => {
+    const { footprint, partId } = placement;
+    const value = valueByPartId.get(partId);
+    return footprint.preview && value !== undefined
+      ? { ...placement, footprint: { ...footprint, preview: withPartValue(footprint.preview, value) } }
+      : placement;
+  });
 
   const overlayTexts = loadPcbOverlayTexts(params.db, params.designId);
   const overlayShapes = loadPcbOverlayShapes(params.db, params.designId);
@@ -243,9 +312,7 @@ export function loadPcbProjection(params: {
     traces,
     vias,
   };
-  // ONE kernel run per net-bound zone (contract §9) — the ratsnest reasons
-  // about the very islands the fill produced, never a second fill of its own.
-  const pours = buildBoardPourFills(copper, {
+  const fill = {
     board,
     freeHoles,
     pours: boardPourSpecs(
@@ -254,17 +321,9 @@ export function loadPcbProjection(params: {
       keepoutAreas.keepouts,
       zonePourNets(board, Object.fromEntries(netNames)),
     ),
-  });
+  };
 
-  const ratsnest = computeRatsnest({
-    ...copper,
-    netNames,
-    netClasses: board.netClasses,
-    perNetClassAssignments: board.perNetClassAssignments,
-    pours,
-  });
-
-  return {
+  const projection: UnfilledPcbProjection["projection"] = {
     designId: params.designId,
     revision: params.revision,
     board,
@@ -279,12 +338,12 @@ export function loadPcbProjection(params: {
     overlayShapes,
     zones,
     keepouts,
-    ratsnest,
     netNames: Object.fromEntries(netNames),
     padNets,
     unmatchedNetPins,
     unresolvedFootprints: collectUnresolvedFootprints(placements),
     warnings: [
+      ...restaged,
       // Pad-correlation warnings, then the zone / keepout derivation ones (a
       // zone off the stackup, an invalid ring, an unresolved net, a netless
       // board fill) — surfaced rather than swallowed by the derivation.
@@ -310,4 +369,5 @@ export function loadPcbProjection(params: {
         .map((warning) => `${warning.code}: ${warning.detail}`),
     ],
   };
+  return { projection, copper, fill };
 }

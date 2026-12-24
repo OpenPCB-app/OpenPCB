@@ -49,7 +49,7 @@ function copperReferences(command: DesignerCommand, judge: NetReferenceJudge): F
       const failure = routeReferences(route, `routeOperations[${index}].`, judge);
       if (failure) return failure;
     }
-  } else if (["pcb_add_manual_via", "pcb_add_free_pad", "pcb_update_free_pad"].includes(command.type)) {
+  } else if (["pcb_add_manual_via", "pcb_add_free_pad", "pcb_update_free_pad", "pcb_update_trace", "pcb_update_via"].includes(command.type)) {
     return idField(asRecord(command)?.netId, "netId", judge);
   } else return routeReferences(command, "", judge);
   return null;

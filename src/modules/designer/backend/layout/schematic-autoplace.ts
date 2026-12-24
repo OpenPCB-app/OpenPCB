@@ -57,8 +57,15 @@ const HUB_THRESHOLD = 6; // nets with more members are buses → skip clustering
 const MAX_CLUSTER_COLS = 6; // cap per-cluster grid width
 // Wrap cluster blocks into a fresh band past this width so a power-dominated
 // circuit (many small/singleton blocks) forms a compact 2-D grid instead of
-// one long horizontal row.
-const DEFAULT_MAX_BAND_WIDTH_NM = 140_000_000; // 140 mm
+// one long horizontal row. A large circuit gets a wider sheet, in the shape of
+// a landscape page, instead of a tall strip.
+const MIN_BAND_WIDTH_NM = 140_000_000; // 140 mm
+const PAGE_ASPECT = 1.5;
+
+function bandWidthFor(parts: readonly AutoplacePart[], channel: number): number {
+  const area = parts.reduce((sum, { extent }) => sum + (2 * extent.halfW + channel) * (2 * extent.halfH + channel), 0);
+  return Math.max(MIN_BAND_WIDTH_NM, Math.sqrt(area * PAGE_ASPECT));
+}
 const CONNECTOR_PREFIXES = new Set(["J", "P", "CN", "CON"]);
 
 // ───────────────────────── deterministic ref ordering ─────────────────────
@@ -341,7 +348,7 @@ export function autoplaceSchematic(input: AutoplaceInput): AutoplaceResult {
   const grid = input.gridNm ?? SCHEMATIC_GRID_NM;
   const channel = input.channelNm ?? DEFAULT_CHANNEL_STEPS * grid;
   const origin = input.originNm ?? { x: 0, y: 0 };
-  const maxBandWidth = input.maxBandWidthNm ?? DEFAULT_MAX_BAND_WIDTH_NM;
+  const maxBandWidth = input.maxBandWidthNm ?? bandWidthFor(input.parts, channel);
   const positions = new Map<string, { x: number; y: number }>();
 
   const parts = [...input.parts].sort((a, b) =>

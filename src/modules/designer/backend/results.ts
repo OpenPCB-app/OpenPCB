@@ -67,6 +67,10 @@ const FAILURE_PARSERS: {
       ? { ok: false, code: "OPERATION_IDENTITY_CONFLICT", commandId }
       : null;
   },
+  COMMAND_FAILED: (rec) => {
+    const detail = text(rec, "detail");
+    return detail ? { ok: false, code: "COMMAND_FAILED", detail } : null;
+  },
   PCB_COPPER_ILLEGAL: (rec) => {
     const detail = text(rec, "detail");
     // The row was written by `pcbCopperIllegal` from this process's own DRC
@@ -117,6 +121,20 @@ const FAILURE_PARSERS: {
           partId,
           missingPinNumbers: missing as string[],
         }
+      : null;
+  },
+  FOOTPRINT_NOT_AVAILABLE: (rec) => {
+    const partId = text(rec, "partId");
+    const footprintId = text(rec, "footprintId");
+    return partId && footprintId
+      ? { ok: false, code: "FOOTPRINT_NOT_AVAILABLE", partId, footprintId }
+      : null;
+  },
+  INVALID_PIN_MAP: (rec) => {
+    const partId = text(rec, "partId");
+    const detail = text(rec, "detail");
+    return partId && detail
+      ? { ok: false, code: "INVALID_PIN_MAP", partId, detail }
       : null;
   },
   PIN_NOT_FOUND: (rec) => {
@@ -369,6 +387,15 @@ export function conflict(
     ok: false,
     code: "REVISION_CONFLICT",
     conflict: { expected, actual },
+  };
+}
+
+export function commandFailed(error: unknown): DesignerDispatchResult {
+  const cause = error instanceof Error ? error.message : String(error);
+  return {
+    ok: false,
+    code: "COMMAND_FAILED",
+    detail: `OpenPCB ran into an error and changed nothing (${cause})`,
   };
 }
 

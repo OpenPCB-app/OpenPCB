@@ -115,6 +115,7 @@ function digestInput(projection: DesignerPcbProjection): unknown {
       id: t.id,
       layer: t.layer,
       widthMm: q(t.widthMm),
+      netId: t.netId,
       netName: t.netName ?? null,
       // integer nm already — no quantization, and no float path to introduce noise
       points: t.pointsNm.map((pt) => [pt.x, pt.y]),
@@ -127,6 +128,7 @@ function digestInput(projection: DesignerPcbProjection): unknown {
       drillMm: q(v.drillMm),
       fromLayer: v.fromLayer ?? null,
       toLayer: v.toLayer ?? null,
+      netId: v.netId,
       netName: v.netName ?? null,
     })),
     zones: byKey(projection.zones ?? [], (z) => z.id),
@@ -142,9 +144,8 @@ function digestInput(projection: DesignerPcbProjection): unknown {
  * sha256 over the canonical content projection.
  *
  * Deliberately EXCLUDED: `viewState` (and everything in it, including the persisted
- * auto-layout config), `ratsnest` and `netNames` (derived per read, and net ids are
- * ephemeral by design), `revision`, overlay silkscreen text/shapes (cosmetic — they cannot
- * invalidate a placement or a route).
+ * auto-layout config), `ratsnest` and `netNames` (derived per read), `revision`, overlay
+ * silkscreen text/shapes (cosmetic — they cannot invalidate a placement or a route).
  */
 export function computeBoardContentDigest(projection: DesignerPcbProjection): string {
   return createHash("sha256").update(canonicalJson(digestInput(projection))).digest("hex");

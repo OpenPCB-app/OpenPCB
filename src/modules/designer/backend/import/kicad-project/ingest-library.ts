@@ -8,13 +8,14 @@
  * the existing library `commitKicadImport` pipeline.
  *
  * Pairing strategy:
- *   - Schematic symbol instances carry `(lib_id "Lib:Part")` and a Reference
- *     property (refdes). PCB footprint blocks carry `lib_id` (first quoted
- *     arg) and a Reference property. We pair them by refdes.
+ *   - `linkFootprints` has put every board footprint under the reference
+ *     designator of its schematic part. A part without one is imported as a
+ *     symbol with the library's placeholder footprint.
  *   - A board block is a placed instance: it is un-rotated and un-flipped to
  *     its library form first. Two instances of one lib_id can still differ
  *     (an edited pad), so the cache key includes the footprint's content.
- *   - Each distinct (symbol, footprint content) is committed once. Reuse of an
+ *   - Each distinct (symbol content, footprint content) is committed once: two
+ *     sheets can hold different versions of the symbol of one lib_id. Reuse of an
  *     existing library row is `commitKicadImport`'s, by content hash; a lib_id
  *     alone never proves that a stored footprint is the one on this board.
  */
@@ -22,28 +23,26 @@
 import type { CoreBackendModuleContext } from "../../../../../core/contracts/modules/backend-module";
 import { commitKicadImport } from "../../../../library/backend/import/commit-kicad";
 import { readPreviewFrame } from "../../../../library/backend/import/frame-qualification";
-import {
-  type SExpr,
-  findNodes,
-  getStringValue,
-  parseSexpr,
-} from "@openpcb/kicad-parsers";
+import { type SExpr, findNodes, parseSexpr } from "@openpcb/kicad-parsers";
 import { footprintContentKey } from "../../../../../shared/kicad-frame/footprint-content-key";
 import { parseImportBundle } from "../../../../library/backend/import/inspect-kicad";
-import type { ParsedKicadSchematic } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
 import type {
   ParsedKicadPcb,
   ParsedKicadPcbFootprint,
 } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import { footprintSide } from "./insert-pcb";
 import { type KicadBoardFrame, selectBoardFrame } from "./kicad-frame";
+import type { KicadComponent } from "./sheet-instances";
 
 export interface IngestionLogEntry {
   symbolLibId: string;
-  footprintLibId: string;
+  /** Null for a part that has no footprint on the board. */
+  footprintLibId: string | null;
   componentId: string;
   reused: boolean;
   refdeses: string[];
+  /** What the library form leaves out of the KiCad footprint, one sentence each. */
+  footprintLosses: string[];
 }
 
 export interface IngestionResult {
@@ -51,14 +50,16 @@ export interface IngestionResult {
   componentByRefdes: Map<string, string>;
   /** Full ledger of ingestions for the import report. */
   entries: IngestionLogEntry[];
-  /** Refdeses that could not be resolved (no symbol or no footprint match). */
+  /** Refdeses that could not be resolved at all. */
   unresolved: Array<{ refdes: string; reason: string }>;
+  /** Imported as a symbol only; the reason is null when the board has none. */
+  withoutFootprint: Array<{ refdes: string; reason: string | null }>;
   /** lib_ids whose placed instances differ, so more than one footprint was added. */
   variantFootprintLibIds: string[];
 }
 
 export interface IngestionPlanInput {
-  schematics: ParsedKicadSchematic[];
+  components: readonly KicadComponent[];
   pcb: ParsedKicadPcb;
   /** Every `(footprint …)` node in file order (`readBoardFootprintNodes`). */
   footprintNodes: readonly SExpr[][];
@@ -98,84 +99,93 @@ export function ingestProjectComponents(
     componentByRefdes: new Map(),
     entries: [],
     unresolved: [],
+    withoutFootprint: [],
     variantFootprintLibIds: [],
   };
   const entryByPair = new Map<string, IngestionLogEntry>();
   const contentKeysByLibId = new Map<string, Set<string>>();
-  const symbolNodeByLibId = collectSymbolNodes(input.schematics);
   const footprintByRefdes = new Map<string, ParsedKicadPcbFootprint>();
   for (const fp of input.pcb.footprints) {
     if (!footprintByRefdes.has(fp.reference))
       footprintByRefdes.set(fp.reference, fp);
   }
 
-  // Iterate every schematic symbol instance across all sheets.
-  for (const sheet of input.schematics) {
-    for (const symbol of sheet.symbols) {
-      if (result.componentByRefdes.has(symbol.reference)) {
-        continue; // already resolved on a previous sheet
-      }
-      const unresolved = (reason: string): void => {
-        result.unresolved.push({ refdes: symbol.reference, reason });
-      };
-      const footprint = footprintByRefdes.get(symbol.reference);
-      if (!footprint) {
-        unresolved(`No PCB footprint found for refdes '${symbol.reference}'.`);
-        continue;
-      }
-      const symbolNode = symbolNodeByLibId.get(symbol.libId);
-      if (!symbolNode) {
-        unresolved(
-          `Schematic lib_symbols missing definition for '${symbol.libId}'.`,
-        );
-        continue;
-      }
-      const placedNode = input.footprintNodes[footprint.sourceIndex];
-      const footprintNode = placedNode
-        ? input.frame.footprintToLibraryForm(
-            placedNode,
-            footprintSide(footprint),
-            { copperLayerCount: input.pcb.copperLayerCount },
-          )
-        : null;
-      if (!footprintNode) {
-        unresolved(
-          `PCB has no usable footprint block for lib_id '${footprint.libId}'.`,
-        );
-        continue;
-      }
-
-      // The first two entries are the tag and the lib_id.
-      const contentKey = footprintContentKey(footprintNode.slice(2));
-      const pairKey = `${symbol.libId}::${footprint.libId}::${contentKey}`;
-      let entry = entryByPair.get(pairKey);
-      if (!entry) {
-        try {
-          entry = {
-            symbolLibId: symbol.libId,
-            footprintLibId: footprint.libId,
-            ...ingestSinglePair(ctx, {
-              symbolLibId: symbol.libId,
-              footprintLibId: footprint.libId,
-              symbolNode,
-              footprintNode,
-            }),
-            refdeses: [],
-          };
-        } catch (error) {
-          unresolved(
-            `Ingestion failed for ${symbol.libId} / ${footprint.libId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          continue;
-        }
-        entryByPair.set(pairKey, entry);
-        result.entries.push(entry);
-        const keys = contentKeysByLibId.get(footprint.libId) ?? new Set();
-        contentKeysByLibId.set(footprint.libId, keys.add(contentKey));
-      }
-      entry.refdeses.push(symbol.reference);
-      result.componentByRefdes.set(symbol.reference, entry.componentId);
+  const ingest = (
+    libId: string,
+    symbolNode: SExpr[],
+    footprint: { libId: string; node: SExpr[] } | null,
+  ): IngestionLogEntry => {
+    // The first two entries are the tag and the lib_id.
+    const contentKey = footprint
+      ? footprintContentKey(footprint.node.slice(2))
+      : "";
+    const symbolContent = serializeKicadSexpr(symbolNode);
+    const pairKey = `${symbolContent}::${footprint?.libId}::${contentKey}`;
+    const known = entryByPair.get(pairKey);
+    if (known) return known;
+    const entry: IngestionLogEntry = {
+      symbolLibId: libId,
+      footprintLibId: footprint?.libId ?? null,
+      ...ingestSinglePair(ctx, {
+        symbolLibId: libId,
+        symbolContent,
+        footprint,
+      }),
+      refdeses: [],
+    };
+    entryByPair.set(pairKey, entry);
+    result.entries.push(entry);
+    if (footprint) {
+      const keys = contentKeysByLibId.get(footprint.libId) ?? new Set();
+      contentKeysByLibId.set(footprint.libId, keys.add(contentKey));
     }
+    return entry;
+  };
+  const reasonOf = (error: unknown) =>
+    error instanceof Error ? error.message : String(error);
+
+  for (const { reference, symbolNode, units } of input.components) {
+    const { libId } = units[0]!.symbol;
+    if (!symbolNode) {
+      result.unresolved.push({
+        refdes: reference,
+        reason: `Schematic lib_symbols missing definition for '${libId}'.`,
+      });
+      continue;
+    }
+    const placed = footprintByRefdes.get(reference);
+    const placedNode = placed && input.footprintNodes[placed.sourceIndex];
+    const node = placedNode
+      ? input.frame.footprintToLibraryForm(placedNode, footprintSide(placed), {
+          copperLayerCount: input.pcb.copperLayerCount,
+        })
+      : null;
+    let entry: IngestionLogEntry | null = null;
+    let reason = placed
+      ? `PCB has no usable footprint block for lib_id '${placed.libId}'.`
+      : null;
+    if (placed && node) {
+      try {
+        entry = ingest(libId, symbolNode, { libId: placed.libId, node });
+      } catch (error) {
+        reason = `Ingestion failed for ${libId} / ${placed.libId}: ${reasonOf(error)}`;
+      }
+    }
+    // The circuit needs the part, whatever is wrong with its footprint.
+    if (!entry) {
+      try {
+        entry = ingest(libId, symbolNode, null);
+        result.withoutFootprint.push({ refdes: reference, reason });
+      } catch (error) {
+        result.unresolved.push({
+          refdes: reference,
+          reason: `Ingestion failed for ${libId}: ${reasonOf(error)}`,
+        });
+        continue;
+      }
+    }
+    entry.refdeses.push(reference);
+    result.componentByRefdes.set(reference, entry.componentId);
   }
 
   result.variantFootprintLibIds = [...contentKeysByLibId]
@@ -184,72 +194,70 @@ export function ingestProjectComponents(
   return result;
 }
 
-function collectSymbolNodes(
-  schematics: ParsedKicadSchematic[],
-): Map<string, SExpr[]> {
-  const out = new Map<string, SExpr[]>();
-  for (const sheet of schematics) {
-    const raw = sheet.libSymbolsRaw;
-    if (!Array.isArray(raw)) continue;
-    for (const child of findNodes(raw, "symbol")) {
-      const libId = getStringValue(child, 1);
-      if (!libId || out.has(libId)) continue;
-      out.set(libId, child);
-    }
-  }
-  return out;
-}
-
 interface IngestSinglePairInput {
   symbolLibId: string;
-  footprintLibId: string;
-  symbolNode: SExpr[];
-  footprintNode: SExpr[];
+  symbolContent: string;
+  footprint: { libId: string; node: SExpr[] } | null;
 }
 
 function ingestSinglePair(
   ctx: CoreBackendModuleContext,
   input: IngestSinglePairInput,
-): { componentId: string; reused: boolean } {
-  const symbolContent = serializeKicadSexpr(input.symbolNode);
-  const footprintContent = synthesizeFootprintContent(input.footprintNode);
-  const symbolFileName = sanitizeFileName(input.symbolLibId) + ".kicad_sym";
-  const footprintFileName =
-    sanitizeFileName(input.footprintLibId) + ".kicad_mod";
+): Pick<IngestionLogEntry, "componentId" | "reused" | "footprintLosses"> {
+  const symbolLibrary = {
+    fileName: sanitizeFileName(input.symbolLibId) + ".kicad_sym",
+    content: input.symbolContent,
+  };
+  const footprints = input.footprint
+    ? [
+        {
+          fileName: sanitizeFileName(input.footprint.libId) + ".kicad_mod",
+          content: synthesizeFootprintContent(input.footprint.node),
+        },
+      ]
+    : [];
 
   // Parse the synthetic bundle to obtain the deterministic IDs that
   // commitKicadImport uses for selection.
-  const bundle = parseImportBundle({
-    symbolLibrary: { fileName: symbolFileName, content: symbolContent },
-    footprints: [{ fileName: footprintFileName, content: footprintContent }],
-  });
+  const bundle = parseImportBundle({ symbolLibrary, footprints });
   const symbol = bundle.normalizedSymbols[0];
   const footprint = bundle.normalizedFootprints[0];
-  if (!symbol || !footprint) {
+  if (!symbol || (input.footprint && !footprint)) {
     throw new Error(
       "Synthesized import bundle produced no symbol or footprint",
     );
   }
 
-  const result = commitKicadImport(ctx, {
-    symbolLibrary: { fileName: symbolFileName, content: symbolContent },
-    footprints: [{ fileName: footprintFileName, content: footprintContent }],
-    selection: {
-      symbolId: symbol.id,
-      footprintId: footprint.id,
+  const result = commitKicadImport(
+    ctx,
+    {
+      symbolLibrary,
+      footprints,
+      selection: {
+        symbolId: symbol.id,
+        footprintId: footprint?.id ?? "",
+      },
+      component: {
+        name: symbol.name,
+        description: `Imported from KiCad project (${input.symbolLibId})`,
+        tags: [
+          "imported-from-kicad",
+          // Marker tags the inspect report uses to say which parts look known.
+          `kicad-lib-id:${input.symbolLibId}`,
+          ...(input.footprint
+            ? [`kicad-footprint-id:${input.footprint.libId}`]
+            : []),
+        ],
+      },
     },
-    component: {
-      name: symbol.name,
-      description: `Imported from KiCad project (${input.symbolLibId})`,
-      tags: [
-        "imported-from-kicad",
-        // Marker tags the inspect report uses to say which parts look known.
-        `kicad-lib-id:${input.symbolLibId}`,
-        `kicad-footprint-id:${input.footprintLibId}`,
-      ],
-    },
-  });
-  return { componentId: result.componentId, reused: result.reused };
+    { allowPinless: true },
+  );
+  return {
+    componentId: result.componentId,
+    reused: result.reused,
+    footprintLosses:
+      footprint?.warnings.map((warning) => warning.message) ?? [],
+  };
 }
 
 function sanitizeFileName(libId: string): string {

@@ -44,7 +44,7 @@ import {
   type DrcWorkerProgress,
 } from "../../../../shared/drc/worker/drc-worker-client";
 import { DrcCancelledError } from "../../../../shared/drc/types";
-import { drcEngineVersion } from "../../../../shared/drc/engine-version";
+import { currentDrcEngineVersion } from "../../../../shared/drc/engine-version";
 import { saveDrcResult, type SaveDrcOptions } from "../drc-results";
 import { computeBoardContentDigest } from "../pcb/board-content-digest";
 import {
@@ -84,6 +84,11 @@ export interface DrcRunService {
   start(designId: string): Promise<DrcRunSnapshot>;
   /** Start (or join) and resolve with the report the run produced. */
   runAndWait(designId: string): Promise<DrcReport>;
+  /**
+   * The same engine over a board that is not stored (a tried edit). Nothing is
+   * persisted and no run record exists; it shares the worker's own queue.
+   */
+  checkProjection(projection: DesignerPcbProjection, signal?: AbortSignal): Promise<DrcReport>;
   get(runId: string): DrcRunSnapshot | null;
   cancel(runId: string, reason?: DrcRunCancelReason): DrcRunSnapshot | null;
   subscribe(runId: string, listener: DrcRunListener): () => void;
@@ -329,9 +334,7 @@ export function createDrcRunService(params: {
           : {
               contentDigest: run.contentDigest,
               optionsDigest: run.optionsDigest,
-              engineVersion: drcEngineVersion(
-                process.env.OPENPCB_APP_VERSION ?? "dev",
-              ),
+              engineVersion: currentDrcEngineVersion(),
               rawFootprintDigest: run.rawFootprintDigest,
             },
       );
@@ -496,6 +499,12 @@ export function createDrcRunService(params: {
     async runAndWait(designId) {
       const run = await startRun(designId);
       return run.settled;
+    },
+
+    async checkProjection(projection, signal) {
+      if (disposed) throw new DrcRunCancelledError("shutdown");
+      const rawFootprints = await buildRawFootprintEntries(ctx, projection);
+      return runDrcOnWorker({ projection, rawFootprints }, signal ? { signal } : {});
     },
 
     get(runId) {

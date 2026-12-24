@@ -5,13 +5,18 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type { CoreBackendModuleContext } from "../../../core/contracts/modules/backend-module";
 import { NotFoundError } from "../../../core/contracts/errors";
 import { MODULE_SDK_TOKENS } from "../../../sdks";
-import type { DesignerSDK } from "../../../sdks/designer";
+import type { DesignerSDK, GerberExportOptions } from "../../../sdks/designer";
 import type { LibrarySDK } from "../../../sdks/library";
 import { getActiveDesignId } from "./active-design";
-import { buildExportBundle } from "./export";
+import { buildExportBundle, exportSummary } from "./export";
+import { packZip } from "./export/zip";
 import { pushCloudSnapshot, readLinkPublic } from "./cloud-sync";
 import { buildBoardSnapshot as buildBoardSnapshotFromProjection } from "./pcb/board-snapshot";
+import { buildRawFootprintLookup } from "./pcb/raw-footprint-lookup";
+import { DEFAULT_COURTYARD_FALLBACK_MM } from "../../../shared/drc/checks/courtyard";
+import { localCourtyardBoxMm } from "../../../shared/pcb-geometry/courtyard-box";
 import { DrcRunCancelledError, resolveDrcRunService } from "./drc/run-service";
+import { readStoredDrcState } from "./drc/stored-state";
 import { runErc } from "./erc/erc-engine";
 import {
   commitKicadProjectImport,
@@ -44,7 +49,36 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
     return tagged[0]?.id ?? null;
   };
 
+  const exportOf = async (designId: string, options: GerberExportOptions = {}) => {
+    assertQualifiedManufacturing();
+    const [head, pcb] = [
+      await store.getDesignHead(designId),
+      await store.getPcbProjection(designId),
+    ];
+    if (!head || !pcb) return null;
+    assertNetIdentityExportable(pcb);
+    assertFootprintFramesExportable(
+      await store.getFootprintFrameReport(designId, pcb),
+    );
+    const { artifacts, ...bundle } = buildExportBundle(
+      pcb,
+      await store.getSchematicProjection(designId),
+      options,
+      await store.listBomOverrides(designId),
+      head.updatedAt,
+      head.name,
+    );
+    const drc = await readStoredDrcState(ctx, pcb);
+    return {
+      summary: exportSummary({ ...bundle, artifacts }, drc),
+      revision: pcb.revision,
+      updatedAt: head.updatedAt,
+      artifacts,
+    };
+  };
+
   return {
+    copyDesign: (designId, input) => store.copyDesign(designId, input),
     createDesign: (input) => store.createDesign(input),
     createDesignOperation: (input, identity) => store.createDesignOperation(input, identity),
     getDesignCreationReceipt: (identity) => store.getDesignCreationReceipt(identity),
@@ -64,6 +98,9 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
       store.dispatchCommand(designId, envelope, undefined, capture),
     dispatchOperation: (designId, envelope, identity, capture) =>
       store.dispatchOperation(designId, envelope, identity, capture),
+    previewCommand: (designId, command, sessionId) =>
+      store.previewCommand(designId, command, sessionId),
+    peekHistory: (designId, sessionId) => store.peekHistory(designId, sessionId),
     getOperationReceipt: (commandId, identity) =>
       store.getOperationReceipt(commandId, identity),
     listOperationReceipts: (actorScope, operationId) =>
@@ -78,6 +115,7 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
       if (!projection) return null;
       return runErc(projection);
     },
+    checkSchematicProjection: (projection) => runErc(projection),
     getProjectionAndErc: async (designId) => {
       // Fetch ONCE so the returned projection and ERC report describe the same
       // revision; the pure runErc closes over this exact object.
@@ -101,6 +139,18 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
         if (error instanceof DrcRunCancelledError) return null;
         throw error;
       }
+    },
+    checkPcbProjection: (projection, signal) =>
+      drcRuns.checkProjection(projection, signal),
+    getCourtyardBoxes: async (projection) => {
+      const lookup = await buildRawFootprintLookup(ctx, projection);
+      const fallbackMm = projection.board.designRules.dfm?.courtyardFallbackMm ?? DEFAULT_COURTYARD_FALLBACK_MM;
+      return Object.fromEntries(
+        projection.placements.flatMap((placement) => {
+          const box = localCourtyardBoxMm(placement, lookup, fallbackMm);
+          return box ? [[placement.id, box]] : [];
+        }),
+      );
     },
     inspectKicadProject: async (archiveFileName, archiveBytes) => {
       const { report } = await inspectKicadProjectFromBytes(
@@ -136,35 +186,17 @@ export function buildDesignerSdk(ctx: CoreBackendModuleContext): DesignerSDK {
       return buildBoardSnapshotFromProjection(projection);
     },
     getBomProjection: (designId) => store.getBomProjection(designId),
-    getManufacturingExportSummary: async (designId, options) => {
-      assertQualifiedManufacturing();
-      const pcb = await store.getPcbProjection(designId);
-      if (!pcb) return null;
-      assertNetIdentityExportable(pcb);
-      assertFootprintFramesExportable(
-        await store.getFootprintFrameReport(designId, pcb),
-      );
-      const schematic = await store.getSchematicProjection(designId);
-      const overrides = await store.listBomOverrides(designId);
-      const head = await store.getDesignHead(designId);
-      const bundle = buildExportBundle(
-        pcb,
-        schematic,
-        options ?? {},
-        overrides,
-        head?.updatedAt,
-        head?.name,
-      );
-      // Sizes only — the artifact text stays here. Callers wanting the bytes
-      // use the HTTP export route, which streams a ZIP.
+    getManufacturingExportSummary: async (designId, options) =>
+      (await exportOf(designId, options))?.summary ?? null,
+    getManufacturingExportFiles: async (designId, options) => {
+      const exported = await exportOf(designId, options);
+      if (!exported) return null;
+      const { summary, revision, artifacts, updatedAt } = exported;
       return {
-        bundleName: bundle.bundleName,
-        warnings: bundle.warnings,
-        files: bundle.artifacts.map((artifact) => ({
-          kind: artifact.kind,
-          fileName: artifact.fileName,
-          bytes: artifact.text.length,
-        })),
+        summary,
+        revision,
+        files: artifacts.map(({ fileName, text }) => ({ fileName, text })),
+        zip: packZip(artifacts, new Date(updatedAt)),
       };
     },
   };

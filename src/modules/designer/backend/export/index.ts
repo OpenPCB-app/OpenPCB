@@ -6,7 +6,9 @@ import type {
   GerberExportOptions,
   GerberExportResult,
   BomOverride,
+  DesignerStoredDrcState,
 } from "../../../../sdks/designer/types";
+import type { DesignerExportSummary } from "../../../../sdks/designer";
 import { buildBomCsv } from "./bom/writer";
 import { buildExcellonDrill } from "./excellon/writer";
 import {
@@ -16,10 +18,28 @@ import {
   type GerberLayerKind,
 } from "./gerber/writer";
 import { buildGerberJobFile, type GerberJobFileAttr } from "./gerber/job-file";
-import { buildPnpCsv } from "./pnp/writer";
+import { buildPnpCsv, rotationCorrectionWarning } from "./pnp/writer";
 import { runExportPreflight } from "./preflight";
+import { assertPadShapesExportable } from "./pad-shape-gate";
 import { exportBundleName } from "../../../../sdks/designer/pcb-helpers";
 import { AppError } from "../../../../core/contracts/errors";
+
+/** The bundle without its file texts, which can be megabytes. */
+export function exportSummary(
+  bundle: GerberExportResult,
+  drc: DesignerStoredDrcState,
+): DesignerExportSummary {
+  return {
+    bundleName: bundle.bundleName,
+    warnings: bundle.warnings,
+    drc,
+    files: bundle.artifacts.map((artifact) => ({
+      kind: artifact.kind,
+      fileName: artifact.fileName,
+      bytes: Buffer.byteLength(artifact.text),
+    })),
+  };
+}
 
 /**
  * Manufacturing export orchestrator.
@@ -64,7 +84,7 @@ export function buildExportBundle(
   const unsupportedVias = pcb.vias.filter((via) => via.viaType !== "through");
   if (unsupportedVias.length > 0) {
     throw new AppError(
-      "OpenPCB's drill export writes through drills only; blind/buried/micro vias cannot be manufactured from this export",
+      `OpenPCB's drill export writes through drills only; blind/buried/micro vias cannot be manufactured from this export. Vias to replace with through vias: ${unsupportedVias.length}`,
       422,
       "Unsupported via type",
       "https://openpcb.dev/problems/export-unsupported-via-type",
@@ -79,13 +99,15 @@ export function buildExportBundle(
   // (high-speed runway contract 15 §7; real multilayer emission is export backlog).
   if (pcb.board.layerCount > 4) {
     throw new AppError(
-      "OpenPCB's Gerber export writes at most four copper layers; this board has more and cannot be manufactured from this export",
+      `OpenPCB's Gerber export writes at most four copper layers; this board has ${pcb.board.layerCount} and cannot be manufactured from this export. Order it from the program it was drawn in, or move its copper to four layers`,
       422,
       "Unsupported layer count",
       "https://openpcb.dev/problems/export-unsupported-layer-count",
       { layerCount: pcb.board.layerCount },
     );
   }
+
+  assertPadShapesExportable(pcb);
 
   const bundleName = exportBundleName(pcb.designId, designName);
   const includeInner = pcb.board.layerCount === 4;
@@ -211,6 +233,8 @@ export function buildExportBundle(
       fileName: `${bundleName}-PnP.csv`,
       text: buildPnpCsv(pcb, schematic, bomOverrides),
     });
+    const corrected = rotationCorrectionWarning(pcb, schematic, bomOverrides);
+    if (corrected) warnings.push(corrected);
   }
 
   // Export-time preflight (fab minimums, missing outline, unsourced assembly

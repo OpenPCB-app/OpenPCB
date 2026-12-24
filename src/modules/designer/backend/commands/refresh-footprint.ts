@@ -1,6 +1,6 @@
 /**
- * `refresh_part_footprint`: re-snapshot the library's CURRENT default footprint
- * onto schematic parts. Position/rotation/pins stay; the PCB placement follows
+ * `refresh_part_footprint`: re-snapshot the library's CURRENT footprint (the
+ * default, or the one chosen per part) onto schematic parts. Position/rotation/pins stay; the PCB placement follows
  * on the next PCB sync (which keeps its position and refreshes its footprint).
  * Undo is the dispatcher's whole-projection patch diff — nothing to do here.
  *
@@ -11,6 +11,7 @@
 import { and, eq } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
+  DesignerDerivedNet,
   DesignerDispatchResult,
   DesignerPlacedPart,
   DesignerSchematicProjection,
@@ -27,19 +28,23 @@ import {
 
 type DbClient = BetterSQLite3Database<Record<string, unknown>>;
 
-function connectedPinIds(projection: DesignerSchematicProjection): Set<string> {
-  const connected = new Set<string>();
+/** Pin id to net, for every pin that is connected to anything. */
+export function connectedNets(
+  projection: DesignerSchematicProjection,
+): Map<string, DesignerDerivedNet> {
+  const connected = new Map<string, DesignerDerivedNet>();
   for (const net of projection.nets) {
     if (!netIsConnected(net)) continue;
-    for (const pinId of net.pinIds) connected.add(pinId);
+    for (const pinId of net.pinIds) connected.set(pinId, net);
   }
   return connected;
 }
 
-function missingPinNumbers(
+/** Numbers of the `connected` pins that have no pad in the footprint of `detail`. */
+export function missingPinNumbers(
   part: DesignerPlacedPart,
   detail: LibraryComponentPlacementDetail,
-  connected: Set<string>,
+  connected: { has(pinId: string): boolean },
 ): string[] {
   const padNumbers = new Set(
     (detail.footprint.preview?.pads ?? []).map((pad) => pad.number.trim()),
@@ -66,17 +71,25 @@ export function applyRefreshPartFootprint(params: {
   timestamp: string;
   projection: DesignerSchematicProjection;
   partIds: string[];
+  footprintIds?: Readonly<Record<string, string>>;
+  /** By part id. */
   details: ReadonlyMap<string, LibraryComponentPlacementDetail>;
 }): DesignerDispatchResult | null {
-  const { tx, designId, timestamp, projection, partIds, details } = params;
+  const { tx, designId, timestamp, projection, partIds, footprintIds, details } =
+    params;
   if (partIds.length === 0) return entityNotFound("", "part");
-  const connected = connectedPinIds(projection);
+  const connected = connectedNets(projection);
   const updates: Array<{ partId: string; footprintJson: string }> = [];
   for (const partId of partIds) {
     const part = projection.parts.find((p) => p.id === partId);
     if (!part) return entityNotFound(partId, "part");
-    const detail = details.get(part.componentId);
-    if (!detail) return componentNotFound(part.componentId);
+    const detail = details.get(partId);
+    const footprintId = footprintIds?.[partId];
+    if (!detail) {
+      return footprintId
+        ? { ok: false, code: "FOOTPRINT_NOT_AVAILABLE", partId, footprintId }
+        : componentNotFound(part.componentId);
+    }
     const missing = missingPinNumbers(part, detail, connected);
     if (missing.length > 0) return footprintPinMismatch(partId, missing);
     updates.push({

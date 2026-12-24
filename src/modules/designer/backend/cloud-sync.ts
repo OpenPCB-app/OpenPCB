@@ -64,6 +64,7 @@ const SCHEMATIC_COMMAND_TYPES = new Set([
   "update_primitive_text",
   "set_pin_electrical_intent",
   "duplicate_part",
+  "replace_part",
 ]);
 
 interface CloudCommand {
@@ -183,12 +184,12 @@ export async function mirrorCommand(
   }
 
   const command = opts.envelope.command;
-  if (command.type === "batch_commands" || command.type === "set_pin_electrical_intent" || command.type === "duplicate_part") {
+  if (command.type === "batch_commands" || command.type === "set_pin_electrical_intent" || command.type === "duplicate_part" || command.type === "replace_part") {
     // The cloud has no batch command, and mirroring the steps one by one would
     // advance the cloud revision N times for ONE local revision — every later
     // mirror would then 409. Reseed the cloud copy from the local projection
-    // instead (desktop-authoritative, one revision). Pin intent and duplicate
-    // commands also require a snapshot because the peer has no matching command.
+    // instead (desktop-authoritative, one revision). Pin intent, duplicate and
+    // replace commands also require a snapshot because the peer has no matching command.
     if (command.type === "batch_commands" && !command.commands.some((step) => SCHEMATIC_COMMAND_TYPES.has(step.type))) {
       logger.info("cloud-sync: skipping non-schematic batch", {
         designId: opts.designId,

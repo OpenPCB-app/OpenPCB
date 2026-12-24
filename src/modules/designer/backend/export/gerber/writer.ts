@@ -619,7 +619,7 @@ function emitMask(
   for (const warning of new Set(ctx.maskWarnings)) ctx.warnings.push(warning);
   for (const opening of ctx.maskOpenings) {
     if (opening.face !== side) continue;
-    const code = apers.allocate(opening.shape, "SolderMask");
+    const code = apers.allocate(opening.shape);
     out.push(`D${code}*`);
     out.push(`${xyOperand(opening.centerMm.x, opening.centerMm.y)}D03*`);
   }
@@ -650,7 +650,7 @@ function emitPaste(
   ): void => {
     const aperShape = expandPaste(base, expansionMm);
     if (!aperShape) return;
-    out.push(`D${apers.allocate(aperShape, "SolderPaste")}*`);
+    out.push(`D${apers.allocate(aperShape)}*`);
     out.push(`${xyOperand(center.x, center.y)}D03*`);
   };
   for (const record of ctx.records.pads) {
@@ -707,8 +707,8 @@ function shapeMinDim(shape: ApertureShape): number {
 
 /**
  * Emit the silkscreen artwork model for this face (DFM contract 11 §1.2 /
- * §1.4): every stroke as `D02` + `D01`s with a round `NonConductor` aperture of
- * the stroke width, then every filled shape as a `G36 … G37` region.
+ * §1.4): every stroke as `D02` + `D01`s with a round aperture of the
+ * stroke width, then every filled shape as a `G36 … G37` region.
  *
  * Aperture allocation order IS model order, which is what keeps a board whose
  * only silk is overlay lines / polylines / text byte-identical to S11. The
@@ -725,10 +725,10 @@ function emitSilk(
   for (const stroke of ctx.silk.strokes) {
     if (stroke.face !== side) continue;
     if (stroke.pointsMm.length < 2) continue;
-    const code = apers.allocate(
-      { kind: "circle", diameterMm: stroke.widthMm },
-      "NonConductor",
-    );
+    const code = apers.allocate({
+      kind: "circle",
+      diameterMm: stroke.widthMm,
+    });
     out.push(`D${code}*`);
     // G01 = linear interpolation mode (default in many fab tools but
     // explicit is safer for spec compliance).
