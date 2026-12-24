@@ -190,8 +190,9 @@ pad from a BGA pad when both are copper on the same layer.
 
 ### 3.3 The rule
 
-**Every layer in the stackup carries a fixed `.FileFunction`, and every primitive carries an
-`.AperFunction` derived from its type.** Both are properties of the layer model and the primitive
+**Every layer in the stackup carries a fixed `.FileFunction`, and every primitive on a copper or
+outline layer carries an `.AperFunction` derived from its type.** Mask, paste and legend
+apertures have none. Both are properties of the layer model and the primitive
 model respectively, not decisions made at export time. If the export code has to infer either
 one, the model is missing a field.
 

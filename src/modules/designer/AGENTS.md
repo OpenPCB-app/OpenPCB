@@ -28,6 +28,7 @@ code.
 | Dataset capture             | `backend/capture/`                    |
 | Schematic canvas            | `frontend/components/SchematicCanvas.tsx` |
 | PCB canvas                  | `frontend/pcb/PcbCanvas.tsx`          |
+| Local autorouter (panel, run, failure texts) | `frontend/pcb/autoroute/`, `backend/routing/route-proposal.ts` |
 | Auto Layout (dialog, run state, preview) | `frontend/pcb/autolayout/` |
 | Auto Layout backend (client, apply, routes) | `backend/autolayout/` |
 
@@ -37,7 +38,8 @@ code.
 - **DesignerStore** — design CRUD, command dispatch, history.
 - **Projection** — read-only `DesignerSchematicProjection` / `DesignerPcbProjection`.
 - **ECS world** — schematic parts, wires and labels as entities + components; patches drive undo.
-- **Revision-based OCC** — `baseRevision` on the envelope; `REVISION_CONFLICT` on mismatch.
+- **Revision-based OCC** — `baseRevision` on the envelope; `REVISION_CONFLICT` on mismatch. An error
+  thrown while a command runs is `COMMAND_FAILED` with its cause; nothing was changed.
 - Command log provides idempotency: a duplicate `commandId` replays the logged result (success, rejection or conflict) without re-executing; a different payload under the same id returns `REVISION_CONFLICT`.
 
 ## IDENTITY — read this before persisting anything
@@ -164,7 +166,12 @@ its name in the serializer's known-key list (a missing name fails `tsc`).
   membership. `VIA_TYPE_UNSUPPORTED` fires for every non-through via on every fabricator (the export
   writes one through-drill file and REFUSES such boards with a 422); `VIA_ASPECT_RATIO` is
   `boardThicknessMm / drillMm` for through vias only. Fab rows in `fab-presets.ts` are sourced with
-  fetch dates — never add a number without its source.
+  fetch dates — never add a number without its source. Rows that depend on copper weight are read
+  through `fabPresetOn(layer, board)`, never from `FAB_PRESETS` directly; `copperWeightOn` is the one
+  weight of a layer (an undeclared inner weight is the fabricator's default, never the outer weight).
+- **Whether a stored DRC report still holds is decided in `drc/freshness.ts`** (contract 09 §4), not
+  by comparing revisions: a new `DRC_ENGINE_VERSION`, changed options or an edited library footprint
+  make it stale at the same revision.
 - **Candidate discovery is indexed; the exhaustive enumeration is the oracle (S9,
   `docs/pcb-hardening/08-broad-phase-contract.md`).** `buildDrcItems` builds a per-kind uniform
   grid (`broad-phase.ts`: `near` / `nearPolyline`, trace entries filed per sub-segment) and a
@@ -198,7 +205,8 @@ its name in the serializer's known-key list (a missing name fails `tsc`).
   context's own copper records; the connectivity graph's pour nodes and `checks/copper-pour.ts`
   (`ISOLATED_COPPER_ISLAND` = the island's S1 component has no pad, `ZONE_FILL_FAILED` for a
   failed fill) both read it, so the DRC never runs the fill twice and never disagrees with itself
-  (`docs/pcb-hardening/04-copper-pour-contract.md` §9–§10).
+  (`docs/pcb-hardening/04-copper-pour-contract.md` §9–§10). The kernel remembers fills by their
+  whole input and hands out the same islands again: never change an island in place.
   Since S12 (`docs/pcb-hardening/11-dfm-contract.md`) the context also owns the DFM inputs:
   `silkArtwork()` and `maskIndex(face)` — built by `src/shared/rendering/pcb/artwork/`
   (`buildSilkArtwork`, `buildMaskOpenings`), the SAME model the Gerber writer emits, so a silk or
@@ -249,7 +257,7 @@ its name in the serializer's known-key list (a missing name fails `tsc`).
   sublevel intervals (`pcb-geometry/segment-sublevel.ts`): `coupled = {g ≤ G}`, `tight = {g <
   t − tol}` (both gate-free), `wide` on near-parallel (≤ 15°) strips only, `DIFF_PAIR_GAP` = max
   over members of the off-band coupled length, uncoupled per member (2D), skew for two-pin members
-  only. The ONE diff-pair identity is `drc/diff-pair-resolver.ts` (`_P/_N`, `_+/_-`, `+/-`; bare
+  only. The ONE diff-pair identity is `drc/diff-pair-resolver.ts` (`_DP/_DN`, `_P/_N`, `_+/_-`, `+/-`; bare
   `P/N` never pairs; ambiguity and conflicting rows are `DRC_RULE_*` rows); the frontend
   `tools/diff-pair.ts` re-exports it, and the route / tune gauges read `use-net-path-lengths.ts`
   over the same kernels. Defaults live in `DIFF_PAIR_DEFAULTS` only. Every code here is
@@ -465,8 +473,9 @@ cross-repo parity checks instead of standing up a runtime.
   tool change and a refused command. A selected tool with nothing started does not hold.
 - Text the user is typing survives a refresh: inline fields use `useFieldDraft`. The design-rules
   dialog saves on the revision it was opened on, so rules changed elsewhere are reported first.
-- A refused edit is retained too, and pauses the lane, unless its caller passes `refusalShown`
-  because it tells the user why. The PCB canvas does: a refused width must not stop the next edit.
+- A refused edit wrote nothing, so it is not retained and does not pause the lane. Every caller of
+  `dispatchCommand` must therefore show the message of the error it gets. In the schematic that is
+  `setError`; the next command, undo or redo clears it.
 - A deleted design's lane is closed (`queue.close`): late edits for it are declined, not retained.
 - The command coordinator records the revisions this tab produced, which is how their echoes are
   ignored. A dispatch that bypasses it (the design-rules dialog) costs one redundant refresh.
@@ -475,6 +484,7 @@ cross-repo parity checks instead of standing up a runtime.
 
 - History is keyed `${designId}:${sessionId}` (`historySessionKey`); `undo`/`redo` only see the stack of the session id they are given, else `HISTORY_EMPTY`.
 - The UI uses fixed module-constant ids so history survives remounts: `designer-ui-session` (`useDesignerWorkspace`, schematic) and `designer-pcb-session` (`usePcbWorkspace`; `dispatchEnvelope` routes every `pcb_*` command there). Schematic and PCB therefore have separate stacks; Cmd+Z in one view never reverts the other view's edits.
+- One press is one step: a press during an undo or redo waits in the command lane instead of being dropped, and a press too many does nothing. Do not disable the buttons or keys while history is busy.
 - Stacks persist in `designer_session_histories` (written in the command transaction, hydrated on first resolve, capped at 200), so they survive store re-instantiation and app restart. Regression: `src/core/backend/tests/designer-history-session.test.ts`.
 - Other sessions: `designer-drc-session` (DRC view), `designer-comment-session` (comments). The assistant shares `designer-ui-session` (`AI_DESIGNER_SESSION_ID` in `assistant/backend/tools/designer-tools.ts`, `COMPILER_SESSION_ID` in `compiler/apply.ts`), so AI edits land on the schematic undo stack. Never rename these ids; doing so orphans persisted history.
 
@@ -483,6 +493,16 @@ cross-repo parity checks instead of standing up a runtime.
 - Depends on `library`; resolves symbols and footprints through `LibrarySDK`, never by importing the
   module.
 - The PCB tab renders in dark mode regardless of app theme (single token set).
+- The two editors share one part selection (`state.selectedPartIds`): `use-shared-part-selection.ts`
+  carries it to and from the board, and the schematic canvas opens with it.
+- The canvas is a React root of its own and gets new props late. Give it the handler from
+  `useLiveHandler`, or a quick second press acts on the state before the first. A drag session on the
+  board is `useLatestState`, because pointer moves are rendered after the release that ends them.
+- A mirrored symbol is drawn from mirrored coordinates (`lib/mirrored-symbol.ts`), never under a
+  negative scale: `LineSegments2` disappears there.
+- Net names on pads and tracks belong to the Metadata layer. `net-name-labels.ts` picks them for the
+  view: large enough to read, inside the copper, and at most `MAX_NET_NAMES` at a time.
+- A layer has one name, the one in the layers panel. Show it with `layerName(id)`.
 - Trace modes: `manhattan-90` | `manhattan-45`. Copper layers on a 2-layer board: `F.Cu` | `B.Cu`.
 - Via types are `through | blind | buried | micro` (`PcbViaType`) with span topology enforced by
   `VIA_LAYER_SPAN`; non-through spans are accepted only behind the `pcb.advancedVias` dev flag, so

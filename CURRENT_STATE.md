@@ -40,7 +40,7 @@ Last verified: 2026-09-26 01:30
   - Strict file ownership lets implementers work in parallel in the main checkout. Only the orchestrator commits.
   - Grid 1.27 mm for the schematic and 0.25 mm for the PCB, default ON.
   - Proposals P1–P5 are approved; P6 is not.
-  - Package-rooted S1s are mitigated now. T-317, T-244/245 and T-132 are release blockers for dedicated sessions.
+  - Package-rooted S1s are mitigated now. T-317, T-244/245 and T-132 were release blockers for dedicated sessions; they are fixed in the code since then (TODO.md).
 - **Blockers:** none.
 - **Next wave:** B = F0b app wiring plus G grid snap. The PCB-hardening S15b is still pending in parallel.
 - **Running processes:** the QA stacks may still be up from session 6: backends on 3100/3200/3300 and Vite on 1520/1620/1720. Their data is in an ephemeral scratchpad, so rebuild them from `docs/qa/2026-09-ui-qa/raw-run/` (see `HANDOFF.md` step 6).

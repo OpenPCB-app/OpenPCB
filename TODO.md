@@ -1,10 +1,85 @@
 # OpenPCB — TODO
 
-> Live tracker. Last reviewed **2026-08-02** · repo version **0.1.1-beta**.
+> Live tracker. Last reviewed **2026-12-24** · repo version **0.1.1-beta**.
 > Open work only. Completed work lives in git history, not in this file.
 > Six programs: Route tool · Compiler agent · MCP integration · Release hardening · DRC · Backlog.
 
-## Now — UI QA hardening (session 6 handoff, 2026-09-26; HEAD `47142ad`, pushed, tree clean)
+## Now — after the EDA hardening and agent-tool pass (2026-12-24)
+
+What is left needs a decision, a key or an account that only the maintainers have.
+
+- [ ] **Signed CoreLibrary artifact.** Without it the CoreLibrary job, the jobs that need the fixture, and
+      the aggregate CI gate stay red. Every job that runs code is green.
+- [ ] **Decide the release flags.** `mcp.server` is a `dev` flag, so release builds have no agent tools
+      (§3). Manufacturing export and KiCad intake are still in quarantine (`CAPABILITY-QUARANTINE.md`).
+- [ ] **Run `docs/assistant/mcp-smoke-test.md`** with Claude Code and Codex on a signed-in account (§3).
+- [ ] **Decide whether the in-app assistant gets the board tools.** They are for MCP clients only today; its
+      prompt and DoD harness are tuned for the 15 tools it has.
+- [ ] **CoreLibrary footprints:** 0402 parts have no courtyard, and silkscreen is 0.12 mm wide and 0.123 mm
+      from mask openings. A clean board therefore shows dozens of warnings that no layout change ends.
+- [ ] **Check bottom-side rotation in the assembler's preview** before the first assembled order.
+- [ ] **Fab numbers from a secondary source:** JLCPCB hole-to-copper and 2 oz limits. Confirm them on the
+      manufacturer's page.
+- [ ] **Shared packages.** `arcFromThreePoints` (r3f-eda-canvas) and `arcCenterFrom3Points` (rendering-core)
+      take the wrong side of the circle when the start angle is smaller than the end angle: `ccw` must be
+      `m > s && m < e` there, without the `!`. The app draws arcs as lines until then
+      (`arcs-as-lines.ts`); only bounds are still off. `createPinLabels` puts the names of vertical pins
+      outside the body. Fix both, tag, pin the tags here, and delete the wrappers.
+
+### Stopped in the middle (2026-12-24)
+
+The work on the branch was stopped before its last checks. Do these first.
+
+- [ ] **Manufacturing files against KiCad:** the code is in, but its adversarial review never ran and it has no entry in
+      `docs/release-notes-next.md`. It changed what a pour looks like: no decorative corner rounding, spokes at 45° on
+      round pads, finer arcs (0.002 mm), SMD pads flooded with `thruHoleThermal`. Imported boards take mask and paste
+      margins, board thickness and via tenting from the file, and footprints without a schematic part arrive as free
+      pads, holes and drawings.
+- [ ] **Full test run on the final state:** all backend shards, all frontend tests, Playwright, the Electron shell tests
+      and `mcp-shim*.test.ts`. The last full backend run was before the manufacturing part.
+- [ ] **Renew the QA evidence** of the 11 roots in `docs/qa/2026-10-hardening/reconciliation.json` (T-002, T-133,
+      T-360 to T-363, T-367, T-372, T-377, T-381, T-382) after the last code change, in a commit of its own.
+
+### Agent tools: open findings of the second trial
+
+One agent checked the 56 MCP tools again, with 311 calls. Most findings of the first trial are fixed. These are not:
+
+- [ ] `pcb_route` laid a net of a class with 0.4 mm at 0.601 mm on an outer layer and did not say so. The width for
+      the current was taken for an inner layer. Calculate it for the layer of each track, and report a changed width.
+- [ ] `pcb_set_rules` lists a smaller class clearance under `weakened_checks` although the larger board clearance still
+      counts, and does not say that only a scoped rule helps.
+- [ ] `pcb_tune_length` advises a larger amplitude or smaller spacing even where the reach does not change. Name what
+      is in the way, and tune the nets of the group that can be tuned.
+- [ ] `pcb_edit_copper` applies blind, buried and micro vias that the fabricator does not offer; the export is refused later.
+- [ ] `designer_propose_schematic_wires` rearranges the whole sheet even when its only wire is refused.
+- [ ] `designer_propose_schematic_updates` takes nanometres; 25.4 puts a part at 0/0 and answers "ok".
+- [ ] `designer_save_manufacturing_files` saves 14 files for a design without parts and gives no warning.
+- [ ] `pcb_route` can leave a loop. `NET_LENGTH_UNDEFINED` then has no place and no next step.
+- [ ] Swapping two pins needs an approval, because `disconnect` waits even when the same call joins the pins again.
+- [ ] An approved deletion does not say which tracks hang loose or which connections are open again.
+- [ ] A part marked "do not populate" is missing from `BOM.csv` although the file has a column for it.
+- [ ] Pictures draw letters such as ö, ß and Chinese as boxes, and give two zones of one layer the same colour.
+- [ ] Automatic layout leaves ports on top of parts. 74HC00 gates are drawn with two bodies on top of each other.
+- [ ] No tool can: lock parts or tracks, turn a part by other than 90° steps, waive one finding, move name and value
+      texts in the schematic, mirror a block with its tracks, make a keepout with exceptions, delete a design or a
+      library part, import KiCad or DXF files.
+
+### KiCad import: what the comparison with KiCad 7.0.11 left open
+
+- [ ] A no-connect marker on a net without a pin, and "not on board" on a symbol, have no place in the model.
+      Both are named in the report.
+- [ ] A ZIP with two projects imports the one closest to the top. Offer the choice.
+- [ ] KiCad's own check forgives a clearance that is short by 0.5 µm, which its router produces. OpenPCB forgives 0.5 nm
+      (05 §1), so some boards routed in KiCad show errors such as 0.1997 against 0.2 mm (StickHub: 26). Decide.
+- [ ] A project with `min_hole_clearance` 0 lets a pour run up to a hole without plating. Decide on a warning.
+- [ ] Not read: the corner smoothing of zones, regular expressions in net class patterns, a pad's own clearance and mask
+      margin. Pairs named `...P` / `...N` without a separator are no pairs here (14 §5).
+- [ ] After import a zone on several layers is one zone per layer. A layer that nothing touches keeps its copper, with a
+      warning, where KiCad drops it (04 §8).
+- [ ] Three rules for names across sheets that OpenPCB does not follow (`electrical-validation.md`). The report
+      names the pads that differ, but only for parts that are on the board.
+
+## Earlier — UI QA hardening (session 6 handoff, 2026-09-26; HEAD `47142ad`, pushed, tree clean)
 
 Session-resume block; `HANDOFF.md` is the entry point, `CURRENT_STATE.md` the snapshot. QA archive + fix kit:
 `docs/qa/2026-09-ui-qa/` (gitignored). Plan: `~/.claude/plans/act-as-senior-software-linked-squid.md`.
@@ -26,9 +101,13 @@ Session-resume block; `HANDOFF.md` is the entry point, `CURRENT_STATE.md` the sn
 - [ ] W4 — consistency sweep (T-009..T-021) + e2e frozen-name audit/spec updates; ratchet baseline to final.
 - [ ] Phase 4 — full gates, regression QA, C2 release-like smoke (prod bundle, dev flags off),
       docs (design-tokens, PLAN follow-ups, CLAUDE.md UI invariant, grid release note, ROADMAP).
-- [ ] Dedicated follow-up sessions (release blockers, NOT this pass): T-317 Y-down KiCad footprints
-      (`@openpcb/kicad-import` + CoreLibrary rebuild + migration), T-244/T-245 KiCad project import
-      pads/nets, T-132 stable net identity; shared-package follow-ups (`06-shared-package-followups.md`).
+- [x] T-317 (KiCad footprint frame, with conversion of stored footprints), T-244/T-245 (KiCad project import
+      pads and nets) and T-132 (stable net identity) are fixed in the code and covered by tests:
+      `kicad-project-import-pads.test.ts`, `kicad-net-identity-import.test.ts`,
+      `designer-net-identity-runtime.test.ts`.
+- [ ] The QA record (`docs/qa/2026-10-hardening/reconciliation.json`) still lists these four as pending.
+      Closing them needs the evidence that its README asks for.
+- [ ] Shared-package follow-ups (`06-shared-package-followups.md`).
 
 ## PCB hardening — paused during the UI QA pass (S15 committed `0f7c002`; S15b next)
 
@@ -257,8 +336,8 @@ Tracked in Plane OPENPCB-121 (M09) and OPENPCB-124 (M12 packaged qualification).
 - [ ] **Packaged stdio shim** — run `<APP_DATA_DIR>/mcp/openpcb-mcp` + `mcp.json` discovery and
       Settings → Connect from a packaged `.app`, an AppImage and a Windows install (blocked on
       published AgentKit/contracts pins, OPENPCB-124).
-- [ ] **Owner-run real-client smoke** (Claude Code over stdio and HTTP: list, read, edit, undo,
-      approved delete).
+- [ ] **Owner-run real-client smoke** with Claude Code and Codex: `docs/assistant/mcp-smoke-test.md`.
+      Checked without a model: codex-cli 0.180.0 lists all tools and the five skills through the bridge.
 - [ ] **`resources/templates/list`** is not advertised — AgentKit 0.6.0 has no template hook.
 - [ ] **Decide `mcp.server` flag graduation.** It is a `dev` flag today. Graduating it means
       flipping the registry entry to `"all"`, and carries the same release-notes obligation as the
@@ -283,8 +362,6 @@ Linux (AppImage) auto-update already ship.
 
 ### Correctness and data integrity
 
-- [ ] Graceful shutdown — SIGTERM/SIGINT close the server and sqlite; the Electron backend-manager
-      awaits exit before `app.quit()`.
 - [ ] Global error handling — React error boundary, `window` error/unhandledrejection, main-process
       `uncaughtException`/`unhandledRejection` → Sentry plus a crash/recover UI. Sweep
       release-critical silent `catch {}`.

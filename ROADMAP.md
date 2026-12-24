@@ -68,34 +68,26 @@ you turn it on.
 
 ## Next minor releases
 
-**Trace segment drag-editing** — moving an existing trace segment with vertex handles, rather than
-deleting and re-routing it.
+**Trace segment drag-editing** — moving an existing trace segment with vertex handles in the editor,
+rather than deleting and re-routing it.
 
-**Net-class-aware width and clearance while routing.** Net classes already resolve clearance for
-DRC; the route tool should honour per-class trace width and via geometry as you draw, not only when
-you check.
+**Autorouting in the app.** OpenPCB has a local router: it routes whole nets on every copper layer,
+places vias, tears up and re-routes what is in the way, and checks every result with the same design
+rules as the DRC. Agents use it as a tool, and the board editor has it as one button, **Autoroute**. Both
+are on `master` and come with the next release.
 
 **Differential pair routing**, using the `_P` / `_N` suffix convention, and the length-tuning and
 bundle-routing tools graduating out of development flags once they clear manual QA on real boards.
 
-**The layer-count picker.** This is a user-interface gap rather than a capability gap, and the
-previous version of this roadmap described it wrongly. The board type model supports stackups from
-2 to 32 layers, and the Gerber and drill export path handles 2- and 4-layer boards today. What is
-missing is the front end: the board panel still renders a fixed "2-layer" label that is not bound
-to the board's real layer count, board thickness is fixed at 1.6 mm rather than per design, and
-inner-layer output still needs validation coverage. Until the picker ships, 4-layer boards arrive
-by importing a KiCad project rather than by being created in the app.
+**Agents that do the whole board.** With the MCP server switched on, an external agent (Claude Code,
+Claude Desktop, Codex) can take a design from an empty sheet to fabrication files: search the
+library, place and wire parts, set up the board, place, route, pour copper, edit silkscreen, change
+rules, run ERC and DRC, look at pictures of the result, and save the manufacturing files. Writes are
+off by default, every edit is one undo step, and deletions wait for your approval. In development:
+release builds do not have the server yet.
 
-**Copper zones and keepouts.** Also narrower than previously described. Whole-layer copper fill
-renders and exports to Gerber region primitives today. Bounded zones exist only as data imported
-from KiCad projects — there is no zone drawing tool, and keepout regions are not implemented. The
-work is a zone authoring tool plus keepout support, not a fill engine.
-
-**MCP server.** Exposing OpenPCB's assistant tool registry over the Model Context Protocol so an
-external agent — Claude Code, Claude Desktop, Codex — can drive the design you have open, with
-writes off by default and destructive operations held for approval. In development.
-
-**Drill slot authoring**, project export and import for backup and portability, and mapping
+**Drill slot authoring**, notes on the schematic sheet, part rotation in steps smaller than 90°,
+project export and import for backup and portability, and mapping
 manufacturer part numbers from KiCad symbol fields on import.
 
 ## Production readiness
@@ -138,8 +130,9 @@ above will remain the default — a design that is not shared never contacts a s
 currently behind a development flag is likewise outside the v1.0 commitment until it graduates,
 which is a deliberate position rather than an oversight.
 
-**Autorouting beyond manual routing with DRC assistance.** Interactive assistance, length tuning
-and bundle routing are in scope; a full autorouter is not.
+**Autorouting that replaces the designer.** The local router connects what it is asked to connect
+within the design rules and says what it could not do. It does not judge signal quality, noise or
+heat, and it does not place parts. Those decisions stay with the person or agent that uses it.
 
 **Schematic-wire-to-PCB-trace auto-sync.** The bridge between schematic and layout is the netlist.
 The ratsnest plus manual routing replaces it, and that is a design decision rather than a missing

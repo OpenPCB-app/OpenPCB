@@ -72,7 +72,7 @@ Other shimmed surfaces:
 | `@openpcb/opclib-pack`    | `src/modules/library/backend/sync/{opclib-reader,canonical-json,types}.ts`, `.../import/archive/extract-zip.ts`                                   | `.opclib` pack/unpack, canonical JSON, ZIP extraction, manifest validation |
 | `@openpcb/step-to-glb`    | `src/modules/library/frontend/three-d/{step-to-glb,category-materials,apply-category-material}.ts`                                                | STEP→GLB in a Web Worker via `occt-import-js` (Vite only)               |
 | `@openpcb/kicad-parsers`  | imported directly, no shim                                                                                                                       | KiCad s-expression / symbol / footprint parsers                         |
-| `@openpcb/r3f-eda-canvas` | installed, **not integrated** — `src/shared/frontend/canvas/` is still in-tree                                                                    | R3F canvas engine, primitives, scene renderers                          |
+| `@openpcb/r3f-eda-canvas` | most files of `src/shared/frontend/canvas/`; in-tree are `guides/`, `EDAText`, `GridShader` and the four wrappers over `arcs-as-lines.ts` | R3F canvas engine, primitives, scene renderers |
 
 Local iteration against the sibling checkout: `npm run shared:link` → `npm run shared:status` →
 `npm run shared:unlink`. `shared/` packages build `dist/` via `prepare` on install; a missing
@@ -139,12 +139,17 @@ src/
     ├── kicad-frame/        KiCad K→canonical frame helpers (`angles.ts` `norm360`,
     │                       `board-footprint-unplace.ts`) — see
     │                       docs/pcb-hardening/KF1-kicad-frame-contract.md
-    ├── pcb-routing/        PCB routing
+    ├── pcb-routing/        PCB routing; `autoroute/` — the local multi-net router (rip-up and
+    │                       reroute, legal by the live gate), run on the DRC worker entry in its
+    │                       own thread — see docs/pcb-hardening/16-autoroute-contract.md
     ├── rendering/          re-export shim over @openpcb/rendering-core (see above) — EXCEPT the
     │                       in-tree `pcb/` (drills, outline kernels, chain-edges, loop-ring,
     │                       footprint-labels) and `pcb/artwork/` (the S12 silk + mask artwork
     │                       model the Gerber writer and the DFM checks share, 11 §1) and
-    │                       `copper-fill/` (the Clipper2 kernel + the S12 copper-shape kernel)
+    │                       `copper-fill/` (the Clipper2 kernel + the S12 copper-shape kernel),
+    │                       `raster/` (anti-aliased canvas, stroke text, PNG; backend only) and
+    │                       `image/` (`renderBoardImage` / `renderSchematicImage`: PNG pictures
+    │                       for agents, built from the same shape builders)
     ├── schematic-routing/  schematic wire routing
     └── frontend/           canvas engine, context-menu, UI primitives
 
@@ -353,10 +358,22 @@ which owns the registry, `ContextResolver`, proposals and the write policy.
   Tools resolve the explicit session design through the app context resolver. Native mutations,
   receipt recovery and Undo use the same domain adapter as the in-app assistant.
 - **Tools:** the 15 in-app `AiTool`s projected 1:1 (`AiToolDefinition` is already MCP-shaped;
-  `fromJsonSchema` takes `inputSchema` verbatim), plus MCP-only extended reads in
-  `tools/read-tools.ts` (`designer_list_designs`, `get_pcb_state`, `run_erc`, `run_drc`, `get_bom`,
-  `export_manufacturing`) and the session-scoped `designer_use_design`. **Do not add the extended
-  reads to the in-app registry** — its prompt and DoD harness are tuned against the current 15.
+  `fromJsonSchema` takes `inputSchema` verbatim), plus tools that exist for MCP clients only: the
+  extended reads in `tools/read-tools.ts` and everything in `tools/board/` (one file per tool, listed
+  in `board/index.ts`), which cover the board, its rules, routing, review, pictures, component
+  changes, undo and new library parts. **Do not add them to the in-app registry** — its prompt and
+  DoD harness are tuned against the current 15.
+- **Rules for a tool in `tools/board/`:** wrap it in `boardTool` and send edits through
+  `runBoardEdit`. It takes references, pads (`U1.3`), net and layer names, and millimetres, which
+  only `BoardModel` and `SchematicModel` resolve; an unknown name is a `BoardInputError` that lists
+  what there is. One call takes many items, is checked as a whole and is **one** batch command and
+  undo step, with `dry_run`. The answer says what changed and which connections and DRC findings came
+  or went. A refusal names the blocker, the place and the distance. Compact input schemas stay under
+  5,000 bytes, because Codex cuts the descriptions of larger ones, and every tool declares its hints.
+- **What applies at once** (when writes are on): additions, changes, and what one undo brings back
+  without losing a connection, so also removing tracks and vias and replacing a part or footprint.
+  Deleting parts, zones, keepouts, holes, free pads, texts, drawings and schematic items waits for the
+  user (`commandRisk`).
 - **Design targeting:** explicit `designId` → session pin (`designer_use_design`) → UI-active
   design **only when unambiguous**: an unpinned session follows the UI only while the focused design
   is the session's bound design. No focused design, or one different from the session binding, is

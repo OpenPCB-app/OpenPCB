@@ -79,5 +79,6 @@ src/core/backend/.claude/
 /docs/qa/2026-09-ui-qa/raw-run/
 /docs/qa/2026-09-ui-qa/evidence/
 
-# Runtime footprint model store written by a backend run from src/core/backend (dev/e2e)
+# Runtime footprint model store written by a backend run from src/core/backend (dev/e2e) or the root
 src/core/backend/models/
+/models/

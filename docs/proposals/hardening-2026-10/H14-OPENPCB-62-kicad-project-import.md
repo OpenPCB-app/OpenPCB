@@ -819,7 +819,7 @@ Oracle: `kicad-ref/netlist.net` (kicadsexpr) carries `(class …)` per net. This
 | `setup.pad_to_mask_clearance` | `solderMaskExpansionMm` | KiCad default 0 (**not** OpenPCB's 0.075) |
 | `setup.pad_to_paste_clearance` | `solderPasteExpansionMm` | KiCad default 0 (**not** −0.05) |
 | `setup.pad_to_paste_clearance_ratio` ≠ 0 | none | capability `board_setup_unsupported` (`permanent`) |
-| `setup.solder_mask_min_width` > 0 | none: KiCad merges mask apertures in output | capability `board_setup_unsupported` (`permanent`) |
+| `setup.solder_mask_min_width` > 0 | `designRules.solderMask.minBridgeMm` | no minimum |
 | `setup.tenting` (newer KiCad, both sides), else `pcbplotparams.viasonmask` (`no` ⇒ tented) | every class `defaultViaProtection` = `"tented"` / `"none"` | `"tented"` |
 | `setup.allow_soldermask_bridges_in_footprints` | none (DRC behaviour) | info `kicad_setup_drc_only` |
 

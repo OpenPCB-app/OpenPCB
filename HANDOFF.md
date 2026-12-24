@@ -55,7 +55,7 @@ The execution protocol is `docs/qa/2026-09-ui-qa/fix/FIX_PROTOCOL.md`. It holds 
 
 **S1s rooted outside the UI: mitigate now, dedicated sessions later.**
 - In-app mitigations this pass: offline canvas font (T-001), hide broken IPC presets (T-316), warn on multi-unit placement (T-092).
-- **Release blockers** for dedicated sessions: Y-down KiCad footprints (T-317), KiCad import pad swap / missing nets (T-244/T-245), and stable net identity (T-132).
+- **Release blockers** for dedicated sessions: Y-down KiCad footprints (T-317), KiCad import pad swap / missing nets (T-244/T-245), and stable net identity (T-132). Fixed since then, see TODO.md; only the QA record is open.
 
 **Commits and archive**
 - Commit fixes per verified area on master.
@@ -153,7 +153,7 @@ The execution protocol is `docs/qa/2026-09-ui-qa/fix/FIX_PROTOCOL.md`. It holds 
 - None blocking. The Phase 4 Electron smoke is optional.
 - Whether to open the triage as an HTML page with screenshots: offered, not requested.
 - PCB snap for a single footprint drag: the default is to snap the anchor absolutely, the same as the schematic.
-- The release blockers T-317, T-244/245 and T-132 need their own sessions once this pass closes.
+- The release blockers T-317, T-244/245 and T-132 are fixed in the code since then (TODO.md). Their QA record is still open.
 
 ## Paused program — PCB hardening (carried forward from session 5)
 

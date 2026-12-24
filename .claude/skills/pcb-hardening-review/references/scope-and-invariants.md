@@ -173,7 +173,7 @@ re-export shim; `below`/`exceeds`, `DRC_EPS_MM = 1e-6`, `SHORT_EPS_MM = 1e-4`, `
 |---|---|---|---|
 | Minimums | `below(v, limit)` = `v < limit − 1e-6` | Manufacturability minimums, board checks | Exact-spec geometry passes; sub-nm float noise forgiven |
 | Clearance | `clearanceViolated(gap, required)` = `gap < required − GEOM_EPS_MM` (0.5 nm grace, S6) | All copper clearance pairs, copper-to-edge, copper-to-hole (S7) | Exact equality passes, derived floats forgiven; a 1 nm deficit still errors |
-| Fab capability | `below(gap, fabMin)` | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, fab validators | Minimums regime, not the clearance one |
+| Fab capability | `below(gap, fabMin)` | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, `FAB_HOLE_TO_COPPER`, fab validators | Minimums regime, not the clearance one |
 | Short | `gap <= SHORT_EPS_MM` (1e-4), **inclusive** | Short tier | A gap of exactly 1e-4 mm is a short |
 
 If a packet touches any comparison logic, quote the relevant regime — do not let Astra assume a
