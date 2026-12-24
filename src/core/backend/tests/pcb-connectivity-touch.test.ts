@@ -22,6 +22,7 @@ import {
   viaItemKey,
   type CopperRecordsInput,
 } from "../../../shared/pcb-connectivity";
+import { indexRings } from "../../../shared/pcb-geometry/region-index";
 import type { PcbPlacedPart } from "../../../sdks/designer";
 import { freePad, pad, placement, trace, via } from "./helpers/drc-fixtures";
 import {
@@ -385,6 +386,32 @@ describe("pour islands", () => {
       [traceItemKey("b")],
       [viaItemKey("v1")],
     ]);
+  });
+
+  test("the indexed island gives the same answer as the scan over all its edges", () => {
+    // Two jagged rings of 400 edges around the origin, the inner one a hole.
+    const jagged = (radius: number) =>
+      Array.from({ length: 400 }, (_, i) => {
+        const r = radius + (i % 2) * 0.3;
+        const angle = (i * Math.PI) / 200;
+        return { x: r * Math.cos(angle), y: r * Math.sin(angle) };
+      });
+    const rings = [jagged(20), jagged(6)];
+    const island = indexRings(rings);
+    const seen = new Set<boolean>();
+    for (let x = -22.1; x < 23; x += 1.37) {
+      for (let y = -22.3; y < 23; y += 1.61) {
+        for (const reachMm of [5e-7, 0.4, 1.5]) {
+          const expected = pointToIslandDistance({ x, y }, rings) <= reachMm;
+          expect(island.reaches({ x, y }, { x, y }, reachMm)).toBe(expected);
+          seen.add(expected);
+        }
+      }
+    }
+    expect(seen.size).toBe(2);
+    // Both ends in the hole, the copper of the far side out of reach: only a segment across the ring touches.
+    expect(island.reaches({ x: -1, y: 0 }, { x: 1, y: 0 }, 0.4)).toBe(false);
+    expect(island.reaches({ x: 0, y: 0 }, { x: 40, y: 0 }, 0.4)).toBe(true);
   });
 
   test("an endpoint inside a hole ring is outside the island's copper", () => {

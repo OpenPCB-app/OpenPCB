@@ -123,8 +123,10 @@ export function synthesizeBoard(opts: SynthesizeOpts): DesignerPcbProjection {
   const board: PcbBoardSettings = createDefaultPcbBoardSettings(
     "2026-01-01T00:00:00.000Z",
   );
-  // Floor-free, like every other DRC fixture (drc-fixtures.ts convention).
+  // Without the new-board values, like every DRC fixture (drc-fixtures.ts).
   delete board.designRules.minimums.clearanceMm;
+  delete board.designRules.clearance.copperToHoleMm;
+  board.solderMaskExpansionMm = 0.075;
   board.outline = makeOutline(opts.outline ?? "rect", halfW, halfH);
 
   if (opts.fabricator) board.fabricator = opts.fabricator;

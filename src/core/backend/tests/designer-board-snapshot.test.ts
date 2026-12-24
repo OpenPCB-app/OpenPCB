@@ -402,9 +402,16 @@ describe("buildBoardSnapshot", () => {
     // input order, ring normalization, quantization) would break every
     // consumer that persists or diffs `islandId` across runs, so this pins the
     // literal value rather than only re-asserting equality-with-itself.
+    const { designRules } = board();
     const { snapshot } = buildBoardSnapshot(
       projection({
-        board: board(),
+        // The clearance around the free hole is part of the pinned ring.
+        board: board({
+          designRules: {
+            ...designRules,
+            clearance: { ...designRules.clearance, copperToHoleMm: 0.5 },
+          },
+        }),
         zones: FILL_ZONES,
         freeHoles: [freeHole()],
         netNames: { net_gnd: "GND" },

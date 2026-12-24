@@ -122,6 +122,14 @@ describe("diff-pair resolver", () => {
     expect(pairs.map((p) => p.name).sort()).toEqual(["BAR", "LANE0"]);
   });
 
+  test("USB_DP / USB_DN are a pair; DP alone, SDP / SDN and DP / DM are not", () => {
+    expect(
+      resolveDiffPairs(undefined, {
+        a: "USB_DP", b: "usb_dn", c: "DP", d: "DN", e: "SDP", f: "SDN", g: "X_DP", h: "X_DM",
+      }).map((p) => [p.name, p.pNetId, p.nNetId]),
+    ).toEqual([["USB", "a", "b"]]);
+  });
+
   test("the bare P / N suffix is gone: VIP / VIN are not a pair (§5)", () => {
     expect(
       resolveDiffPairs(undefined, { a: "VIP", b: "VIN" }).map((p) => p.name),
@@ -269,6 +277,43 @@ describe("DRC — diff-pair checks", () => {
     expect(row!.message).toContain("USB_N");
   });
 
+  test("copper off the gap is no finding within the length the pair may run apart", () => {
+    // 8 mm at a 0.5 mm gap: [0.1, 7.9] of each member is too wide, all of it coupled.
+    const gapRow = (dp: Partial<PcbDiffPair>) =>
+      runDrc(
+        pairProjection(
+          { gapMm: 0.15, gapTolMm: 0.05, ...dp },
+          parallelPair(0.7, { lenP: 8, lenN: 8 }),
+        ),
+      ).violations.find((v) => v.code === "DIFF_PAIR_GAP");
+    expect(gapRow({ maxUncoupledMm: 10 })).toBeUndefined();
+    const over = gapRow({ maxUncoupledMm: 5 })!;
+    expect(over.severity).toBe("error");
+    expect(over.measuredMm).toBeCloseTo(7.8, 3);
+    expect(over.message).toContain(
+      "with its uncoupled length it runs 7.80 mm apart, and 5.00 mm are allowed",
+    );
+    // No maximum of its own: the 15 mm are a default, not the designer's word.
+    const unstated = gapRow({})!;
+    expect(unstated.severity).toBe("warning");
+    expect(unstated.message).toContain(
+      "within the 15.00 mm a pair may run apart by default",
+    );
+  });
+
+  test("off-gap and uncoupled copper spend one allowance together", () => {
+    // N ends at 8 mm, so P runs its last 12 mm alone: 12 alone + 8 off the gap.
+    const gapRow = (maxUncoupledMm: number) =>
+      runDrc(
+        pairProjection(
+          { gapMm: 0.15, gapTolMm: 0.05, maxSkewMm: 50, maxUncoupledMm },
+          parallelPair(0.7, { lenP: 20, lenN: 8 }),
+        ),
+      ).violations.find((v) => v.code === "DIFF_PAIR_GAP");
+    expect(gapRow(21)).toBeUndefined();
+    expect(gapRow(15)).toBeDefined();
+  });
+
   test("an explicit couplingMaxGapMm decides what counts as coupled", () => {
     // The same 0.5 mm gap, with the window narrowed below it: nothing couples,
     // so there is no off-band run to report and the pair reads as uncoupled.
@@ -373,7 +418,7 @@ describe("DRC — diff-pair checks", () => {
     // never measured. Printing 0.000 mm for it would read as "N is clean".
     const report = runDrc(
       pairProjection(
-        { gapMm: 0.15, gapTolMm: 0.05, maxUncoupledMm: 50, maxSkewMm: 50 },
+        { gapMm: 0.15, gapTolMm: 0.05, maxUncoupledMm: 10, maxSkewMm: 50 },
         {
           pins: [
             ["P1", 0, 0, "p"],

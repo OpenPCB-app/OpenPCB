@@ -133,6 +133,8 @@ function buildSampleProjectEntries(): Array<{ name: string; bytes: Uint8Array }>
           min_hole_to_hole: 0.25,
           min_copper_edge_clearance: 0.4,
           min_hole_clearance: 0.35,
+          min_connection: 0.12,
+          min_silk_clearance: 0.15,
         },
       },
     },
@@ -156,7 +158,8 @@ function buildSampleProjectEntries(): Array<{ name: string; bytes: Uint8Array }>
           nets: ["VCC"],
         },
       ],
-      // KiCad 7/8 per-net assignment: an exact name maps, a wildcard warns,
+      // KiCad 7/8 per-net assignment: an exact name maps, a wildcard that
+      // matches no net of the board warns,
       // and a name this design has no net for is skipped WITH a warning at
       // commit (the net ids only exist once the schematic is inserted).
       netclass_patterns: [
@@ -382,9 +385,7 @@ describe("KiCad project import (F3)", () => {
     expect(report.counts.pcbSegments).toBe(1);
     expect(report.counts.pcbVias).toBe(1);
     expect(report.netClasses).toHaveLength(2);
-    expect(report.netClasses[1]?.unknownRules).toEqual({
-      diff_pair_gap: 0.15,
-    });
+    expect(report.netClasses[1]).toMatchObject({ diffPairGapMm: 0.15, unknownRules: {} });
     expect(report.components.length).toBeGreaterThanOrEqual(2);
 
     // S6 (rule-semantics contract §12.3) — project minimums are read from
@@ -399,9 +400,11 @@ describe("KiCad project import (F3)", () => {
       minCopperEdgeClearanceMm: 0.4,
       // S7 — `min_hole_clearance` is OpenPCB's copper ↔ hole rule (contract 06 §4).
       minHoleClearanceMm: 0.35,
+      minConnectionMm: 0.12,
+      minSilkClearanceMm: 0.15,
     });
     // `classes[].nets` (v6) and exact `netclass_patterns` (v7/8) fold into one
-    // net-name → class-name map; the wildcard pattern warns instead.
+    // net-name → class-name map; a wildcard without a match warns instead.
     expect(report.netClassAssignments).toEqual({
       VCC: "Power",
       GND: "Power",
@@ -459,7 +462,7 @@ describe("KiCad project import (F3)", () => {
     expect(projection?.vias.length ?? 0).toBeGreaterThan(0);
 
     // S6 — the project minimums land on the board 1:1, and the board's
-    // per-kind clearances take the KiCad `Default` class clearance while the
+    // per-kind clearances take the smallest net-class clearance while the
     // FLOOR stays `min_clearance` (rule-semantics contract §12.3).
     const rules = projection!.board.designRules;
     expect(rules.minimums.clearanceMm).toBe(0);
@@ -472,17 +475,25 @@ describe("KiCad project import (F3)", () => {
     expect(rules.minimums.holeToHoleMm).toBe(0.25);
     expect(rules.clearance.copperToBoardEdgeMm).toBe(0.4);
     expect(rules.clearance.copperToHoleMm).toBe(0.35);
+    expect(rules.dfm?.sliverWidthMm).toBe(0.12);
+    expect(rules.silkscreen?.silkToMaskClearanceMm).toBe(0.15);
     expect(rules.clearance.traceToTraceMm).toBe(0.2);
+    // Zones too: KiCad has no wider clearance of its own for them.
+    expect(rules.clearance.pourToCopperMm).toBe(0.2);
     expect(rules.clearance.traceToPadMm).toBe(0.2);
     expect(rules.clearance.padToPadMm).toBe(0.2);
     expect(rules.clearance.traceToViaMm).toBe(0.2);
     expect(rules.clearance.viaToViaMm).toBe(0.2);
+    // Not OpenPCB's own 0.5: a KiCad area keeps the distance it carries.
+    expect(rules.clearance.pourToCopperMm).toBe(0.2);
 
     // Per-net assignments are resolved to netId → classId once nets exist.
     const powerClassId = projection!.board.netClasses.find(
       (c) => c.name.toLowerCase() === "power",
     )?.id;
     expect(powerClassId).toBeDefined();
+    // Below the class clearance, the pair gap is KiCad's clearance inside a pair.
+    expect(projection!.board.netClasses.map((c) => c.diffPairGapMm)).toEqual([undefined, 0.15]);
     const assignments = projection!.board.perNetClassAssignments ?? {};
     const assignedNames = Object.entries(assignments)
       .filter(([, classId]) => classId === powerClassId)
@@ -499,6 +510,28 @@ describe("KiCad project import (F3)", () => {
         (w) => w.code === "kicad_netclass_assignment_unknown_net",
       )!.message,
     ).toContain("NOT_A_NET");
+  });
+
+  test("a second board, or an older copy of the project, is not the one that is imported", () => {
+    const names = [
+      "p/old/p.kicad_pcb",
+      "p/old/p.kicad_pro",
+      "p/old/p.kicad_sch",
+      "p/a-panel.kicad_pcb",
+      "p/a-panel.kicad_sch",
+      "p/p.kicad_pcb",
+      "p/p.kicad_pro",
+      "p/p.kicad_sch",
+    ];
+    // Each file holds its own name.
+    const files = resolveProjectFiles(
+      createStoredZip(names.map((name) => ({ name, bytes: new TextEncoder().encode(name) }))),
+    );
+    expect([files.projectContent, files.pcbContent, files.schematicSheets[0]!.content]).toEqual([
+      "p/p.kicad_pro",
+      "p/p.kicad_pcb",
+      "p/p.kicad_sch",
+    ]);
   });
 
   // The mirror branch, one step earlier: an assignment naming a class the

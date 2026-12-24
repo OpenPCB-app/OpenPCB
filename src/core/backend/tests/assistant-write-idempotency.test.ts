@@ -162,7 +162,7 @@ function makeDesigner(opts?: {
     getPcbProjection: async () => null,
     resolveLibraryComponentForPlacement: async (componentId: string) =>
       componentId === COMPONENT_ID
-        ? { component: { id: COMPONENT_ID, name: "Resistor" } }
+        ? { component: { id: COMPONENT_ID, name: "Resistor" }, symbol: { preview: null } }
         : null,
     dispatchCommand: async (
       _designId: string,

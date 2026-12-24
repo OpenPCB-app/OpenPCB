@@ -781,7 +781,8 @@ describe("Gerber X2 writer", () => {
     ];
     const out = buildGerberLayer(proj, "silk.top", []);
     expect(out).not.toContain("deferred");
-    expect(out).toContain("%TA.AperFunction,NonConductor*%");
+    // `NonConductor` is for copper; KiCad gives legend apertures no function.
+    expect(out).not.toContain("%TA.AperFunction");
     expect(out).toMatch(/D02\*/);
     expect(out).toMatch(/D01\*/);
     // The writer emits the ARTWORK MODEL (DFM contract 11 §1.2) — the glyph
@@ -796,18 +797,17 @@ describe("Gerber X2 writer", () => {
     expect(artwork.strokes.every((s) => s.face === "top")).toBe(true);
     expect(artwork.strokes.every((s) => s.widthMm === 0.15)).toBe(true);
     expect(parseGerber(out).strokes.length).toBe(artwork.strokes.length);
-    // Bottom silk has no text here → no NonConductor strokes.
-    expect(buildGerberLayer(proj, "silk.bottom", [])).not.toContain(
-      "%TA.AperFunction,NonConductor*%",
-    );
+    // Bottom silk has no text here → no strokes.
+    expect(buildGerberLayer(proj, "silk.bottom", [])).not.toContain("D02*");
   });
 
   test("overlay lines / polylines / text keep their exact S11 legend bytes", () => {
     // DFM contract 11 §1.4: the writer's aperture-allocation order is the
     // artwork model's order, so a board whose only silk is overlay lines,
     // polylines and text exports byte-identically to S11. These hashes were
-    // captured from the pre-S12 writer; any drift here is a REGRESSION, not a
-    // re-baseline, unless it maps to one of §1.4's enumerated fixes.
+    // captured from the pre-S12 writer, without its `NonConductor` aperture
+    // attributes; any drift here is a REGRESSION, not a re-baseline, unless it
+    // maps to one of §1.4's enumerated fixes.
     const proj = overlayOnlySilkProjection();
     const top = buildGerberLayer(proj, "silk.top", [], EXPORT_TS);
     const bottom = buildGerberLayer(proj, "silk.bottom", [], EXPORT_TS);
@@ -821,10 +821,10 @@ describe("Gerber X2 writer", () => {
       "%ADD11C,0.12*%",
     ]);
     expect(sha256(top)).toBe(
-      "7eeec4c7f30cdba61f1f79118b2414a71a4b39e282c9e731b9d0b81a14871c38",
+      "75233639b4447bb42db556cf9851d7054f9416dfaf579fede478c75eae0e9c75",
     );
     expect(sha256(bottom)).toBe(
-      "8542696b922e22ab44a38becb589002b61e7b0667cfd78be9edc900be45ef8c7",
+      "ac4defecf7f1bbb7a172b681cce50229620480e8838bb975fe3a690c7448883a",
     );
   });
 
@@ -1715,6 +1715,45 @@ describe("BOM CSV writer", () => {
     expect(row?.description).toBe("10k 1% 0603 resistor");
   });
 
+  test("two parts called R1 and r1 stay two parts, and every output says so", () => {
+    const pcb = fixtureProjection();
+    const resistor = pcb.placements[1]!;
+    pcb.placements.push(
+      { ...resistor, id: "p3", partId: "part-r2", reference: "R2" },
+      { ...resistor, id: "p4", partId: "part-r1b", reference: "r1", positionMm: { x: 25, y: 5 } },
+    );
+    const part = (id: string, reference: string, value: string, propertiesJson = {}) => ({
+      id, reference, value, propertiesJson, componentId: "c-r", rotationDeg: 0, mirrored: false,
+      positionNm: { x: 0, y: 0 }, symbol: {}, footprint: {}, pins: [],
+    });
+    const schematic = (own: object) => ({
+      designId: "blink", revision: 1, wires: [], labels: [], primitives: [],
+      parts: [
+        part(resistor.partId, "R1", "10k", { mpn: "A" }),
+        part("part-r2", "R2", "10k", { mpn: "A" }),
+        part("part-r1b", "r1", "1k", { mpn: "B", ...own }),
+      ],
+    }) as unknown as DesignerSchematicProjection;
+
+    const { rows, summary } = buildBomProjection(pcb, schematic({}));
+    // Only U1, which has no part number.
+    expect(summary.missingRequiredCount).toBe(1);
+    expect(rows.map((row) => [row.refdesList, row.quantity])).toEqual([
+      ["r1", 1],
+      ["R1,R2", 2],
+      ["U1", 1],
+    ]);
+    for (const row of rows.filter((candidate) => candidate.refdesList !== "U1"))
+      expect(row.warnings).toEqual([expect.stringMatching(/^R1, r1: 2 parts have the same reference/)]);
+    const positions = buildPnpCsv(pcb, schematic({})).split("\r\n").slice(1, -1);
+    expect(positions.map((line) => line.split(",").slice(0, 2)).sort()).toEqual([["R1", "10k"], ["R2", "10k"], ["r1", "1k"]]);
+
+    const about = (own: object) =>
+      buildExportBundle(pcb, schematic(own)).warnings.filter((w) => w.includes("same reference"));
+    expect(about({})).toEqual([expect.stringContaining("R1, r1")]);
+    expect(about({ excludeFromBom: true, excludeFromPosition: true })).toEqual([]);
+  });
+
   test("applies BOM overrides and groups by LCSC/JLC", () => {
     const projection = buildBomProjection(fixtureProjection(), null, [
       {
@@ -1863,6 +1902,27 @@ describe("Pick-and-place CSV writer", () => {
         }
       }
     }
+  });
+
+  test("the export says which parts the rotation table turned, and by how much", () => {
+    const proj = fixtureProjection();
+    const turned = () =>
+      buildExportBundle(proj, null).warnings.filter(
+        (line) => line.startsWith("Pick-and-place: "),
+      );
+    // An 0603 has no offset, and U1 is through-hole.
+    expect(turned()).toEqual([]);
+    const r1 = proj.placements[1]!;
+    r1.footprint = { ...r1.footprint, name: "SOT-23" };
+    proj.placements.push(
+      { ...r1, id: "q2", partId: "q2", reference: "Q2" },
+      { ...r1, id: "q3", partId: "q3", reference: "Q3", footprint: { ...r1.footprint, name: "SOIC-8_3.9x4.9mm_P1.27mm" } },
+    );
+    expect(turned()).toEqual([
+      expect.stringMatching(
+        /^Pick-and-place: 3 part\(s\) were turned .*: Q2, R1 \(SOT-23\) by 270°; Q3 \(SOIC-8_3\.9x4\.9mm_P1\.27mm\) by 270°\. .*placement preview/,
+      ),
+    ]);
   });
 
   test("excludes DNP parts from the CPL", () => {
@@ -2061,6 +2121,79 @@ describe("export orchestrator", () => {
     expect(buildExportBundle(fixtureProjection(), null).artifacts.length).toBe(
       14,
     );
+  });
+
+  test("refuses pads whose shape was lost, naming them", () => {
+    const refusal = (pcb: DesignerPcbProjection) => {
+      try {
+        buildExportBundle(pcb, null);
+        return null;
+      } catch (error) {
+        return error as { status: number; message: string };
+      }
+    };
+    const pcb = fixtureProjection();
+    expect(refusal(pcb)).toBeNull();
+    // What the KiCad import records when it draws a custom pad as a rectangle.
+    const [first] = pcb.placements;
+    const preview = first!.footprint.preview!;
+    const degraded = {
+      ...pcb,
+      placements: [
+        {
+          ...first!,
+          reference: "U9",
+          footprint: {
+            ...first!.footprint,
+            preview: {
+              ...preview,
+              warnings: [
+                { code: "footprint_pad_shape_degraded", message: "Pad 1 shape 'custom' rendered as rect" },
+              ],
+            },
+          },
+        },
+        ...pcb.placements.slice(1),
+      ],
+    };
+    expect(refusal(degraded)).toMatchObject({ status: 422 });
+    expect(refusal(degraded)!.message).toContain("U9.1.");
+    // A shape no aperture is written for has no copper at all.
+    const unwritten = {
+      ...pcb,
+      placements: [
+        {
+          ...first!,
+          footprint: {
+            ...first!.footprint,
+            preview: {
+              ...preview,
+              pads: preview.pads.map((p, i) => (i === 1 ? { ...p, shape: "custom" as never } : p)),
+            },
+          },
+        },
+      ],
+    };
+    expect(refusal(unwritten)!.message).toContain(`U1.${preview.pads[1]!.number}.`);
+  });
+
+  test("says when a stored drawing on Edge.Cuts is left out", () => {
+    const pcb = fixtureProjection();
+    const shape = {
+      id: "cut",
+      layer: "Edge.Cuts" as const,
+      kind: "circle" as const,
+      pointsMm: [{ x: 15, y: 10 }, { x: 17, y: 10 }],
+      strokeWidthMm: 0.1,
+      fill: "none" as const,
+      lockedAt: null,
+    };
+    const about = (board: DesignerPcbProjection) =>
+      buildExportBundle(board, null).warnings.filter((w) => w.includes("Edge.Cuts"));
+    expect(about(pcb)).toEqual([]);
+    expect(about({ ...pcb, overlayShapes: [shape] })).toEqual([
+      expect.stringContaining("To cut there, change the outline"),
+    ]);
   });
 
   test("a 4-layer board always exports In1/In2 (no inner-layer opt-out)", () => {

@@ -10,9 +10,9 @@
  * is why the widening uses an edge-only distance and not a containment-aware
  * one.
  *
- * Fixtures switch off the corner fillet and the min-thickness open so the
- * island rings are the exact input coordinates, and the assertions are about
- * membership rather than clipper's offset arithmetic.
+ * Fixtures switch off the min-thickness open so the island rings are the exact
+ * input coordinates, and the assertions are about membership rather than
+ * clipper's offset arithmetic.
  *
  * S5 added the conservative quantisation guard of copper-pour contract §3.2:
  * every forbidden region grows by one output grid step `Q` and every allowed
@@ -50,7 +50,7 @@ const outline: PcbBoardOutline = {
 /** One output grid step (`10^-PRECISION` mm) — the §3.2 quantisation guard. */
 const Q = 1e-4;
 
-/** Exact-geometry pour: no fillet, no min-thickness open, no board inset. */
+/** Exact-geometry pour: no min-thickness open, no board inset. */
 function pour(parts: Partial<CopperFillPourParams>): CopperFillPourParams {
   return {
     layer: "F.Cu",
@@ -65,7 +65,6 @@ function pour(parts: Partial<CopperFillPourParams>): CopperFillPourParams {
     // No net class in these fixtures: the zone tier is the whole resolution.
     clearanceForItem: () => 0,
     copperToBoardEdgeMm: parts.copperToBoardEdgeMm ?? 0,
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
     minIslandAreaMm2: 0,
     ...(parts.freePads !== undefined ? { freePads: parts.freePads } : {}),
@@ -119,6 +118,29 @@ describe("island membership — shared boundaries count", () => {
     );
     expect(islands).toHaveLength(1);
     expect(islands[0]!.memberKeys).toEqual([freePadItemKey("flush")]);
+  });
+
+  test("a rounded pad is judged on its own copper, not on the ring round it", () => {
+    // The ring round a 2 mm roundrect with 0.5 mm corners stands 4.3 µm proud.
+    for (const shape of ["roundrect", "oval"] as const) {
+      const round = (id: string, right: number, y: number): PcbFreePad => ({
+        ...gndPad(id, right - 1, y, 2, 1.5),
+        shape,
+      });
+      const islands = islandsOf(
+        pour({
+          clipPolygonMm: rect(5, 5, 15, 15),
+          freePads: [
+            round("in", 5.001, 7),
+            round("flush", 5 + Q, 10),
+            round("out", 4.9995, 13),
+          ],
+        }),
+      );
+      expect(islands[0]!.memberKeys).toEqual(
+        [freePadItemKey("flush"), freePadItemKey("in")],
+      );
+    }
   });
 
   test("a pad on a hole boundary is a member; a pad floating inside the hole is not", () => {

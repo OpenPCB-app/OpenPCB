@@ -55,7 +55,7 @@ export async function openIdentityRuntime(file?: string) {
   const migration = await applyModuleMigrations("designer", path.resolve(import.meta.dir, "../../../../modules/designer/backend/migrations"));
   if (migration.failed) throw new Error(migration.failed.error);
   const errors: unknown[] = [];
-  const library = { resolveComponentForPlacement: async () => component(), getDefaultFootprintRefs: async () => ({}), classifyPlacedFootprintFrames: async () => ({}) };
+  const library = { resolveComponentForPlacement: async () => component(), getDefaultFootprintRefs: async () => ({}), getFootprintRefs: async () => ({}), classifyPlacedFootprintFrames: async () => ({}) };
   const ctx: CoreBackendModuleContext = {
     moduleId: "designer", manifest: { id: "designer", label: "Designer", version: "0.1.0", apiVersion: 2,
       namespace: "openpcb.designer", kind: "space", enabled: true, availability: "all",

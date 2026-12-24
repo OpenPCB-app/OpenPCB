@@ -444,6 +444,27 @@ describe("designer PCB custom board shapes", () => {
     }
   });
 
+  test("a stored board without design rules does not take the values only new boards get", async () => {
+    isolateTestDb("designer-pcb-no-rules");
+    const { moduleRuntime } = await createRuntime();
+    const designerSdk = moduleRuntime
+      .getSdkRegistry()
+      .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+    const design = await designerSdk.createDesign({ name: "Old" });
+    const rules = async () =>
+      (await designerSdk.getPcbProjection(design.id))!.board.designRules;
+    expect((await rules()).clearance.copperToHoleMm).toBe(0.25);
+    getSharedSqlite()
+      .query(
+        "update designer_pcb_entities set payload_json = json_remove(payload_json, '$.designRules') where design_id = ? and kind = 'board_settings'",
+      )
+      .run(design.id);
+    // Without them the distance is the one to the board edge.
+    expect((await rules()).clearance).toMatchObject({ copperToBoardEdgeMm: 0.5 });
+    expect((await rules()).clearance.copperToHoleMm).toBeUndefined();
+    expect((await rules()).minimums.clearanceMm).toBeUndefined();
+  });
+
   test("rejects an outline larger than the 2000mm cap", async () => {
     isolateTestDb("designer-pcb-shape-cap");
     const { moduleRuntime } = await createRuntime();
@@ -1239,5 +1260,8 @@ describe("designer PCB placements", () => {
     const fixed = healed!.placements.find((p) => p.id === victim.id)!;
     expect(Math.abs(fixed.positionMm.x)).toBeLessThan(10_000);
     expect(fixed.positionMm.x).toBeGreaterThan(outlineMaxX);
+    expect(healed!.warnings).toContainEqual(
+      `${victim.reference} stood at 1000000000000, ${victim.positionMm.y} mm, where no board reaches. It is beside the board now: put it back in its place.`,
+    );
   });
 });

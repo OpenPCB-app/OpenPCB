@@ -780,6 +780,46 @@ describe("the current verdict (§5)", () => {
     expect(outer.message).toContain("1 oz outer copper");
   });
 
+  test("an undeclared inner weight is the fabricator's default, never the outer weight (§5)", () => {
+    const inner = (
+      fabricator: PcbBoardSettings["fabricator"],
+      electrical: Parameters<typeof withElectrical>[1],
+      widthMm: number,
+    ) =>
+      of(
+        runDrc(
+          projection({
+            board: {
+              ...withElectrical(
+                hvBoard({
+                  netClasses: [cls("one", { currentA: 1 })],
+                  perNetClassAssignments: { p: "one" },
+                  layerCount: 4,
+                }),
+                electrical,
+              ),
+              fabricator,
+            },
+            netNames: { p: "PWR" },
+            traces: [
+              trace("t", "p", [[0, 0], [10, 0]], { layer: "In1.Cu", widthMm }),
+            ],
+          }),
+        ),
+        "TRACE_CURRENT_WIDTH",
+      )[0];
+    // 1 A, 10 °C, 0.5 oz inner copper: 1.563 mm. At 1 oz: 0.781 mm.
+    const assumed = inner("jlcpcb_4l", {}, 0.9)!;
+    expect(assumed.requiredMm).toBeCloseTo(1.5628, 3);
+    expect(assumed.message).toContain(
+      "on 0.5 oz inner copper (assumed: the board declares no weight)",
+    );
+    expect(inner("jlcpcb_4l", { copperWeightOz: 2 }, 0.9)!.requiredMm).toBeCloseTo(1.5628, 3);
+    expect(inner("custom", { copperWeightOz: 2 }, 0.45)!.requiredMm).toBeCloseTo(0.7814, 3);
+    expect(inner("jlcpcb_4l", { innerCopperWeightOz: 1 }, 0.9)).toBeUndefined();
+    expect(inner("jlcpcb_4l", { innerCopperWeightOz: 1 }, 0.7)!.message).not.toContain("assumed");
+  });
+
   test("a null trace extending a 3 A net is judged as that net (§4.2)", () => {
     const report = runDrc(
       projection({

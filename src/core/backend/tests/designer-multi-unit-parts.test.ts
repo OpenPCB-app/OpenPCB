@@ -279,7 +279,14 @@ describe("placing a multi-unit part", () => {
   test("a caller that places units one by one gets their own origins", async () => {
     const detail = await library.resolveComponentForPlacement(
       await componentId("LM358"),
-      "library",
+      {
+        unitPositions: [1, 2].map((unit) => ({
+          unit,
+          positionMm: { x: 0, y: 0 },
+          rotationDeg: 0,
+          mirrored: false,
+        })),
+      },
     );
     const at = (number: string) =>
       detail!.symbol.pins.find((pin) => pin.number === number)!.localPositionMm;

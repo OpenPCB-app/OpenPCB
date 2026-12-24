@@ -247,10 +247,7 @@ describe("assistant placement proposal apply", () => {
     if (update?.type === "update_part_properties") {
       expect(update.partId).toBe("created-part-1");
       expect(update.value).toBe("red");
-      expect(update.propertiesJson).toEqual({
-        role: "indicator",
-        intendedValue: "red",
-      });
+      expect(update.propertiesPatch).toEqual({ role: "indicator" });
     }
   });
 
@@ -669,6 +666,9 @@ describe("assistant schematic edit proposal tool", () => {
           },
         };
       },
+      async getSchematicProjection() {
+        return { parts: [], pins: [], wires: [], labels: [], primitives: [], nets: [] };
+      },
       async resolveLibraryComponentForPlacement(componentId: string) {
         return {
           component: {
@@ -680,7 +680,7 @@ describe("assistant schematic edit proposal tool", () => {
             tags: [],
             isBuiltin: false,
           },
-          symbol: { id: `${componentId}.sym`, name: "Symbol", data: {} },
+          symbol: { id: `${componentId}.sym`, name: "Symbol", pins: [], data: {} },
           footprint: { id: `${componentId}.fp`, name: "Footprint", data: {} },
         };
       },
@@ -836,6 +836,9 @@ describe("assistant schematic edit proposal tool", () => {
           },
         };
       },
+      async getSchematicProjection() {
+        return { parts: [], pins: [], wires: [], labels: [], primitives: [], nets: [] };
+      },
       async resolveLibraryComponentForPlacement(componentId: string) {
         return {
           component: {
@@ -847,7 +850,7 @@ describe("assistant schematic edit proposal tool", () => {
             tags: [],
             isBuiltin: false,
           },
-          symbol: { id: `${componentId}.sym`, name: "Symbol", data: {} },
+          symbol: { id: `${componentId}.sym`, name: "Symbol", pins: [], data: {} },
           footprint: { id: `${componentId}.fp`, name: "Footprint", data: {} },
         };
       },
@@ -1240,6 +1243,7 @@ describe("assistant schematic connectivity and wiring tools", () => {
     expect(valid.ok).toBe(true);
     expect(valid.data?.operations[0]?.payload).toEqual({
       type: "create_wire",
+      confirmMerge: false,
       sourcePinId: "part-r1:2",
       targetPinId: "primitive:gnd-1",
     });
@@ -1339,7 +1343,6 @@ describe("assistant schematic connectivity and wiring tools", () => {
       text: "OLD",
       // Unified 1.27 mm schematic grid (editor-grid.ts): 6.000001 mm snaps to 6.35 mm.
       positionNm: { x: 6_350_000, y: 0 },
-      confirmMerge: true,
     });
     expect(storedEnvelope).toEqual(result.data);
   });

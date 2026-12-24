@@ -781,6 +781,39 @@ describe("S6 §6 — pour clearance", () => {
   });
 });
 
+describe("clearance between the two nets of a differential pair", () => {
+  const classed = (over: Partial<PcbBoardSettings["netClasses"][number]>): PcbBoardSettings => {
+    const base = board();
+    return { ...base, netClasses: [{ ...base.netClasses[0]!, clearanceMm: 0.25, ...over }] };
+  };
+  const names = { p: "USB_DP", n: "USB_DN", x: "CLK" };
+  const mmOf = (settings: PcbBoardSettings, b: string, kind: "traceToTrace" | "pourToTrace" = "traceToTrace") => {
+    const resolver = createRuleResolver(settings, names, { validCopperLayers: ["F.Cu", "B.Cu"] });
+    const at = { x: 0, y: 0 };
+    const { mm } = resolver.clearance(kind, "F.Cu", { netId: "p", pointMm: at }, { netId: b, pointMm: at });
+    expect(resolver.clearanceBound(kind, "p", b)).toBeGreaterThanOrEqual(mm);
+    return mm;
+  };
+  const row = { id: "usb", name: "USB", pNetId: "p", nNetId: "n" };
+
+  test("is the stated gap where that is smaller, and only there", () => {
+    expect(mmOf(classed({}), "n")).toBe(0.25);
+    expect(mmOf(classed({ diffPairGapMm: 0.15 }), "n")).toBe(0.15);
+    expect(mmOf(classed({ diffPairGapMm: 0.15 }), "x")).toBe(0.25);
+    expect(mmOf(classed({ diffPairGapMm: 0.4 }), "n")).toBe(0.25);
+    expect(mmOf({ ...classed({ diffPairGapMm: 0.15 }), diffPairs: [{ ...row, gapMm: 0.12 }] }, "n")).toBe(0.12);
+    expect(mmOf(classed({ diffPairGapMm: 0.15 }), "n", "pourToTrace")).toBeGreaterThanOrEqual(0.25);
+  });
+
+  test("never goes below the board's floor, and a scoped rule still wins", () => {
+    const board = classed({ diffPairGapMm: 0.15 });
+    const { designRules } = board;
+    const floored = { ...board, designRules: { ...designRules, minimums: { ...designRules.minimums, clearanceMm: 0.18 } } };
+    expect(mmOf(floored, "n")).toBe(0.18);
+    expect(mmOf({ ...board, drcRules: [rule({ constraint: { kind: "clearance", mm: 0.3 } })] }, "n")).toBe(0.3);
+  });
+});
+
 describe("S6 — resolver memo and bound", () => {
   test("the memo keys on the MASKS, not just the nets", () => {
     const r = createRuleResolver(

@@ -1022,6 +1022,41 @@ describe("TRACE_ACUTE_ANGLE (§5.6)", () => {
     }
   });
 
+  test("the short chords of an arc are straight continuations, not wedges", () => {
+    // 5° chords of a 0.3 mm arc: 0.026 mm long under a 0.15 mm trace.
+    const at = (i: number): [number, number] => {
+      const a = (i * 5 * Math.PI) / 180;
+      return [0.3 * Math.cos(a), 0.3 * Math.sin(a)];
+    };
+    const report = runDrc(
+      projection({
+        board: board(),
+        netNames: { n1: "N1" },
+        traces: Array.from({ length: 18 }, (_, i) =>
+          trace(`t${i}`, "n1", [at(i), at(i + 1)], { widthMm: 0.15 }),
+        ),
+      }),
+    );
+    expect(withCode(report, "TRACE_ACUTE_ANGLE")).toEqual([]);
+  });
+
+  test("both ends of a loop are junctions, not only the nearer one", () => {
+    // The loop's second end, 10 nm away, is the one that runs along the other trace.
+    const report = runDrc(
+      projection({
+        board: board(),
+        netNames: { n1: "N1" },
+        traces: [
+          trace("loop", "n1", [[0, 0], [-2, 0], [-2, 2], [2, 2], [2, 0], [0.00001, 0]]),
+          trace("t", "n1", [[0, 0], [2, -0.5]]),
+        ],
+      }),
+    );
+    expect(
+      withCode(report, "TRACE_ACUTE_ANGLE").map((v) => v.message),
+    ).toEqual([expect.stringContaining("14.0°")]);
+  });
+
   test("(c) a 90° T does not report, a 30° T does", () => {
     const tee = (deg: number) => {
       const a = (deg * Math.PI) / 180;
@@ -1424,10 +1459,11 @@ describe("determinism (contract 06 §7, DFM contract 11 §7)", () => {
 
 // --- contract 09 §6 execution ----------------------------------------------
 
+/** Each board here is measured nowhere else: a known unit has no erosions left. */
 describe("tick (execution contract 09 §6)", () => {
   test("copperShape ticks per unit and per erosion, not only per stage", () => {
     const stages: string[] = [];
-    runDrc(neckBoard(0.05, 1.0), {
+    runDrc(neckBoard(0.0512, 1.0), {
       tick: (stage) => {
         stages.push(stage);
       },
@@ -1446,8 +1482,8 @@ describe("tick (execution contract 09 §6)", () => {
         board: board(),
         netNames: { n1: "N1" },
         freePads: [
-          rect("padA", { x: 0, y: 0 }, 1, 1),
-          rect("padB", { x: 1, y: 1 }, 1, 1),
+          rect("padA", { x: 3, y: 0 }, 1, 1),
+          rect("padB", { x: 4, y: 1 }, 1, 1),
         ],
       }),
       { tick: (stage) => stages.push(stage) },
@@ -1456,4 +1492,53 @@ describe("tick (execution contract 09 §6)", () => {
     // bisection: ~10 erosions, each its own checkpoint.
     expect(stages.filter((s) => s === "copperShapeUnit").length).toBeGreaterThan(5);
   });
+
+  test("a second check examines only the copper that changed", () => {
+    const pads = [
+      rect("padA", { x: 6, y: 0 }, 1, 1),
+      rect("padB", { x: 7, y: 1 }, 1, 1),
+    ];
+    const check = (freePads: typeof pads) => {
+      let erosions = 0;
+      const report = runDrc(
+        projection({ board: board(), netNames: { n1: "N1" }, freePads }),
+        { tick: (stage) => void (erosions += stage === "copperShapeUnit" ? 1 : 0) },
+      );
+      return { erosions, report };
+    };
+    const first = check(pads);
+    const again = check(pads);
+    expect(again.report).toEqual(first.report);
+    expect(again.erosions).toBeLessThan(first.erosions);
+    const moved = pads.map((pad) => ({ ...pad, centerMm: { ...pad.centerMm, x: pad.centerMm.x + 1 } }));
+    expect(check(moved).erosions).toBe(first.erosions);
+  });
+});
+
+test("a board without a minimum trace width is checked against the DFM width", () => {
+  const input = neckBoard(0.05, 1.0);
+  input.board.designRules.minimums.traceWidthMm = 0;
+  const report = runDrc(input);
+  expect(withCode(report, "COPPER_SHAPE_UNCHECKED")).toEqual([]);
+  const necks = withCode(report, "COPPER_CONNECTION_WIDTH");
+  expect(necks).toHaveLength(1);
+  expect(necks[0]!.requiredMm).toBe(W);
+});
+
+test("a width the board asks for counts beyond its minimum trace width", () => {
+  const input = neckBoard(0.15, 1.0);
+  input.board.designRules.minimums.traceWidthMm = 0.12;
+  const necks = () => withCode(runDrc(input), "COPPER_CONNECTION_WIDTH");
+  expect(necks()).toEqual([]);
+  input.board.designRules.dfm = { sliverWidthMm: 0.2 };
+  expect(necks().map((v) => v.requiredMm)).toEqual([0.2]);
+});
+
+test("the corners of a square pad are no slivers at any width asked for", () => {
+  const input = neckBoard(1, 1);
+  input.board.designRules.minimums.traceWidthMm = 0;
+  for (const sliverWidthMm of [0.2, 0.3, 0.5]) {
+    input.board.designRules.dfm = { sliverWidthMm };
+    expect(withCode(runDrc(input), "COPPER_SLIVER")).toEqual([]);
+  }
 });

@@ -47,6 +47,7 @@ const FIXTURES: {
     detail: "d",
   },
   OPERATION_IDENTITY_CONFLICT: { ok: false, code: "OPERATION_IDENTITY_CONFLICT", commandId: "c1" },
+  COMMAND_FAILED: { ok: false, code: "COMMAND_FAILED", detail: "d" },
   PCB_COPPER_ILLEGAL: {
     ok: false,
     code: "PCB_COPPER_ILLEGAL",
@@ -70,6 +71,8 @@ const FIXTURES: {
   COMPONENT_NOT_FOUND: { ok: false, code: "COMPONENT_NOT_FOUND", componentId: "cmp" },
   COMPONENT_NOT_WIREABLE: { ok: false, code: "COMPONENT_NOT_WIREABLE", componentId: "cmp", reason: "NO_PINS" },
   FOOTPRINT_PIN_MISMATCH: { ok: false, code: "FOOTPRINT_PIN_MISMATCH", partId: "p", missingPinNumbers: ["1", "2"] },
+  FOOTPRINT_NOT_AVAILABLE: { ok: false, code: "FOOTPRINT_NOT_AVAILABLE", partId: "p", footprintId: "f" },
+  INVALID_PIN_MAP: { ok: false, code: "INVALID_PIN_MAP", partId: "p", detail: "d" },
   PIN_NOT_FOUND: { ok: false, code: "PIN_NOT_FOUND", pinId: "pin" },
   INVALID_PIN_ELECTRICAL_INTENT: { ok: false, code: "INVALID_PIN_ELECTRICAL_INTENT", pinId: "pin", detail: "d" },
   INVALID_PART_POSITION: { ok: false, code: "INVALID_PART_POSITION", partId: "p", detail: "d" },
@@ -187,6 +190,24 @@ describe("replay of an unparseable logged result", () => {
       idempotent: true,
     });
     expect((await store.getPcbProjection(design.id))?.freeHoles).toHaveLength(0);
+  });
+
+  test("an error inside a command is reported as that error, not as a conflict", async () => {
+    const store = await openReceiptStore(path.join(folder, "domain.sqlite"));
+    const design = await store.createDesign();
+    getSharedSqlite().exec(
+      `create trigger refuse_entities before insert on designer_pcb_entities
+       begin select raise(abort, 'disk on fire'); end`,
+    );
+    expect(await store.dispatchCommand(design.id, holeEnvelope(design.id, "hole-1"))).toEqual({
+      ok: false,
+      code: "COMMAND_FAILED",
+      detail: "OpenPCB ran into an error and changed nothing (disk on fire)",
+    });
+    expect((await store.getDesignHead(design.id))?.revision).toBe(0);
+    // Nothing is on record, so the same command works once the cause is gone.
+    getSharedSqlite().exec("drop trigger refuse_entities");
+    expect(await store.dispatchCommand(design.id, holeEnvelope(design.id, "hole-1"))).toMatchObject({ ok: true, revision: 1 });
   });
 
   test("an unparseable failure replays as not-applied (actual -1), never a live conflict", async () => {

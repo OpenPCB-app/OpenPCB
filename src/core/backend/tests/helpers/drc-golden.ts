@@ -38,10 +38,12 @@ const NM = 1_000_000;
 export function fixtureToProjection(fixture: any): DesignerPcbProjection {
   const board: PcbBoardSettings = createDefaultPcbBoardSettings(TS);
   board.fabricator = fixture.fabricator ?? "custom";
-  // Goldens are FLOOR-FREE unless the fixture asks for one: the 0.1 mm
-  // `minimums.clearanceMm` is a NEW-BOARD default (rule-semantics §12 item 5)
-  // and applying it here would silently re-baseline every existing golden.
+  // Goldens lack the NEW-BOARD values (rule-semantics §12 item 5) unless the
+  // fixture asks for them: applying them here would silently re-baseline every
+  // existing golden.
   delete board.designRules.minimums.clearanceMm;
+  delete board.designRules.clearance.copperToHoleMm;
+  board.solderMaskExpansionMm = 0.075;
   if (fixture.clearance)
     Object.assign(board.designRules.clearance, fixture.clearance);
   if (fixture.minimums)

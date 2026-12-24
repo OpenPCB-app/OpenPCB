@@ -11,6 +11,7 @@ import {
   validateTraceAgainstFab,
   validateViaAgainstFab,
 } from "../../../modules/designer/backend/pcb/fab-presets";
+import { createDefaultPcbBoardSettings } from "../../../modules/designer/backend/pcb/pcb-defaults";
 
 /**
  * In-memory SQLite test harness — the production migration system applies
@@ -161,7 +162,10 @@ describe("Fab preset validation", () => {
   });
 
   test("trace below fab min trace width is flagged", () => {
-    const violations = validateTraceAgainstFab({ widthMm: 0.05 }, "jlcpcb_2l");
+    const violations = validateTraceAgainstFab(
+      { widthMm: 0.05, layer: "F.Cu" },
+      { fabricator: "jlcpcb_2l", designRules: createDefaultPcbBoardSettings("2026-01-01T00:00:00.000Z").designRules },
+    );
     expect(violations.find((v) => v.rule === "minTraceWidthMm")).toBeDefined();
   });
 });

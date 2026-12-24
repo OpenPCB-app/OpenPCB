@@ -72,7 +72,7 @@ only dead copper on the board is the deliberate one above.
 
 ## Not part of this fixture's contract
 
-The `NETCLASS_*` advisories, `TRACK_DANGLING`, `VIA_DANGLING` and the
+The `NETCLASS_*` advisories, `TRACK_DANGLING`, `VIA_DANGLING`, `MASK_BRIDGE` and the
 `UNCONNECTED_NET` errors are what a partially routed board of this size
 produces. Two of them are worth reading, though: NET_A and NET_B each own two
 pads that sit in two SEPARATE pours, and the ratsnest keeps an airwire for each
@@ -90,3 +90,13 @@ report (verified on the full report, not just the checked-in
 clearance or connectivity neighbour inside the ≤ 1.4 µm band the circumscribed
 ring used to add. The §1.4 shift predicted for this fixture therefore has no
 row to land on.
+
+## The starved pad
+
+Added with `STARVED_THERMAL` (contract 04 §6); every earlier row is unchanged.
+`z_starved` (SIG_12, `padConnection: "thermal"`, default gap and spokes) joins
+the through-hole pads `P_STARVED` (square) and `P_FED` (round, so its spokes are
+on the diagonals). The traces `t_blk_n`, `t_blk_s`
+and `t_blk_w` (SIG_11) cut three of the four spokes of `P_STARVED`, so one is
+left -> **`STARVED_THERMAL`**. The three blocking traces add one
+`TRACK_DANGLING` each. `P_FED` keeps its four spokes and is clean.

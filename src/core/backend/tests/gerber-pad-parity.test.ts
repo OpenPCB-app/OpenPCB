@@ -57,6 +57,7 @@ import type {
   PcbVia,
 } from "../../../sdks/designer/types";
 import { fixtureToProjection } from "./helpers/drc-golden";
+import { parseExcellon } from "./helpers/excellon-parse";
 import {
   insidePrimitives,
   parseGerber,
@@ -680,8 +681,8 @@ describe("Gerber pad parity — the artwork is the copper DRC judged", () => {
         ),
       );
       const emitted = [
-        ...parseExcellon(buildExcellonDrill(proj, [], "PTH"), true),
-        ...parseExcellon(buildExcellonDrill(proj, [], "NPTH"), false),
+        ...drillKeys(buildExcellonDrill(proj, [], "PTH"), true),
+        ...drillKeys(buildExcellonDrill(proj, [], "NPTH"), false),
       ];
       expect(emitted.length).toBe(expected.length);
       expect([...emitted].sort()).toEqual([...expected].sort());
@@ -715,42 +716,10 @@ function drillKey(
 }
 
 /** Every hit of one Excellon file as the same key `drillKey` builds. */
-function parseExcellon(text: string, plated: boolean): string[] {
-  const out: string[] = [];
-  let tool = 0;
-  const tools = new Map<number, number>();
-  for (const line of text.split("\r\n")) {
-    const def = /^T(\d+)C([\d.]+)$/.exec(line);
-    if (def) {
-      tools.set(Number(def[1]), Number(def[2]));
-      continue;
-    }
-    const sel = /^T(\d+)$/.exec(line);
-    if (sel) {
-      tool = Number(sel[1]);
-      continue;
-    }
-    const slot = /^X(-?[\d.]+)Y(-?[\d.]+)G85X(-?[\d.]+)Y(-?[\d.]+)$/.exec(line);
-    if (slot) {
-      const a = { x: Number(slot[1]), y: Number(slot[2]) };
-      const b = { x: Number(slot[3]), y: Number(slot[4]) };
-      const ends = [
-        `${round4(a.x)},${round4(a.y)}`,
-        `${round4(b.x)},${round4(b.y)}`,
-      ].sort();
-      out.push(
-        `slot|${ends[0]}|${ends[1]}|${(tools.get(tool) ?? 0).toFixed(4)}|${plated}`,
-      );
-      continue;
-    }
-    const hit = /^X(-?[\d.]+)Y(-?[\d.]+)$/.exec(line);
-    if (hit) {
-      out.push(
-        `hit|${round4(Number(hit[1]))},${round4(Number(hit[2]))}|${(
-          tools.get(tool) ?? 0
-        ).toFixed(4)}|${plated}`,
-      );
-    }
-  }
-  return out;
+function drillKeys(text: string, plated: boolean): string[] {
+  return parseExcellon(text).map(({ aMm: a, bMm: b, diameterMm }) =>
+    b
+      ? drillKey({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, diameterMm, plated, b)
+      : drillKey(a, diameterMm, plated),
+  );
 }

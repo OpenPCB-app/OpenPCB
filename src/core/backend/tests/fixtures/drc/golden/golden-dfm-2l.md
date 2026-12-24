@@ -91,7 +91,8 @@ and this code stays silent — one fact, one code.
   traces on net `CS_DUP`. Same net, so no `NET_SHORT_CIRCUIT`; the item model
   cannot see the duplication at all (01 §4). Reports the full **6.000 mm** of
   shared run at (-31.000, -10.000), anchored on both `segment` anchors. The
-  BETWEEN-trace arm.
+  BETWEEN-trace arm. Each end rests on the other trace and no pad is reached:
+  one `TRACK_DANGLING` for the pair.
 - **`cs_fold`** (-20, -10) -> (-14, -10) -> (-17, -10) — ONE trace on net
   `CS_FOLD` that **doubles back over its own copper**: its two ADJACENT segments
   are collinear and anti-parallel, so the last 3 mm are laid twice. Reports
@@ -286,7 +287,7 @@ Every `mk_` free pad overrides `solderMaskExpansionMm` to 0.3 mm, so a pair
 
 ## Incidental hits (both blocks)
 
-`TRACK_DANGLING` (9), `VIA_DANGLING` (5) and one `UNCONNECTED_NET` fall out of
+`TRACK_DANGLING` (10), `VIA_DANGLING` (5) and one `UNCONNECTED_NET` fall out of
 the acute-wedge traces, the filler and untented vias reaching no pad, and the
 two same-net `mk_slv*` pads that are deliberately not connected. They are not
 what this fixture is about, but they are deterministic and are counted in the

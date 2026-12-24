@@ -60,7 +60,7 @@ test("Tune tool toggles via U key (pcb.lengthTuning)", async ({ page }) => {
   ).toBeVisible();
 
   // Tune is hotkey-only: the docked toolbar deliberately carries Route / Board /
-  // Add / Export / DRC / View, and Measure, Tune and Bundle stay on their keys.
+  // Add / Export / View, and Measure, Tune and Bundle stay on their keys.
   // Dev builds have pcb.lengthTuning ON, so U enters the tool.
   // Focus the shortcut owner; the inner renderer's test-id element itself
   // is not focusable.

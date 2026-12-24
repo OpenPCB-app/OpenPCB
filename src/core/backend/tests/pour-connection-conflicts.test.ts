@@ -177,14 +177,14 @@ describe("findPourConnectionConflicts", () => {
     expect(conflicts.map((c) => c.zones.map((z) => z.spokeWidthMm))).toEqual([[0.4, 0.5]]);
   });
 
-  test("thruHoleThermal vs thermal: SMD pad conflicts (none vs thermal), THT pad does not", () => {
+  test("thruHoleThermal vs thermal: SMD pad conflicts (solid vs thermal), THT pad does not", () => {
     const zones = [
       zone("z1", { padConnection: "thruHoleThermal" }),
       zone("z2", { padConnection: "thermal" }),
     ];
     const smd = run({ zones, placements: [SMD] });
     expect(smd).toHaveLength(1);
-    expect(smd[0]!.zones.map((z) => z.resolved)).toEqual(["none", "thermal"]);
+    expect(smd[0]!.zones.map((z) => z.resolved)).toEqual(["solid", "thermal"]);
     expect(run({ zones, placements: [THT] })).toEqual([]);
   });
 

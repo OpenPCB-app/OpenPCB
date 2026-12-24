@@ -466,6 +466,15 @@ describe("wires drawn on top of each other", () => {
     ).toEqual([]);
   });
 
+  test("so is one of the diagonal wires that a KiCad import can bring", () => {
+    expect(
+      overlaps(
+        wire("a", [0, 0], [5, 0], [15, 10]),
+        wire("b", [5, 20], [15, 5]),
+      ),
+    ).toEqual([]);
+  });
+
   test("wires of one net may share a run", () => {
     expect(
       overlaps(wire("a", [0, 0], [30, 0]), wire("b", [0, 0], [20, 0], [20, 9])),

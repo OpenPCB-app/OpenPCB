@@ -7,6 +7,7 @@ import {
   resolvePinTarget,
   resolveWireEndpoint,
 } from "../../../modules/assistant/backend/tools/schematic-targeting";
+import { partBoxNm, portBoxNm } from "../../../shared/schematic-routing/port-extent";
 import { SCHEMATIC_GRID_NM } from "../../../shared/domain/editor-grid";
 
 function pin(id: string, number: string, name: string, x: number, y: number) {
@@ -68,6 +69,24 @@ const projection = {
   nets: [],
   junctions: [],
 } as unknown as DesignerSchematicProjection;
+
+/** The same sheet with nothing else near the given pin. */
+function withRoomAround(pinId: string): DesignerSchematicProjection {
+  return {
+    ...projection,
+    parts: projection.parts
+      .map((part) => ({ ...part, pins: part.pins.filter((item) => item.id === pinId) }))
+      .filter((part) => part.pins.length > 0),
+  };
+}
+
+function onSegment(point: { x: number; y: number }, path: Array<{ x: number; y: number }>): boolean {
+  return path.some((from, index) => {
+    const to = path[index + 1];
+    return to !== undefined && point.x >= Math.min(from.x, to.x) && point.x <= Math.max(from.x, to.x) &&
+      point.y >= Math.min(from.y, to.y) && point.y <= Math.max(from.y, to.y);
+  });
+}
 
 describe("schematic targeting", () => {
   test("names entities from the design", () => {
@@ -200,8 +219,42 @@ describe("schematic targeting", () => {
     expect(resolvePartTarget(projection, "Q9").ok).toBe(false);
   });
 
+  test("planNetConnect: neither the port nor its lead touches another pin", () => {
+    // U1.1 has U1.4 above and U1.2 below it, and R1.1 stands in the way of U1.3.
+    for (const [pinId, net] of [["p-u1:1", "GND"], ["p-u1:1", "+5V"], ["p-u1:3", "SDA"]] as const) {
+      const result = planNetConnect(projection, pinId, net);
+      if (!result.ok) throw new Error(result.error);
+      const lead = result.plan.after.wires.at(-1)!.pointsNm;
+      const others = projection.parts.flatMap((part) => part.pins).filter((item) => item.id !== pinId);
+      expect(others.filter((item) => onSegment(item.worldPositionNm, lead)).map((item) => item.id)).toEqual([]);
+      expect(lead.at(-1)).toEqual(result.plan.primitiveCommand.positionNm);
+    }
+  });
+
+  test("planNetConnect: a second port keeps clear of the first one's lead", () => {
+    // Two capacitors 16.51 mm apart: the 7.62 mm leads of C1.1 and C3.2 would run into each other.
+    const part = (id: string, reference: string, y: number) => ({
+      ...projection.parts[0]!, id, reference, positionNm: { x: 0, y },
+      pins: [pin(`${id}:1`, "1", "1", 0, y + 3_810_000), pin(`${id}:2`, "2", "2", 0, y - 3_810_000)],
+    });
+    const sheet = { ...projection, parts: [part("c1", "C1", 0), part("c3", "C3", 16_510_000)] } as DesignerSchematicProjection;
+    const vin = planNetConnect(sheet, "c1:1", "VIN");
+    if (!vin.ok) throw new Error(vin.error);
+    const gnd = planNetConnect(vin.plan.after, "c3:2", "GND");
+    if (!gnd.ok) throw new Error(gnd.error);
+    const [first, second] = gnd.plan.after.wires.map((wire) => wire.pointsNm);
+    expect(second!.some((point) => onSegment(point, first!)) || first!.some((point) => onSegment(point, second!))).toBe(false);
+  });
+
+  test("planNetConnect refuses to join two named nets and says which", () => {
+    const named = { ...projection, nets: [{ id: "n1", name: "VIN", autoNamed: false, pinIds: ["p-r1:1"], wireIds: [], labelIds: [], primitiveIds: [] }] } as DesignerSchematicProjection;
+    const result = planNetConnect(named, "p-r1:1", "GND");
+    expect(result).toEqual({ ok: false, error: expect.stringContaining("R1.1 is on net VIN already; connecting it to GND would short VIN and GND") });
+    expect(planNetConnect(named, "p-r1:1", "VIN").ok).toBe(true);
+  });
+
   test("planNetConnect: canonical ground → gnd port", () => {
-    const gnd = planNetConnect(projection, "p-u1:1", "GND");
+    const gnd = planNetConnect(withRoomAround("p-u1:1"), "p-u1:1", "GND");
     expect(gnd.ok).toBe(true);
     if (gnd.ok) {
       expect(gnd.plan.primitiveCommand.type).toBe("place_gnd_port");
@@ -220,7 +273,7 @@ describe("schematic targeting", () => {
       "VDD",
       "VBUS",
     ]) {
-      const r = planNetConnect(projection, "p-u1:1", rail);
+      const r = planNetConnect(withRoomAround("p-u1:1"), "p-u1:1", rail);
       expect(r.ok).toBe(true);
       if (r.ok) {
         expect(r.plan.primitiveCommand.type).toBe("place_pwr_port");
@@ -262,43 +315,60 @@ describe("schematic targeting", () => {
     expect(planNetConnect(projection, "nope", "GND").ok).toBe(false);
   });
 
-  test("planNetConnect: pin at origin keeps the legacy vertical placement", () => {
+  test("planNetConnect: a pin at the part origin gets its ground symbol below it", () => {
     // VCC pin (p-u1:1) sits exactly on U1's origin → degenerate → default axis.
-    const gnd = planNetConnect(projection, "p-u1:1", "GND");
+    const gnd = planNetConnect(withRoomAround("p-u1:1"), "p-u1:1", "GND");
     expect(gnd.ok).toBe(true);
     if (gnd.ok) {
       expect(gnd.plan.primitiveCommand.positionNm.x).toBe(0);
-      // 6 x 1.27 mm grid offset on the default (+y) axis, rotation unchanged.
-      expect(gnd.plan.primitiveCommand.positionNm.y).toBe(7_620_000);
+      // The symbol hangs down from its connection point, and Y is up: above the pin it would cover it.
+      expect(gnd.plan.primitiveCommand.positionNm.y).toBe(-2_540_000);
       expect(gnd.plan.primitiveCommand.rotationDeg).toBe(0);
     }
   });
 
   test("planNetConnect: a right-pointing pin places the flag to the right", () => {
     // OUT pin (p-u1:3) at (+2.54mm, 0) points +x away from U1 origin.
-    const portal = planNetConnect(projection, "p-u1:3", "SDA");
+    const portal = planNetConnect(withRoomAround("p-u1:3"), "p-u1:3", "SDA");
     expect(portal.ok).toBe(true);
     if (portal.ok) {
       expect(portal.plan.primitiveCommand.type).toBe("place_net_portal");
       expect(portal.plan.primitiveCommand.positionNm).toEqual({
-        x: 2_540_000 + 7_620_000,
+        x: 2_540_000 + 2_540_000,
         y: 0,
       });
-      // Glyph stays upright so the label is readable; only the side changes.
-      expect(portal.plan.primitiveCommand.rotationDeg).toBe(0);
+      // Unturned, the portal would extend back over the pin and its part.
+      expect(portal.plan.primitiveCommand.rotationDeg).toBe(180);
     }
   });
 
-  test("planNetConnect: a downward GND pin places GND below, rotated", () => {
+  test("planNetConnect: a downward GND pin places GND below, upright", () => {
     // GND pin (p-u1:2) at (0, -2.54mm) points -y away from U1 origin.
     const gnd = planNetConnect(projection, "p-u1:2", "GND");
     expect(gnd.ok).toBe(true);
     if (gnd.ok) {
       expect(gnd.plan.primitiveCommand.positionNm).toEqual({
         x: 0,
-        y: -2_540_000 - 7_620_000,
+        y: -2_540_000 - 2_540_000,
       });
       expect(gnd.plan.primitiveCommand.rotationDeg).toBe(0);
     }
+  });
+
+  test("planNetConnect: ports do not cover each other, their names or a part", () => {
+    // Two resistors in a row, 15 mm between their facing pins: room for one long name, not for two.
+    const part = (id: string, reference: string, x: number) => ({
+      ...projection.parts[0]!, id, reference, positionNm: { x, y: 0 },
+      pins: [pin(`${id}:1`, "1", "1", x - 5_080_000, 0), pin(`${id}:2`, "2", "2", x + 5_080_000, 0)],
+    });
+    let sheet = { ...projection, parts: [part("r1", "R1", 0), part("r2", "R2", 25_400_000)] } as DesignerSchematicProjection;
+    for (const pinId of ["r1:2", "r2:1"]) {
+      const result = planNetConnect(sheet, pinId, "DISCHARGE");
+      if (!result.ok) throw new Error(result.error);
+      sheet = result.plan.after;
+    }
+    const boxes = [...sheet.primitives.map(portBoxNm), ...sheet.parts.map((item) => partBoxNm(item)!)];
+    const covering = boxes.flatMap((a, i) => boxes.slice(i + 1).filter((b) => a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY));
+    expect(covering).toEqual([]);
   });
 });

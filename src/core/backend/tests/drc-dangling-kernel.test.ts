@@ -279,3 +279,111 @@ describe("dangling — null-net contact is asymmetric", () => {
     expect(danglingTraces(report)).toContain("t");
   });
 });
+
+describe("dangling — a stub shorter than its width", () => {
+  // Both caps of the stub touch `main`; only the one at (4, 0) sits on it.
+  const stubBoard = (points: Array<[number, number]>, width: number) =>
+    projection({
+      board: board100(),
+      netNames: { n1: "SIG" },
+      placements: [
+        placement("A", {
+          positionMm: { x: 0, y: 0 },
+          pads: [pad("1", { x: 0, y: 0 }, 1, 1)],
+        }),
+        placement("B", {
+          positionMm: { x: 10, y: 0 },
+          pads: [pad("1", { x: 0, y: 0 }, 1, 1)],
+        }),
+      ],
+      padNets: { "A|1": "n1", "B|1": "n1" },
+      traces: [
+        trace("main", "n1", [[0, 0], [10, 0]], { widthMm: width }),
+        trace("stub", "n1", points, { widthMm: width }),
+      ],
+    });
+  const at = (points: Array<[number, number]>, width: number) =>
+    runDrc(stubBoard(points, width))
+      .violations.filter((v) => v.code === "TRACK_DANGLING")
+      .map((v) => v.locationMm);
+
+  test("its free end is reported", () => {
+    const [end, ...others] = at([[4, 0], [4, 0.2]], 0.25);
+    expect(others).toEqual([]);
+    expect(end!.x).toBeCloseTo(4, 6);
+    expect(end!.y).toBeCloseTo(0.2, 6);
+  });
+
+  test("a last chord of an arc is reported the same way", () => {
+    expect(at([[4, 0.2], [4.05, 0.19]], 0.25)).toHaveLength(1);
+  });
+
+  test("a stub lying along the trace it joins has two ends on it", () => {
+    expect(at([[4, 0], [4.2, 0]], 0.25)).toEqual([]);
+  });
+});
+
+describe("dangling — copper that reaches no pad", () => {
+  const partA = placement("A", {
+    positionMm: { x: 0, y: 0 },
+    pads: [pad("1", { x: 0, y: 0 }, 1, 1)],
+  });
+  const ring = (dx: number) => [
+    trace("r1", "n1", [[dx, 10], [dx + 5, 10]]),
+    trace("r2", "n1", [[dx + 5, 10], [dx + 5, 15]]),
+    trace("r3", "n1", [[dx + 5, 15], [dx, 10]]),
+  ];
+  const report = (input: Partial<Parameters<typeof projection>[0]>) =>
+    runDrc(
+      projection({
+        board: board100(),
+        netNames: { n1: "SIG" },
+        placements: [partA],
+        padNets: { "A|1": "n1" },
+        ...input,
+      }),
+    );
+
+  test("a closed ring of traces is reported once, though no end is free", () => {
+    expect(danglingTraces(report({ traces: ring(10) }))).toHaveLength(1);
+  });
+
+  test("two vias joined on both layers are reported once", () => {
+    const found = report({
+      vias: [
+        via("v1", { netId: "n1", center: { x: 10, y: 0 } }),
+        via("v2", { netId: "n1", center: { x: 15, y: 0 } }),
+      ],
+      traces: [
+        trace("f", "n1", [[10, 0], [15, 0]]),
+        trace("b", "n1", [[10, 0], [15, 0]], { layer: "B.Cu" }),
+      ],
+    });
+    expect(danglingTraces(found)).toHaveLength(1);
+    expect(codes(found)).not.toContain("VIA_DANGLING");
+  });
+
+  test("two overlapping vias without a trace are reported once", () => {
+    const found = report({
+      vias: [
+        via("v1", { netId: "n1", center: { x: 10, y: 0 } }),
+        via("v2", { netId: "n1", center: { x: 10.7, y: 0 } }),
+      ],
+    });
+    const own = found.violations.filter((v) => v.code === "VIA_DANGLING");
+    expect(own.map((v) => v.anchors)).toEqual([[{ kind: "via", viaId: "v1" }]]);
+  });
+
+  test("a ring joined to a pad is not reported", () => {
+    const found = report({
+      traces: [...ring(10), trace("lead", "n1", [[0, 0], [10, 10]])],
+    });
+    expect(danglingTraces(found)).toEqual([]);
+  });
+
+  test("a component with a free end keeps its one end finding", () => {
+    const found = report({ traces: [trace("t", "n1", [[10, 0], [15, 0]])] });
+    const own = found.violations.filter((v) => v.code === "TRACK_DANGLING");
+    expect(own.every((v) => v.message.includes("end"))).toBe(true);
+  });
+});

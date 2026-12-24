@@ -578,7 +578,30 @@ describe("runDrc — constraints + structural + connectivity", () => {
     );
     expect(unconnected).toHaveLength(1);
     expect(unconnected[0]!.severity).toBe("error");
-    expect(unconnected[0]!.message).toContain("VCC");
+    expect(unconnected[0]!.message).toBe(
+      'Net "VCC" is not fully routed (1 airwire remaining): A.1 to B.1',
+    );
+  });
+
+  test("a net with many airwires names three and counts the rest", () => {
+    const refs = ["A", "B", "C", "D", "E", "F"];
+    const report = runDrc(
+      projection({
+        placements: refs.map((ref, i) =>
+          placement(ref, {
+            positionMm: { x: 5 * i, y: 0 },
+            pads: [rectPad("1", { x: 0, y: 0 }, 1, 1)],
+          }),
+        ),
+        padNets: Object.fromEntries(refs.map((ref) => [`${ref}|1`, "n1"])),
+        netNames: { n1: "VCC" },
+      }),
+    );
+    expect(
+      report.violations.find((v) => v.code === "UNCONNECTED_NET")!.message,
+    ).toBe(
+      'Net "VCC" is not fully routed (5 airwires remaining): A.1 to B.1, B.1 to C.1, C.1 to D.1 and 2 more',
+    );
   });
 });
 

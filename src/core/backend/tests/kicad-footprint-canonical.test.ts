@@ -9,6 +9,7 @@ import { parseKicadFootprint } from "@openpcb/kicad-parsers";
 import { classifyFootprintData } from "../../../modules/library/backend/import/footprint-frame-class";
 import { canonicalKicadFootprint } from "../../../modules/library/backend/import/kicad-footprint-canonical";
 import { placementCourtyardWorldMm } from "../../../shared/pcb-geometry/courtyard";
+import { rawPolyPoints } from "../../../shared/pcb-geometry/raw-graphics";
 import { placement } from "./helpers/drc-fixtures";
 
 type P = [number: string, x: number, y: number];
@@ -72,6 +73,28 @@ describe("pin order seen from above (Y-up)", () => {
       `${smd(["1", 0, 0])} (fp_arc (start -1 0) (mid 0 -1) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))`,
     );
     expect(preview.graphics[0]).toMatchObject({ kind: "arc3", mid: { x: 0, y: 1 } });
+  });
+});
+
+describe("polygons with curved edges", () => {
+  const POLY = (layer: string) =>
+    `(fp_poly (pts (xy -2 0) (arc (start -2 -1) (mid 0 -3) (end 2 -1)) (xy 2 0))
+      (stroke (width 0.1) (type solid)) (fill solid) (layer "${layer}"))`;
+
+  test("the curve is drawn, bulging the way KiCad draws it", () => {
+    const [shape] = convert(`${smd(["1", 0, 0])} ${POLY("F.SilkS")}`).preview.graphics;
+    if (shape?.kind !== "polyline") throw new Error("expected a polygon");
+    expect(Math.max(...shape.points.map((p) => p.y))).toBeCloseTo(3, 6);
+    expect(Math.min(...shape.points.map((p) => p.y))).toBe(0);
+    // Circle about K (0, −1), radius 2: every chord vertex lies on it.
+    for (const p of shape.points.slice(1, -1)) expect(Math.hypot(p.x, p.y - 1)).toBeCloseTo(2, 6);
+  });
+
+  test("the stored source gives a courtyard the same curve", () => {
+    const pts = rawPolyPoints(
+      parseKicadFootprint(`(footprint "T" (layer "F.Cu") ${POLY("F.CrtYd")})`).graphics[0]!.data,
+    );
+    expect(Math.min(...pts.map((p) => p.y))).toBeCloseTo(-3, 6);
   });
 });
 
@@ -144,12 +167,174 @@ describe("stencil openings", () => {
 
 describe("shapes that would be made wrong", () => {
   test("custom copper reaching past its anchor is refused", () => {
-    const { blockers } = convert(
+    const { blockers, preview } = convert(
       `(pad "2" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (options (clearance outline) (anchor rect))
          (primitives (gr_poly (pts (xy -2 -2) (xy 2 -2) (xy 2 2)) (width 0) (fill yes))))`,
     );
     expect(blockers).toHaveLength(1);
     expect(blockers[0]).toContain("2");
+    // A stored footprint is converted all the same; the export reads this.
+    expect(preview.warnings).toContainEqual({
+      code: "footprint_pad_shape_degraded",
+      message: "Pad 2 shape 'custom' rendered as rect",
+    });
+  });
+
+  test("custom copper that lies on its anchor is complete", () => {
+    const { blockers, preview } = convert(
+      `(pad "2" smd custom (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask") (options (clearance outline) (anchor rect))
+         (primitives (gr_poly (pts (xy -1 -1) (xy 1 -1) (xy 1 1)) (width 0) (fill yes))))`,
+    );
+    expect(blockers).toEqual([]);
+    expect(preview.warnings).toEqual([]);
+  });
+
+  test("a round anchor is complete only for copper inside the disc", () => {
+    const custom = (primitive: string) =>
+      convert(
+        `(pad "2" smd custom (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask") (options (clearance outline) (anchor circle)) (primitives ${primitive}))`,
+      ).blockers;
+    // The corner of a 1.8 mm square is 1.27 mm from the centre, the disc ends at 1 mm.
+    expect(custom("(gr_rect (start -0.9 -0.9) (end 0.9 0.9) (width 0) (fill yes))")).toHaveLength(1);
+    // Both given corners are 0.92 mm from the centre, one of the others 1.27 mm.
+    expect(custom("(gr_rect (start -0.9 -0.2) (end 0.2 0.9) (width 0) (fill yes))")).toHaveLength(1);
+    expect(custom("(gr_rect (start -0.7 -0.7) (end 0.7 0.7) (width 0) (fill yes))")).toEqual([]);
+    expect(custom("(gr_circle (center 0 0) (end 0.9 0) (width 0.2) (fill yes))")).toEqual([]);
+  });
+
+  // A 2 x 1 mm pad whose extra copper is `primitives`.
+  const custom = (primitives: string, anchor = "rect", layers = '"F.Cu" "F.Mask"') =>
+    convert(
+      `(pad "3" smd custom (at 0 0) (size 2 1) (layers ${layers}) (options (clearance outline) (anchor ${anchor}))
+         (primitives ${primitives}))`,
+    );
+  const poly = (pts: string, width = 0) => `(gr_poly (pts ${pts}) (width ${width}) (fill yes))`;
+  const arc = (y: number) => `(start -0.5 0) (mid 0 ${y}) (end 0.5 0)`;
+  const curve = (y: number) => `(gr_curve (pts (xy -0.9 0) (xy -0.9 ${y}) (xy 0.9 ${y}) (xy 0.9 0)) (width 0))`;
+
+  test.each([
+    ["polygon", poly("(xy -1 -0.5) (xy 1 -0.5) (xy 1 0.5)"), poly("(xy -1 -0.5) (xy 1 -0.5) (xy 1 0.51)")],
+    ["outline width", poly("(xy -0.9 -0.4) (xy 0.9 -0.4) (xy 0.9 0.4)", 0.2), poly("(xy -0.9 -0.4) (xy 0.9 -0.4) (xy 0.9 0.4)", 0.22)],
+    ["circle", "(gr_circle (center 0.5 0) (end 1 0) (width 0))", "(gr_circle (center 0.51 0) (end 1.01 0) (width 0))"],
+    ["line", "(gr_line (start -0.9 0) (end 0.9 0) (width 0.2))", "(gr_line (start -0.9 0) (end 0.91 0) (width 0.2))"],
+    ["rectangle", "(gr_rect (start -1 -0.5) (end 1 0.5) (width 0))", "(gr_rect (start -1 -0.5) (end 1.1 0.5) (width 0))"],
+    // The end points stay inside; only the bulge reaches out.
+    ["arc", `(gr_arc ${arc(0.4)} (width 0.2))`, `(gr_arc ${arc(0.45)} (width 0.2))`],
+    ["arc in a polygon", poly(`(arc ${arc(0.5)})`), poly(`(arc ${arc(0.55)})`)],
+    // The control points are outside; the curve peaks at 3/4 of their height.
+    ["curve", curve(0.66), curve(0.68)],
+  ])("custom copper as %s: inside is imported, outside is refused", (_name, inside, outside) => {
+    expect(custom(inside).blockers).toEqual([]);
+    expect(custom(outside).blockers).toEqual([
+      "pad 3 has a custom copper shape, and the part outside its basic shape would be lost",
+    ]);
+  });
+
+  test("a round anchor is a disc, not its bounding box", () => {
+    const corner = poly("(xy 0 0) (xy 0.8 0) (xy 0.8 0.8)");
+    expect(custom(corner, "circle").blockers).toHaveLength(1);
+    expect(custom(poly("(xy 0 0) (xy 0.7 0) (xy 0.7 0.7)"), "circle").blockers).toEqual([]);
+  });
+
+  test("KiCad's pad number box and spoke template are not copper", () => {
+    expect(custom("(gr_bbox (start -3 -3) (end 3 3)) (gr_vector (start 0 0) (end 4 0) (width 0.2))").blockers).toEqual([]);
+  });
+
+  test("a custom shape that can't be read is refused", () => {
+    expect(custom("(gr_blob (at 0 0))").blockers).toHaveLength(1);
+    expect(custom("(gr_circle (center 0 0) (width 0))").blockers).toHaveLength(1);
+  });
+
+  test("a custom stencil opening has no copper to lose", () => {
+    // QFN-32-1EP thermal pad: KiCad splits the paste into custom "F.Paste" pads.
+    const { blockers, preview } = custom(poly("(xy 0 0) (xy 3 0) (xy 3 3)"), "circle", '"F.Paste"');
+    expect(blockers).toEqual([]);
+    expect(preview.warnings.map((w) => w.code)).toContain("footprint_stencil_shape_simplified");
+  });
+
+  test.each([
+    // NetTie-2_SMD_Pad0.5mm: the polygon is the tie itself.
+    ["fp_poly", '(fp_poly (pts (xy -0.5 -0.25) (xy 0.5 -0.25) (xy 0.5 0.25)) (stroke (width 0)) (fill yes) (layer "F.Cu"))'],
+    ["fp_line", '(fp_line (start 0 0) (end 5 0) (stroke (width 0.3) (type solid)) (layer "B.Cu"))'],
+    ["fp_curve", '(fp_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)) (stroke (width 0.3) (type solid)) (layer "F.Cu"))'],
+    ["zone", '(zone (net 0) (net_name "") (layers "F.Cu" "B.Cu") (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5))))'],
+  ])("a copper %s is refused by layer", (_tag, drawing) => {
+    const { blockers } = convert(`${smd(["1", 0, 0])} ${drawing}`);
+    expect(blockers).toHaveLength(1);
+    expect(blockers[0]).toContain("drawings on a copper layer");
+    expect(blockers[0]).toMatch(/\([FB]\.Cu/);
+  });
+
+  test("a rule area, a hidden text and a silkscreen drawing are not copper", () => {
+    const { blockers, preview } = convert(
+      `${smd(["1", 0, 0])}
+       (zone (net 0) (net_name "") (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed)) (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5))))
+       (property "Reference" "U" (at 0 0 0) (layer "F.Cu") (hide yes) (effects (font (size 1 1))))
+       (fp_line (start 0 0) (end 5 0) (stroke (width 0.3) (type solid)) (layer "F.SilkS"))`,
+    );
+    expect(blockers).toEqual([]);
+    expect(preview.warnings.map((w) => w.code)).not.toContain("footprint_copper_text_unsupported");
+    // Not copper, but an antenna's keep-out must not get lost without a word.
+    expect(preview.warnings.map((w) => w.code)).toContain("footprint_keepout_unsupported");
+  });
+
+  test("distances of the pad or of the whole footprint that are not imported are named", () => {
+    const codes = (body: string) => convert(body).preview.warnings.map((w) => w.code);
+    const own = '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (clearance 0.6))';
+    expect(codes(own)).toEqual(["footprint_pad_clearance_unsupported"]);
+    expect(codes(`${smd(["1", 0, 0])} (clearance 0.6) (solder_mask_margin 0.1)`)).toEqual([
+      "footprint_pad_clearance_unsupported",
+      "footprint_pad_mask_margin_unsupported",
+    ]);
+    expect(codes(`${smd(["1", 0, 0])} (clearance 0)`)).toEqual([]);
+  });
+
+  test("a mask opening around a hole and solder paste over one are named", () => {
+    const hole = (kind: string, size: number, layers: string) =>
+      convert(`(pad "1" ${kind} circle (at 0 0) (size ${size} ${size}) (drill 3) (layers ${layers}))`)
+        .preview.warnings.map((w) => w.code);
+    expect(hole("np_thru_hole", 6, '"*.Mask"')).toEqual(["footprint_hole_mask_opening_unsupported"]);
+    expect(hole("np_thru_hole", 3, '"*.Mask"')).toEqual([]);
+    expect(hole("thru_hole", 6, '"*.Cu" "*.Mask" "F.Paste"')).toEqual(["footprint_hole_paste_unsupported"]);
+    expect(hole("thru_hole", 6, '"*.Cu" "*.Mask"')).toEqual([]);
+  });
+
+  test("openings drawn in the mask or the stencil are named", () => {
+    const drawn = (layer: string) =>
+      convert(`(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+        (fp_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (stroke (width 0) (type solid)) (fill solid) (layer "${layer}"))`)
+        .preview.warnings.map((w) => w.message);
+    expect(drawn("F.Mask")).toEqual([
+      "Openings drawn in the solder mask or the stencil are not imported; a pad that has no other opening stays covered (F.Mask)",
+    ]);
+    expect(drawn("F.SilkS")).toEqual([]);
+  });
+
+  test("how copper areas join a pad, and drawings the parser cannot read, are named", () => {
+    const messages = (body: string) => convert(body).preview.warnings.map((w) => w.message);
+    // Zero means "do not connect this pad", which matters as much as "solid".
+    expect(messages(`${smd(["1", 0, 0])} (zone_connect 0)`)).toEqual([
+      "The pad's own way to join a copper area (solid, thermal or none) is not imported (pad 1)",
+    ]);
+    const curve = (layer: string) =>
+      `(fp_curve (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 2 1)) (stroke (width 0.1) (type solid)) (layer "${layer}"))`;
+    expect(messages(`${smd(["1", 0, 0])} ${curve("F.SilkS")}`)).toContain(
+      "Curves and text boxes are not imported (F.SilkS)",
+    );
+    expect(convert(`${smd(["1", 0, 0])} ${curve("F.Cu")}`).blockers).toHaveLength(1);
+  });
+
+  test("visible text on copper is left out with a warning", () => {
+    const { blockers, preview } = convert(
+      `${smd(["1", 0, 0])} (fp_text user "+" (at 0 0) (layer "F.Cu") (effects (font (size 1 1))))`,
+    );
+    expect(blockers).toEqual([]);
+    expect(preview.warnings.map((w) => w.message)).toContain("Text on a copper layer is not imported (F.Cu)");
+  });
+
+  test("pads without their source text are refused", () => {
+    const parsed = parseKicadFootprint(footprint(smd(["1", 0, 0])));
+    expect(canonicalKicadFootprint({ ...parsed, rawSource: "" }).blockers).toEqual(["the details of its pads can't be read"]);
   });
 
   test("a chamfer is imported with a warning", () => {

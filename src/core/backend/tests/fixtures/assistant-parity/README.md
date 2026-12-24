@@ -31,8 +31,8 @@ remain present but their old runtime tables receive no active engine writes.
 `e752f2a9a5c28beaff7d8d213e6c9371012906831f2ad8f6eb50cd7d4a381b40`.
 
 `catalog.current.json` captures the reviewed canonical composition, SHA-256
-`1a7bc96f6d6a96893d6f3b0014f93acf5630e995a2988eeada306e77dccf1aa2`.
-It includes 15 native tools, 17 read-only and 25 write-enabled MCP tools, four prompts, five concrete
+`a73c9bfb21f2af6ecd8c832c3389084bad4e4548db13da736e055d473345d8d8`.
+It includes 15 native tools, 23 read-only and 56 write-enabled MCP tools, five prompts, five concrete
 resource types and the current migrated SQLite DDL. The tests compare the complete current snapshot
 and independently require every historical native name/input schema to remain unchanged.
 
@@ -43,6 +43,10 @@ the MCP-only `designer_use_design` description to state the refuse-ambiguous tar
 unknown id is refused (`DESIGN_NOT_FOUND`); its input schema is unchanged. Another rewrites the
 `designer_propose_schematic_edits` description and the prompt's "Place parts" line, because `labels` and
 `powerPorts` require a `positionNm` that the old text told agents to leave out; its input schema is unchanged.
+
+The refresh that brought the board tools adds the MCP-only tools of `tools/board/` and the
+`openpcb-lay-out-board` prompt, appends session notes to the MCP descriptions of the native schematic
+tools, and extends the MCP-only reads. The in-app tools and presets are unchanged.
 
 AgentKit's accepted public resource extension has no resource-template listing hook. The current
 capture records this explicit gap; it does not silently claim historical template advertisement.

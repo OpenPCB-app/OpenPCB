@@ -210,6 +210,50 @@ function crossingRun(h: Harness) {
   return trace(h, h.netB, pts(0, -5, 0, 5));
 }
 
+describe("pcb_move_copper", () => {
+  test("moves copper together past places where one move after the other would short", async () => {
+    const h = await newBoard("copper-gate-move");
+    const a = await seedTrace(h, h.netA, pts(-5, 0, 5, 0));
+    const b = await seedTrace(h, h.netB, pts(-5, 1, 5, 1));
+    const via = await seedVia(h, h.netB, { x: 5, y: 1 });
+    const before = (await h.sdk.getPcbProjection(h.designId))!;
+
+    // 1 mm up: A lands where B was.
+    accepted(
+      await dispatch(h, {
+        type: "pcb_move_copper",
+        traces: [
+          { traceId: a, pointsNm: pts(-5, 1, 5, 1) },
+          { traceId: b, pointsNm: pts(-5, 2, 5, 2) },
+        ],
+        vias: [{ viaId: via, centerMm: { x: 5, y: 2 } }],
+      }),
+    );
+    const moved = (await h.sdk.getPcbProjection(h.designId))!;
+    expect(moved.revision).toBe(before.revision + 1);
+    const byId = new Map(moved.traces.map((item) => [item.id, item]));
+    expect(byId.get(a)).toMatchObject({ netId: h.netA, widthMm: 0.25, pointsNm: pts(-5, 1, 5, 1) });
+    expect(byId.get(b)).toMatchObject({ netId: h.netB, pointsNm: pts(-5, 2, 5, 2) });
+    expect(moved.vias).toEqual([{ ...before.vias[0]!, centerMm: { x: 5, y: 2 } }]);
+
+    expect((await h.sdk.undo(h.designId, SESSION)).ok).toBe(true);
+    const undone = (await h.sdk.getPcbProjection(h.designId))!;
+    expect(undone.traces.find((item) => item.id === a)!.pointsNm).toEqual(pts(-5, 0, 5, 0));
+    expect(undone.vias).toEqual(before.vias);
+  });
+
+  test("refuses the whole move when its end shorts, and names a missing item", async () => {
+    const h = await newBoard("copper-gate-move-refused");
+    const a = await seedTrace(h, h.netA, pts(-5, 0, 5, 0));
+    await seedTrace(h, h.netB, pts(-5, 1, 5, 1));
+    const before = await h.sdk.getPcbProjection(h.designId);
+    refusal(await dispatch(h, { type: "pcb_move_copper", traces: [{ traceId: a, pointsNm: pts(-5, 1, 5, 1) }], vias: [] }));
+    const missing = await dispatch(h, { type: "pcb_move_copper", traces: [{ traceId: a, pointsNm: pts(-5, -1, 5, -1) }], vias: [{ viaId: "none", centerMm: { x: 0, y: 0 } }] });
+    expect(missing).toMatchObject({ ok: false, code: "PCB_VIA_NOT_FOUND" });
+    expect(await h.sdk.getPcbProjection(h.designId)).toEqual(before);
+  });
+});
+
 describe("copper commit gate (contract 07 §6)", () => {
   test("1 — a crossing foreign trace is refused and nothing is persisted", async () => {
     const h = await newBoard("copper-gate-refuse");

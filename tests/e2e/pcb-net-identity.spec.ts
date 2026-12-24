@@ -64,7 +64,7 @@ async function mergeAndInspect(page: Page, request: APIRequestContext, scene: Id
   await toast.getByRole("button", { name: "Dismiss notification" }).click();
   await page.getByRole("tab", { name: "PCB", exact: true }).click();
   await expect(page.getByRole("status", { name: "1 unread net changes", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "DRC", exact: true }).click();
+  await page.getByRole("button", { name: "DRC not run", exact: true }).click();
   const panel = page.getByRole("region", { name: "Net identity", exact: true });
   await expect(panel.getByRole("group", { name: scene.routedId, exact: true })).toContainText("Reason: retired");
   await expect(panel).toContainText("Recent net changes");
@@ -124,7 +124,7 @@ test("durable routed net survives drag, then explicit UI merge is repaired with 
   await page.reload();
   await reopenDesign(page, scene.name);
   await page.getByRole("tab", { name: "PCB", exact: true }).click();
-  await expect(page.getByRole("button", { name: "DRC", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "1 DRC", exact: true })).toBeVisible();
   await expectStoredReferences(request, scene, scene.largerId);
   await expectOrphans(request, scene, 0);
   await page.screenshot({ path: info.outputPath("net-identity-repaired.png") });

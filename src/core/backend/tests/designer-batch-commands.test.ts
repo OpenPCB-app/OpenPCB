@@ -236,3 +236,32 @@ describe("batch_commands (T-096)", () => {
     expect((await counts(sdk, design.id)).labels).toBe(0);
   });
 });
+
+describe("a port placed with its lead", () => {
+  test("is wired in the same step, and a bad pin or place leaves nothing behind", async () => {
+    const { sdk, server } = await bootDesignerRuntime("port-lead");
+    const design = await sdk.createDesign({ name: "Port lead" });
+    const [partId] = await placeCapacitors(sdk, design.id, await importCapacitorComponent(server), 1);
+    const before = (await sdk.getSchematicProjection(design.id))!;
+    const pin = before.parts.find((part) => part.id === partId)!.pins[0]!;
+    const { x, y } = pin.worldPositionNm;
+    const place = (lead: { pinId: string }, rise = 5_080_000) =>
+      sdk.dispatchCommand(design.id, envelope(design.id, before.revision, {
+        type: "batch_commands",
+        commands: [
+          { type: "place_gnd_port", positionNm: { x, y: y - 12_700_000 } },
+          { type: "place_pwr_port", railText: "+5V", positionNm: { x, y: y + rise }, lead },
+        ],
+      }));
+
+    expect(await place({ pinId: "nowhere" })).toMatchObject({ ok: false, code: "PIN_NOT_FOUND" });
+    expect(await place({ pinId: pin.id }, 0)).toMatchObject({ ok: false, code: "INVALID_WIRE_PATH" });
+    expect((await sdk.getSchematicProjection(design.id))!).toMatchObject({ revision: before.revision, primitives: [], wires: [] });
+
+    expect(await place({ pinId: pin.id })).toMatchObject({ ok: true });
+    const after = (await sdk.getSchematicProjection(design.id))!;
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.wires.map((wire) => wire.pointsNm)).toEqual([[{ x, y }, { x, y: y + 5_080_000 }]]);
+    expect(after.nets.find((net) => net.name === "+5V")!.pinIds).toEqual([pin.id]);
+  });
+});

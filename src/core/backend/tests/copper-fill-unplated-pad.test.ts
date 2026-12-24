@@ -73,7 +73,6 @@ function pourWithMountingPad(plated: boolean): CopperFillPourParams {
     clearanceMm: POUR_TO_COPPER_MM,
     clearanceForItem: () => POUR_TO_COPPER_MM,
     copperToBoardEdgeMm: 0.5,
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
     minIslandAreaMm2: 0,
     padConnection: "thermal",

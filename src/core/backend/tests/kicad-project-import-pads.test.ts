@@ -9,6 +9,7 @@ import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import type { DesignerSDK, PcbPlacedPart } from "../../../sdks";
+import { buildExportBundle } from "../../../modules/designer/backend/export";
 import { packZip } from "../../../modules/designer/backend/export/zip";
 import {
   readBoardFootprintNodes,
@@ -23,8 +24,11 @@ import {
   padWorldPositionMm,
   placementPads,
 } from "../../../shared/pcb-geometry/pad-geometry";
+import { buildSilkArtwork } from "../../../shared/rendering/pcb/artwork/silk-artwork";
 import { getSharedDb, resetSharedSqliteForTesting } from "../db/sqlite-client";
 import { bootDesignerRuntime } from "./helpers/designer-runtime";
+import { parseExcellon } from "./helpers/excellon-parse";
+import { parseGerber } from "./helpers/gerber-parse";
 import {
   type Node,
   nodes,
@@ -276,11 +280,12 @@ interface Placed {
   sch: [number, "x" | "y" | null];
   /** Width of pad 1; a different one makes a different footprint. */
   pad1Width?: number;
+  value?: string;
 }
 
 const PLACED: Placed[] = [
   { ref: "U1", at: [20, 20, 0], sch: [0, null] },
-  { ref: "U2", at: [40, 20, 30], sch: [90, null] },
+  { ref: "U2", at: [40, 20, 30], sch: [90, null], value: "10k" },
   { ref: "U3", at: [60, 20, 0], back: true, sch: [0, "x"] },
   { ref: "U4", at: [80, 20, 90], back: true, sch: [0, "y"] },
   { ref: "U5", at: [20, 40, 30], back: true, sch: [90, "x"] },
@@ -321,7 +326,7 @@ function footprintText(p: Placed, index: number): string {
   });
   return `(footprint "Test:ASYM" (layer "${side}.Cu") (at ${x} ${y} ${theta})
     (property "Reference" "${p.ref}" (at 0 ${s * -3} ${theta}) (layer "${side}.SilkS"))
-    (property "Value" "ASYM" (at 0 ${s * 3} ${theta}) (layer "${side}.Fab"))
+    (property "Value" "${p.value ?? "ASYM"}" (at 0 ${s * 3} ${theta}) (layer "${side}.Fab"))
     (fp_line (start -3 ${s * -2}) (end 3 ${s * -2}) (stroke (width 0.12) (type solid)) (layer "${side}.SilkS"))
     ${pads.join("\n    ")})`;
 }
@@ -347,7 +352,7 @@ function schematicText(): string {
       return `(wire (pts (xy ${pin.x} ${pin.y}) (xy ${end}))) (label "${netOf(index, i)}" (at ${end} 0))`;
     });
     return `(symbol (lib_id "Test:ASYM") (at ${at.x} ${at.y} ${deg}) ${mirror ? `(mirror ${mirror})` : ""} (unit 1)
-      (property "Reference" "${p.ref}" (at 0 0 0)) (property "Value" "ASYM" (at 0 0 0)))
+      (property "Reference" "${p.ref}" (at 0 0 0)) (property "Value" "${p.value ?? "ASYM"}" (at 0 0 0)))
       ${wires.join("\n      ")}`;
   });
   const pins = PINS.map(
@@ -382,10 +387,10 @@ function boardText(extra = "", placed = PLACED): string {
     ${extra})`;
 }
 
-function projectZip(board: string): Uint8Array {
+function projectZip(board: string, project: object): Uint8Array {
   return packZip(
     [
-      ["asym.kicad_pro", JSON.stringify({ meta: { version: 1 } })],
+      ["asym.kicad_pro", JSON.stringify({ meta: { version: 1 }, ...project })],
       ["asym.kicad_sch", schematicText()],
       ["asym.kicad_pcb", board],
     ].map(([fileName, text]) => ({
@@ -397,15 +402,30 @@ function projectZip(board: string): Uint8Array {
   );
 }
 
-async function importBoard(sdk: DesignerSDK, board: string) {
+async function importBoard(sdk: DesignerSDK, board: string, project = {}) {
   const result = await sdk.commitKicadProject({
     archiveFileName: "asym.zip",
-    archiveBytes: projectZip(board),
+    archiveBytes: projectZip(board, project),
   });
   return { result, pcb: (await sdk.getPcbProjection(result.designId))! };
 }
 
 describe("KiCad project import, synthetic board", () => {
+  test("a board without an outline gets a rectangle around its copper", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-no-outline");
+    const board = boardText().replace(/^ *\(gr_.*\n/gm, "");
+    const { result, pcb } = await importBoard(sdk, board);
+    expect(result.warnings.map((w) => w.code)).toContain("board_outline_missing");
+    const { outline } = pcb.board;
+    expect(outline.kind).toBe("rect");
+    expect(outline.centerMm.x + outline.widthMm / 2).toBeGreaterThan(75);
+    expect(outline.centerMm.y).toBeLessThan(0);
+    const { violations } = (await sdk.runDrc(result.designId))!;
+    const codes = violations.map((v) => v.code);
+    expect(codes).not.toContain("COPPER_OFF_BOARD");
+    expect(codes).not.toContain("COPPER_TO_BOARD_EDGE");
+  });
+
   test("back-side and rotated parts, mirrored symbols: pads and nets match", async () => {
     const { sdk } = await bootDesignerRuntime("kicad-pads-synthetic");
     const { result, pcb } = await importBoard(sdk, boardText());
@@ -512,6 +532,240 @@ describe("KiCad project import, synthetic board", () => {
     );
   });
 
+  // The outline: one arc, and an edge of 3 µm right beside it.
+  const TINY_EDGE_OUTLINE = `
+        (gr_line (start 60.002 10.502) (end 60 10.5) (layer "Edge.Cuts"))
+        (gr_line (start 10 10) (end 59.5 10) (layer "Edge.Cuts"))
+        (gr_arc (start 59.5 10) (mid ${59.5 + HALF / 2} ${10.5 - HALF / 2}) (end 60 10.5) (layer "Edge.Cuts"))
+        (gr_line (start 60.002 10.502) (end 60.002 40) (layer "Edge.Cuts"))
+        (gr_line (start 60.002 40) (end 10 40) (layer "Edge.Cuts"))
+        (gr_line (start 10 40) (end 10 10) (layer "Edge.Cuts"))`;
+  // A 5 mm window whose corner is open by 5 µm.
+  const GAPPED_WINDOW = `
+        (gr_line (start 30 20) (end 35 20) (layer "Edge.Cuts"))
+        (gr_line (start 35 20.005) (end 35 25) (layer "Edge.Cuts"))
+        (gr_line (start 35 25) (end 30 25) (layer "Edge.Cuts"))
+        (gr_line (start 30 25) (end 30 20) (layer "Edge.Cuts"))`;
+
+  test.each([
+    ["keeps the outline", "", 0],
+    ["keeps it beside a window that must be closed", GAPPED_WINDOW, 1],
+  ])("an edge of 3 µm beside an arc %s", async (_, extra, cutouts) => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-tiny-edge");
+    const { result, pcb } = await importBoard(
+      sdk,
+      `(kicad_pcb (version 20240108) (generator pcbnew)
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+        (net 0 "") ${footprintText(PLACED[0]!, 0)} ${TINY_EDGE_OUTLINE} ${extra})`,
+    );
+    expect(pcb.board.outline.widthMm).toBeCloseTo(50.002, 6);
+    expect(pcb.board.outline.heightMm).toBeCloseTo(30, 6);
+    expect(pcb.board.cutouts ?? []).toHaveLength(cutouts);
+    expect(result.warnings.map((w) => w.code)).not.toContain(
+      "board_outline_approximated",
+    );
+  });
+
+  test("a net class finer than Default keeps its own clearance", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-fine-class");
+    const sizes = { track_width: 0.2, via_diameter: 0.6, via_drill: 0.3 };
+    // Two tracks 0.15 mm apart at each x.
+    const pair = (x: number, a: number, b: number) =>
+      [[30, a], [30.35, b]]
+        .map(([y, net]) => `(segment (start ${x} ${y}) (end ${x + 2} ${y}) (width 0.2) (layer "F.Cu") (net ${net}))`)
+        .join(" ");
+    const { result } = await importBoard(
+      sdk,
+      boardText(`${pair(28, 1, 2)} ${pair(31, 1, 3)} ${pair(34, 1, 0)}`),
+      {
+        net_settings: {
+          classes: [
+            { name: "Default", clearance: 0.2, ...sizes },
+            { name: "Fine", clearance: 0.1, ...sizes },
+          ],
+          // As in KiCad the first pattern that names a net counts.
+          netclass_patterns: [
+            { pattern: "?0", netclass: "Fine" },
+            { pattern: "N*1", netclass: "Fine" },
+            { pattern: "N1", netclass: "Default" },
+            { pattern: "N[12]", netclass: "Fine" },
+          ],
+        },
+      },
+    );
+    expect(result.warnings.filter((w) => w.code === "kicad_netclass_pattern_unsupported").map((w) => w.message.split("'")[1])).toEqual(["N[12]"]);
+    // Fine to Fine is allowed; Default and net-less copper ask for 0.2 mm.
+    const found = (await sdk.runDrc(result.designId))!.violations
+      .filter((v) => v.code === "TRACE_TO_TRACE_CLEARANCE")
+      .map((v) => [Math.floor(v.locationMm!.x), v.requiredMm]);
+    expect(found.sort()).toEqual([[31, 0.2], [34, 0.2]]);
+  });
+
+  test("the smallest solder-mask web of the board is a design rule", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-mask-web");
+    const web = async (mm: number) =>
+      (await importBoard(sdk, boardText(`(setup (solder_mask_min_width ${mm}))`)))
+        .pcb.board.designRules.solderMask;
+    expect(await web(0.12)).toEqual({ minBridgeMm: 0.12 });
+    expect(await web(0)).toBeUndefined();
+  });
+
+  test("board text and drawings print where KiCad prints them, and what is lost is named", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-drawings");
+    const font = (extra = "") => `(effects (font (size 2 2) (thickness 0.3)) ${extra})`;
+    const { result, pcb } = await importBoard(sdk, boardText(`
+      (gr_text "5V" (at 20 20 90) (layer "F.SilkS") ${font("(justify left)")})
+      (gr_text "A\\nB" (at 40 20) (layer "F.SilkS") ${font("(justify top)")})
+      (gr_text "BACK" (at 60 20) (layer "B.SilkS") ${font("(justify left mirror)")})
+      (gr_text "\${REV}" (at 60 25) (layer "F.Fab") ${font()})
+      (gr_text "hidden" (at 60 25) (layer "F.SilkS") hide ${font()})
+      (gr_text "RF" (at 70 20) (layer "F.Cu") ${font()})
+      (gr_text "box" (at 70 25) (layer "F.SilkS" knockout) ${font()})
+      (gr_line (start 1 1) (end 2 2) (layer "Dwgs.User") (width 0.1))
+      (gr_circle (center 30 30) (end 32 30) (layer "F.Mask") (width 0.1) (fill none))
+      (gr_line (start 20 40) (end 25 42) (layer "F.SilkS") (width 0.2))
+      (gr_rect (start 30 40) (end 34 43) (layer "F.SilkS") (stroke (width 0.2) (type solid)) (fill none))
+      (gr_arc (start 45 40) (mid ${40 + 5 * HALF} ${40 + 5 * HALF}) (end 40 45) (layer "F.SilkS") (width 0.2))
+      (gr_poly (pts (xy 50 40) (xy 54 40) (xy 54 44)) (layer "F.SilkS") (width 0))`));
+
+    const text = (value: string) => pcb.overlayTexts.find((t) => t.text === value)!;
+    expect(pcb.overlayTexts.map((t) => t.text).sort()).toEqual(["${REV}", "5V", "A", "B", "BACK"]);
+    expect(text("5V")).toMatchObject({ layer: "F.SilkS", positionMm: { x: 20, y: -20 }, rotationDeg: 90, justify: "left", mirror: false, fontSizeMm: 2 });
+    // KiCad hangs both lines below the anchor.
+    expect(text("A").positionMm).toEqual({ x: 40, y: -21 });
+    expect(text("B").positionMm.y).toBeCloseTo(-21 - 2 * 1.61, 2);
+
+    const printed = (source: { textId?: string; shapeId?: string }) => {
+      const { strokes } = buildSilkArtwork({ overlayTexts: pcb.overlayTexts, overlayShapes: pcb.overlayShapes, placements: [] });
+      const points = strokes.filter((s) => (source.textId && "textId" in s.source && s.source.textId === source.textId) || (source.shapeId && "shapeId" in s.source && s.source.shapeId === source.shapeId)).flatMap((s) => s.pointsMm);
+      return { left: Math.min(...points.map((p) => p.x)), right: Math.max(...points.map((p) => p.x)), low: Math.min(...points.map((p) => p.y)), high: Math.max(...points.map((p) => p.y)) };
+    };
+    // Turned by 90° it reads upwards; mirrored for the back it runs to the left.
+    expect(printed({ textId: text("5V").id }).low).toBeGreaterThanOrEqual(-20);
+    expect(printed({ textId: text("BACK").id }).right).toBeLessThanOrEqual(60);
+
+    const shape = (kind: string) => pcb.overlayShapes.find((s) => s.kind === kind)!;
+    expect(pcb.overlayShapes).toHaveLength(4);
+    expect(shape("line").pointsMm).toEqual([{ x: 20, y: -40 }, { x: 25, y: -42 }]);
+    expect(shape("rect").pointsMm).toEqual([{ x: 30, y: -43 }, { x: 34, y: -40 }]);
+    for (const p of shape("polyline").pointsMm) {
+      expect(Math.hypot(p.x - 40, p.y + 40)).toBeCloseTo(5, 6);
+      expect(p.x >= 40 - 1e-9 && p.y <= -40 + 1e-9).toBe(true);
+    }
+    // A polygon without a fill field comes from an older KiCad, which filled it.
+    expect(shape("polygon")).toMatchObject({ fill: "solid", pointsMm: [{ x: 50, y: -40 }, { x: 54, y: -40 }, { x: 54, y: -44 }] });
+
+    const said = (code: string) => result.warnings.find((w) => w.code === code)?.message ?? "";
+    expect(said("board_copper_graphic_unsupported")).toContain('"RF" on F.Cu at 70, -20 mm');
+    expect(said("board_mask_graphic_unsupported")).toContain("circle on F.Mask");
+    expect(said("board_text_knockout_unsupported")).toContain('"box"');
+    expect(said("board_text_style_approximated")).toContain("${REV}");
+    expect(said("board_graphic_layer_ignored")).not.toBe("");
+
+    const { violations } = (await sdk.runDrc(result.designId))!;
+    expect(violations.filter((v) => v.code === "FAB_SILK_WIDTH" && v.anchors.some((a) => a.kind === "overlayShape"))).toEqual([]);
+  });
+
+  test("footprints that are no part keep their holes, pads, nets, mask and drawings", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-board-only");
+    const silk = '(stroke (width 0.12) (type solid)) (layer "F.SilkS")';
+    const { result, pcb } = await importBoard(sdk, boardText(`
+      (footprint "Test:Hole" (layer "F.Cu") (at 30 50) (property "Reference" "H1" (at 0 -4) (layer "F.SilkS"))
+        (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+      (footprint "Test:Slot" (layer "F.Cu") (at 40 50 90) (property "Reference" "H2" (at 0 -4) (layer "F.Fab"))
+        (pad "" np_thru_hole oval (at 1 0 90) (size 4 1.5) (drill oval 4 1.5) (layers "*.Cu" "*.Mask")))
+      (footprint "Test:WideOpening" (layer "F.Cu") (at 65 55) (property "Reference" "H4" (at 0 -4) (layer "F.Fab"))
+        (pad "" np_thru_hole circle (at 0 0) (size 6 6) (drill 3.2) (layers "*.Mask") (solder_mask_margin 1)))
+      (footprint "Test:Plated" (layer "B.Cu") (at 50 50) (property "Reference" "H3" (at 0 4) (layer "B.Fab"))
+        (pad "1" thru_hole circle (at 0 0) (size 6 6) (drill 3) (layers "*.Cu" "*.Mask") (net 2 "N1")))
+      (footprint "Test:Fiducial" (layer "B.Cu") (at 80 55) (solder_mask_margin 0.5) (property "Reference" "FID1" (at 0 4) (layer "B.Fab"))
+        (pad "" smd circle (at 0 0) (size 1 1) (layers "B.Cu" "B.Mask")))
+      (footprint "Test:Logo" (layer "F.Cu") (at 90 25 90) (property "Reference" "LOGO1" (at 0 -4) (layer "F.SilkS") hide)
+        (fp_line (start 0 0) (end 2 1) ${silk})
+        (fp_rect (start 0 0) (end 2 1) (fill none) ${silk}))
+      (footprint "Test:Jumper" (layer "F.Cu") (at 20 55) (property "Reference" "JP1" (at 0 -4) (layer "F.Fab"))
+        (pad "1" smd custom (at 0 0) (size 0.3 0.3) (layers "F.Cu" "F.Mask") (net 1 "N0") (options (clearance outline) (anchor rect))
+          (primitives (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 2)) (width 0) (fill yes)))))`));
+    expect(pcb.placements).toHaveLength(PLACED.length);
+
+    const padAt = (x: number, y: number) =>
+      pcb.freePads.find((p) => Math.hypot(p.centerMm.x - x, p.centerMm.y - y) < MICRON_MM);
+    expect(pcb.freePads).toHaveLength(5);
+    expect(padAt(30, -50)).toMatchObject({ padType: "hole", widthMm: 3.2, drillMm: 3.2, drillSlot: null, netId: null });
+    // Turned by 90° the slot's own x points up, where y grows.
+    expect(padAt(40, -49)).toMatchObject({ padType: "hole", drillMm: 1.5, drillSlot: { lengthMm: 4, widthMm: 1.5 } });
+    expect(padAt(50, -50)).toMatchObject({ padType: "std", widthMm: 6, drillMm: 3, netId: pcb.padNets![`${pcb.placements[1]!.id}|1`] });
+    expect(padAt(50, -50)!.netId).not.toBeNull();
+    expect(padAt(80, -55)).toMatchObject({ padType: "conn", layer: "B.Cu", solderMaskExpansionMm: 0.5 });
+
+    // KiCad turns counter-clockwise: (2, 1 down) becomes (1 right, 2 up).
+    const [line, rect] = ["line", "rect"].map((kind) => pcb.overlayShapes.find((s) => s.kind === kind)!);
+    expect(line!.pointsMm.map((p) => [p.x, p.y].map((v) => Math.round(v * 1e6) / 1e6))).toEqual([[90, -25], [91, -23]]);
+    expect(rect!.pointsMm.map((p) => [p.x, p.y].map((v) => Math.round(v * 1e6) / 1e6))).toEqual([[90, -25], [91, -23]]);
+    expect(pcb.overlayTexts.map((t) => [t.text, t.layer, t.positionMm])).toContainEqual(["H1", "F.SilkS", { x: 30, y: -46 }]);
+    expect(pcb.overlayTexts.map((t) => t.text)).not.toContain("LOGO1");
+
+    const said = (code: string) => result.warnings.find((w) => w.code === code)?.message ?? "";
+    expect(said("board_only_footprint_decomposed")).toEndWith(": H1, H2, H4, H3, FID1 and 1 more.");
+    expect(said("board_only_footprint_dropped")).toContain("JP1 (pad 1 has a custom copper shape");
+    expect(said("footprint_detail_not_imported")).toBe("");
+
+    const files = new Map(
+      buildExportBundle(pcb, await sdk.getSchematicProjection(result.designId), {}, [], "2026-01-01T00:00:00Z", "asym")
+        .artifacts.map((a) => [a.kind, a.text]),
+    );
+    expect(parseExcellon(files.get("excellon.drills_npth")!).map((h) => [h.diameterMm, h.bMm !== null]).sort()).toEqual([[1.5, true], [3.2, false], [3.2, false]]);
+    for (const kind of ["gerber.top_mask", "gerber.bottom_mask"] as const) {
+      const { flashes, apertures } = parseGerber(files.get(kind)!);
+      const flash = (x: number, y: number) =>
+        flashes.find((f) => Math.hypot(f.xMm - x, f.yMm - y) < MICRON_MM);
+      expect(flash(30, -50)).toBeDefined();
+      expect(flash(40, -49)).toBeDefined();
+      expect(flash(50, -50)).toBeDefined();
+      // KiCad opens the mask up to the edge of the pad and adds no margin to it.
+      expect(apertures.get(flash(65, -55)!.code)!.primitives).toMatchObject([{ kind: "circle", diameterMm: 6 }]);
+      expect(flash(80, -55) !== undefined).toBe(kind === "gerber.bottom_mask");
+    }
+  });
+
+  test("solder mask, stencil, board thickness and open vias follow the board setup", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-setup");
+    const via = '(via (at 50 30) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))';
+    const plain = await importBoard(sdk, boardText(via));
+    // KiCad reads a margin that is not in the file as none.
+    expect(plain.pcb.board).toMatchObject({ solderMaskExpansionMm: 0, solderPasteExpansionMm: 0, boardThicknessMm: 1.6 });
+    expect(plain.pcb.vias[0]!.protection).toBe("tented");
+    expect(plain.result.warnings.map((w) => w.code)).not.toContain("board_setup_unsupported");
+
+    const { pcb, result } = await importBoard(sdk, boardText(`
+      (general (thickness 0.8))
+      (setup (pad_to_mask_clearance 0.05) (pad_to_paste_clearance -0.02) (pad_to_paste_clearance_ratio -0.1) (pcbplotparams (viasonmask true)))
+      ${via}`));
+    expect(pcb.board).toMatchObject({ solderMaskExpansionMm: 0.05, solderPasteExpansionMm: -0.02, boardThicknessMm: 0.8 });
+    expect(pcb.vias[0]!.protection).toBe("none");
+    expect(result.warnings.map((w) => w.code)).toContain("board_setup_unsupported");
+  });
+
+  test("parts that share a footprint print their own value", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-value");
+    const { pcb } = await importBoard(sdk, boardText());
+    const valueOf = (ref: string) =>
+      pcb.placements.find((p) => p.reference === ref)!.footprint.preview!.labels.find((l) => l.role === "value")!.text;
+    expect([valueOf("U1"), valueOf("U2")]).toEqual(["ASYM", "10k"]);
+  });
+
+  test("a ring that KiCad leaves out on unused layers is said", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-unused-layers");
+    const board = boardText('(via (at 50 30) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (remove_unused_layers) (net 1))')
+      .replaceAll('(layers "*.Cu" "*.Mask")', '(layers "*.Cu" "*.Mask") (remove_unused_layers yes)');
+    const { result } = await importBoard(sdk, board);
+    const said = (code: string) => result.warnings.filter((w) => w.code === code).map((w) => w.message).join("\n");
+    expect(said("footprint_detail_not_imported")).toContain("leaves out this pad's copper ring on layers where nothing joins it");
+    expect(said("via_unused_layers_kept")).toContain("1 vias");
+    const kept = await importBoard(sdk, board.replaceAll("(remove_unused_layers yes)", "(remove_unused_layers no)").replace("(remove_unused_layers)", ""));
+    expect(kept.result.warnings.map((w) => w.code).filter((c) => /unused|detail/.test(c))).toEqual([]);
+  });
+
   test("a second project with the same library ids gets its own footprints", async () => {
     const { sdk } = await bootDesignerRuntime("kicad-pads-reuse");
     const first = await importBoard(sdk, boardText());
@@ -546,27 +800,54 @@ describe("KiCad project import, synthetic board", () => {
     });
   });
 
-  test("a footprint that can't be imported is named and the other parts still match", async () => {
-    const { sdk } = await bootDesignerRuntime("kicad-pads-unsupported");
-    // U1 pad 1 gets extra copper drawn as a custom shape.
-    const custom = boardText().replace(
-      /\(pad "1" smd rect (.*)\)$/m,
+  test.each([
+    [
+      "a custom pad shape",
       '(pad "1" smd custom $1 (options (clearance outline) (anchor rect)) (primitives (gr_poly (pts (xy 0 0) (xy 2 0) (xy 2 2)) (width 0) (fill yes))))',
-    );
+      "pad 1 has a custom copper shape",
+    ],
+    [
+      "a drawing on copper",
+      '(pad "1" smd rect $1) (fp_line (start 0 0) (end 2 0) (stroke (width 0.2) (type solid)) (layer "F.Cu"))',
+      "it has drawings on a copper layer (F.Cu)",
+    ],
+  ])("a footprint with %s is named and the other parts still match", async (_name, pad1, reason) => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-unsupported");
+    // U1 pad 1 gets extra copper.
+    const custom = boardText().replace(/\(pad "1" smd rect (.*)\)$/m, pad1);
     expect(custom).not.toBe(boardText());
     const { result, pcb } = await importBoard(sdk, custom);
-    const unresolved = result.warnings.filter(
-      (w) => w.code === "component_unresolved",
+    const symbolOnly = result.warnings.filter(
+      (w) => w.code === "schematic_part_without_footprint",
     );
-    expect(unresolved).toHaveLength(1);
-    expect(unresolved[0]!.message).toStartWith("U1: ");
-    expect(unresolved[0]!.message).toContain("custom copper shape");
+    expect(symbolOnly).toHaveLength(1);
+    expect(symbolOnly[0]!.message).toContain("U1 (");
+    expect(symbolOnly[0]!.message).toContain(reason);
     const others = readFootprints(readSexpr(custom)).slice(1);
-    expect(pcb.placements).toHaveLength(others.length);
+    expect(pcb.placements).toHaveLength(PLACED.length);
+    expect(placementPads(pcb.placements.find((p) => p.reference === "U1")!)).toEqual([]);
     const compared = comparePads(others, pcb);
     expect(compared).toMatchObject({ ...CLEAN, matched: 18 });
     expect(compared.importedNets).toEqual(compared.kicadNets);
     expect(padWarnings(result.warnings)).toEqual([]);
+  });
+
+  test("what a footprint loses on import is said, with the parts it is about", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pads-losses");
+    const antenna = boardText().replaceAll(
+      '(property "Value"',
+      `(zone (net 0) (net_name "") (layer "F.Cu") (hatch edge 0.5)
+        (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+        (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))
+      (property "Value"`,
+    );
+    const { result, pcb } = await importBoard(sdk, antenna);
+    expect(pcb.keepouts).toEqual([]);
+    const losses = result.warnings.filter((w) => w.code === "footprint_detail_not_imported");
+    expect(losses.flatMap((w) => w.message.split(":")[0]!.split(", ")).sort()).toEqual(
+      PLACED.map((p) => p.ref),
+    );
+    for (const { message } of losses) expect(message).toContain("keep-out area is not imported");
   });
 
   test("the check sees a moved, flipped, missing and extra pad", async () => {

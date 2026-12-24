@@ -93,8 +93,8 @@ importer degrades them to a rectangle at the source and S12 owns their fidelity
 ## Incidental hits
 
 Expected of a board with unrouted copper, not part of this fixture's contract:
-`TRACK_DANGLING` x 9 (every trace has free ends) and `VIA_DANGLING` x 5 (no via
-lands on copper).
+`TRACK_DANGLING` x 9 (every trace has free ends) and `VIA_DANGLING` x 6 (no via
+lands on copper; the twins below count once).
 
 ## S12 — DFM overlay hits on pre-existing geometry (contract 11)
 
@@ -124,3 +124,17 @@ touch. The ≤ 0.2146 %·r (oval) / ≤ 0.8629 %·r (roundrect) shift 12 §1.4
 predicts for this fixture therefore has no row to land on. If a future edit
 gives one of these pads a clearance or connectivity neighbour, that row's
 `measuredMm` is expected to GROW by at most that bound.
+
+## Holes that share a point, and copper beside a drill wall
+
+Added with `HOLES_CO_LOCATED` and `FAB_HOLE_TO_COPPER` (contract 06 §4); every
+earlier row is unchanged:
+
+- `v_twin_a` / `v_twin_b` (37, 25) — two vias of net `twin` with one centre,
+  drills 0.3 and 0.4 mm -> **`HOLES_CO_LOCATED`**. They touch each other but
+  no pad, so together they add one `VIA_DANGLING`.
+- `t_wall` (In1.Cu, x = -18.79, net `wall`) — 0.110 mm from the copper of `OF1`,
+  which the scoped rule `r_wall` (0.1 mm) allows. The ring of `OF1` is
+  0.100 mm on that side, so the drill wall is `0.110 + 0.100 = 0.210` mm away,
+  below JLCPCB's 0.28 mm for a plated hole -> **`FAB_HOLE_TO_COPPER`**, plus one
+  `TRACK_DANGLING`.

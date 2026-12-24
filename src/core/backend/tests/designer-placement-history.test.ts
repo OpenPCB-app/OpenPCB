@@ -271,3 +271,28 @@ describe("pcb_delete_placement", () => {
     expect((await board(designId)).placements).toEqual([laidOut]);
   });
 });
+
+describe("a position no board reaches", () => {
+  test("is refused, alone or among others, and nothing moves", async () => {
+    const { designId, laidOut } = await layout(1);
+    const far = { x: 5_000_000, y: 0 };
+    for (const command of [
+      { type: "pcb_move_placement", placementId: laidOut.id, positionMm: far },
+      {
+        type: "pcb_move_placements",
+        updates: [
+          { placementId: laidOut.id, positionMm: { x: 1, y: 1 } },
+          { placementId: laidOut.id, positionMm: far },
+        ],
+      },
+    ] as DesignerCommand[]) {
+      expect(await send(designId, command, PCB_SESSION)).toEqual({
+        ok: false,
+        code: "INVALID_PART_POSITION",
+        partId: laidOut.partId,
+        detail: `${laidOut.reference} cannot stand at 5000000, 0 mm: a board reaches 10000 mm from the origin at most. Give positions in millimetres.`,
+      });
+    }
+    expect((await board(designId)).placements).toEqual([laidOut]);
+  });
+});
