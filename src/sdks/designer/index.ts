@@ -1,9 +1,11 @@
 import type {
   BomProjection,
   CreateDesignerDesignInput,
+  DesignerCommand,
   DesignerCommandEnvelope,
   GerberExportOptions,
   DesignerDesignRecord,
+  DesignerCopyDesignResult,
   DesignerDesignSummary,
   DesignerDispatchResult,
   DesignerOperationIdentity,
@@ -17,6 +19,7 @@ import type {
   DesignerPcbProjection,
   DesignerSchematicProjection,
   DesignerSearchLibraryParams,
+  DesignerStoredDrcState,
   DrcReport,
   ErcReport,
   KicadProjectCommitRequest,
@@ -67,6 +70,7 @@ export type {
   DesignerDerivedNet,
   DesignerNetDiagnostic,
   DesignerDesignRecord,
+  DesignerCopyDesignResult,
   DesignerDesignSummary,
   DesignerDrcStatus,
   DesignerDispatchContext,
@@ -109,6 +113,7 @@ export type {
   PcbLengthMatchGroup,
   PcbNetClass,
   PcbPlacedPart,
+  PcbReferenceText,
   PcbPointMm,
   PcbTrace,
   PcbTraceSegmentMode,
@@ -148,6 +153,7 @@ export type {
   DesignerPcbDeleteViaCommand,
   DesignerPcbFlipPlacementCommand,
   DesignerPcbFlipPlacementsCommand,
+  DesignerPcbSetReferenceTextsCommand,
   DesignerPcbMovePlacementCommand,
   DesignerPcbMovePlacementsCommand,
   DesignerPcbRotatePlacementCommand,
@@ -159,6 +165,7 @@ export type {
   DesignerPcbSetDesignRulesCommand,
   DesignerPcbSetVisibleLayersCommand,
   DesignerPcbUpdateTraceGeometryCommand,
+  DesignerPcbMoveCopperCommand,
   DesignerPcbDeletePlacementCommand,
   DesignerPcbAddFreeHoleCommand,
   DesignerPcbUpdateFreeHoleCommand,
@@ -197,6 +204,7 @@ export type {
   DrcRuleScope,
   DrcRunCancelReason,
   DrcRunEvidence,
+  DrcStaleReason,
   DrcRunProgress,
   DrcRunSnapshot,
   DrcRunStatus,
@@ -207,6 +215,7 @@ export type {
   PcbRuleReadDiagnostic,
   DesignerPlacePartCommand,
   DesignerPlaceGndPortCommand,
+  DesignerPortLead,
   DesignerPlacePwrPortCommand,
   DesignerPlaceNetPortalCommand,
   DesignerMovePrimitiveCommand,
@@ -225,6 +234,7 @@ export type {
   DesignerUpdatePartPropertiesCommand,
   DesignerUpdatePartsPropertiesCommand,
   DesignerRefreshPartFootprintCommand,
+  DesignerReplacePartCommand,
   DesignerUpsertLabelCommand,
   DesignerWire,
   KicadImportBlockerClass,
@@ -251,6 +261,7 @@ export type {
   GerberExportRequest,
   GerberExportResult,
   ManufacturingDrcEvidence,
+  DesignerStoredDrcState,
   BomRow,
   BomLine,
   BomLineRef,
@@ -287,7 +298,35 @@ export interface DesignerDispatchCaptureMeta {
   groupId?: string;
 }
 
+/** The outcome of a command that was tried and rolled back; nothing was stored. */
+export interface DesignerCommandPreview {
+  result: DesignerDispatchResult;
+  /** The board as the command would leave it; null when it was refused. */
+  pcb: DesignerPcbProjection | null;
+  schematic: DesignerSchematicProjection | null;
+}
+
+/** One step of an editor's undo or redo stack. The command id says who made it. */
+export interface DesignerHistoryStep {
+  commandId: string;
+  command: DesignerCommand;
+  revision: number;
+}
+
+/** The editor sessions whose undo stacks the UI shows; an edit belongs to one of them. */
+export const DESIGNER_EDITOR_SESSIONS = {
+  schematic: "designer-ui-session",
+  pcb: "designer-pcb-session",
+} as const;
+
+export interface PcbCourtyardBox { minX: number; minY: number; maxX: number; maxY: number }
+
 export interface DesignerSDK {
+  /**
+   * Copies a design with its schematic, board, rules and BOM entries under new ids, to try a variant.
+   * Undo history, comments, the cloud link and the last check result stay with the original.
+   */
+  copyDesign(designId: string, input: { name: string }): Promise<DesignerCopyDesignResult>;
   createDesign(
     input?: CreateDesignerDesignInput,
   ): Promise<DesignerDesignSummary>;
@@ -332,6 +371,15 @@ export interface DesignerSDK {
     identity: DesignerOperationIdentity,
     capture?: DesignerDispatchCaptureMeta,
   ): Promise<DesignerDispatchResult>;
+  /**
+   * Run a command against the current design inside a transaction that is always
+   * rolled back: the same handlers, gates and derived board as the real thing.
+   */
+  previewCommand(
+    designId: string,
+    command: DesignerCommand,
+    sessionId: string,
+  ): Promise<DesignerCommandPreview>;
   getOperationReceipt(
     commandId: string,
     identity: DesignerOperationIdentity,
@@ -344,6 +392,11 @@ export interface DesignerSDK {
     designId: string,
     sessionId: string,
   ): Promise<DesignerHistorySnapshot>;
+  /** The undo and redo steps of a session, the next one first, without taking any. */
+  peekHistory(
+    designId: string,
+    sessionId: string,
+  ): Promise<{ undo: DesignerHistoryStep[]; redo: DesignerHistoryStep[] }>;
   /**
    * `expectedRevision` is optional for in-process callers only. The HTTP
    * history routes require it (OPENPCB-103): a renderer undo without the
@@ -362,6 +415,8 @@ export interface DesignerSDK {
   ): Promise<DesignerHistoryActionResult>;
   /** Run the ERC engine over the current schematic projection. Returns `null` when the design has no schematic projection (e.g. brand new design). */
   runErc(designId: string): Promise<ErcReport | null>;
+  /** The same engine over a schematic that is not stored, e.g. a command preview. */
+  checkSchematicProjection(projection: DesignerSchematicProjection): ErcReport;
   /**
    * Fetch the schematic projection ONCE and run ERC over that same object,
    * returning both at a single revision. Prefer this over calling
@@ -375,6 +430,14 @@ export interface DesignerSDK {
   } | null>;
   /** Run the DRC engine over the current PCB projection. Returns `null` when the design has no PCB projection. */
   runDrc(designId: string): Promise<DrcReport | null>;
+  /** The same engine over a board that is not stored, e.g. a command preview. */
+  checkPcbProjection(projection: DesignerPcbProjection, signal?: AbortSignal): Promise<DrcReport>;
+  /**
+   * The box around each part's courtyard by placement id, in millimetres about the
+   * part's origin, unturned and unmirrored. The courtyard itself is library data
+   * that a projection does not carry. Parts nothing is known about are left out.
+   */
+  getCourtyardBoxes(projection: DesignerPcbProjection): Promise<Record<string, PcbCourtyardBox>>;
   /**
    * Parse a KiCad project ZIP and return an inspect report (no DB writes).
    * The wizard renders this to the user before commit.
@@ -416,8 +479,8 @@ export interface DesignerSDK {
   /** BOM projection (grouped lines + summary). Null when the design is unknown. */
   getBomProjection(designId: string): Promise<BomProjection | null>;
   /**
-   * Manufacturing export manifest: bundle name, preflight warnings, and one
-   * entry per artifact with its byte size — deliberately WITHOUT file text, so
+   * Manufacturing export manifest: bundle name, preflight warnings, the state
+   * of the last DRC, and one entry per artifact with its byte size — deliberately WITHOUT file text, so
    * cross-module callers can report on an export without pulling megabytes of
    * Gerber through the tool layer. Null when the design has no PCB projection.
    */
@@ -425,13 +488,33 @@ export interface DesignerSDK {
     designId: string,
     options?: GerberExportOptions,
   ): Promise<DesignerExportSummary | null>;
+  /**
+   * The same export with its contents, for a caller that stores it. Refuses what
+   * the summary refuses. The same revision and options give the same bytes.
+   */
+  getManufacturingExportFiles(
+    designId: string,
+    options?: GerberExportOptions,
+  ): Promise<DesignerExportFiles | null>;
 }
 
 /** Result of DesignerSDK.getManufacturingExportSummary. */
 export interface DesignerExportSummary {
   bundleName: string;
   warnings: string[];
+  /** The export does not run or require a DRC; this says what is known. */
+  drc: DesignerStoredDrcState;
   files: Array<{ kind: string; fileName: string; bytes: number }>;
+}
+
+/** Result of DesignerSDK.getManufacturingExportFiles. */
+export interface DesignerExportFiles {
+  summary: DesignerExportSummary;
+  /** The board revision that was exported. */
+  revision: number;
+  files: Array<{ fileName: string; text: string }>;
+  /** All of `files` in one archive, as the editor's Download ZIP gives it. */
+  zip: Uint8Array;
 }
 
 /** Cloud link summary surfaced through the SDK (subset of designer_cloud_link). */

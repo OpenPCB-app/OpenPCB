@@ -50,8 +50,16 @@ export type MaskFace = "top" | "bottom";
 /** Both mask faces, in the order `buildMaskOpenings` emits them. */
 const MASK_FACES: readonly MaskFace[] = ["top", "bottom"];
 
-/** The typical 50 µm default when the board declares no expansion. */
-const DEFAULT_MASK_EXPANSION_MM = 0.05;
+/**
+ * Solder-mask expansion of a new board, per side: JLCPCB opens the mask 0.05 mm
+ * around a pad ("Basic Design of Solder Mask" and the capabilities page, quoted
+ * by the PCB_Parts DFM guide, read 2026-11-03: a SECONDARY source, the pages
+ * themselves could not be opened). It leaves the 0.10 mm dam of `maskDamMm`
+ * between the 0.3 mm pads of a 0.5 mm pitch. KiCad 9 opens the mask by 0
+ * (`DEFAULT_SOLDERMASK_EXPANSION`, include/board_design_settings.h). No figure
+ * was found for PCBWay.
+ */
+export const DEFAULT_MASK_EXPANSION_MM = 0.05;
 
 export interface MaskOpening {
   face: MaskFace;

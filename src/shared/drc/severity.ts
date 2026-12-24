@@ -35,6 +35,7 @@ export const DEFAULT_SEVERITY_BY_CODE: Record<DrcRuleCode, DrcSeverity> = {
   VIA_ASPECT_RATIO: "warning",
   VIA_TYPE_UNSUPPORTED: "error",
   HOLE_TO_HOLE: "warning",
+  HOLES_CO_LOCATED: "warning",
   HOLE_TO_BOARD_EDGE: "warning",
   HOLE_OFF_BOARD: "error",
   // fab-capability warnings
@@ -44,6 +45,7 @@ export const DEFAULT_SEVERITY_BY_CODE: Record<DrcRuleCode, DrcSeverity> = {
   FAB_PAD: "warning",
   FAB_ANNULAR_RING: "warning",
   FAB_HOLE_TO_HOLE: "warning",
+  FAB_HOLE_TO_COPPER: "warning",
   // constraints / structural
   TRACE_LAYER_MISMATCH: "error",
   PAD_LAYER_MISMATCH: "error",
@@ -69,6 +71,7 @@ export const DEFAULT_SEVERITY_BY_CODE: Record<DrcRuleCode, DrcSeverity> = {
   ZONE_INVALID: "error",
   ZONE_EMPTY_FILL: "warning",
   ZONE_FILL_FAILED: "error",
+  STARVED_THERMAL: "warning",
   // net-class advisories
   NETCLASS_TRACE_WIDTH: "warning",
   NETCLASS_VIA_DIAMETER: "warning",
@@ -202,6 +205,8 @@ export const RULE_CLASS_BY_CODE: Record<DrcRuleCode, DrcRuleClass> = {
   FAB_ANNULAR_RING: "manufacturability",
   FAB_DRILL: "manufacturability",
   FAB_HOLE_TO_HOLE: "manufacturability",
+  FAB_HOLE_TO_COPPER: "manufacturability",
+  HOLES_CO_LOCATED: "manufacturability",
   FAB_PAD: "manufacturability",
   VIA_ASPECT_RATIO: "manufacturability",
   VIA_TYPE_UNSUPPORTED: "manufacturability",
@@ -215,6 +220,7 @@ export const RULE_CLASS_BY_CODE: Record<DrcRuleCode, DrcRuleClass> = {
   ZONE_INVALID: "structural",
   ZONE_EMPTY_FILL: "structural",
   ZONE_FILL_FAILED: "structural",
+  STARVED_THERMAL: "structural",
   DRC_RULE_INVALID: "structural",
   DRC_RULE_INEFFECTIVE: "structural",
   // dfm — the S12 overlay codes (DFM contract 11 §7); all sixteen S12 codes

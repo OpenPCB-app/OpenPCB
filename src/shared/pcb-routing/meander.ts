@@ -90,7 +90,7 @@ function polylineBlocked(
  * diagonal segments, on a diagonal frame they are axis segments; both valid.
  * 90-mode (axis frames only) emits the plain square U.
  */
-function buildU(
+export function buildU(
   origin: PointNm,
   u: PointNm,
   n: PointNm,

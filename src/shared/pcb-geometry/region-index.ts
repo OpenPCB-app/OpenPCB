@@ -11,9 +11,12 @@
  * every query instead, so a degenerate region degrades to the full scan rather
  * than to a wrong answer.
  */
-import type { BoardRegion } from "./board-region";
+import type { PcbPointMm } from "../../sdks/designer";
+import type { BoardRegion, RegionEdge } from "./board-region";
+import { pointInPolygonEdges } from "./pcb-clearance-geometry";
+import { segmentToSegmentDistance } from "./pcb-trace-geometry";
 import type { RingBounds } from "./region-rings";
-import { boundsMeet } from "./region-rings";
+import { boundsMeet, boundsOfPoints } from "./region-rings";
 import { GEOM_EPS_MM } from "./tolerance";
 
 /** Cell edge (mm) and row height (mm) — the grid's only tuning knob. */
@@ -178,5 +181,52 @@ export function buildRegionIndex(
       out.sort((a, b) => a - b);
       return out;
     },
+  };
+}
+
+/** An edge that knows the one after it on its ring. */
+export interface LinkedEdge extends RegionEdge {
+  next: LinkedEdge;
+}
+
+/** Indexed edges of one filled copper island: its outer ring and its holes together. */
+export interface IndexedRings {
+  /** Every edge within `haloMm` of the box, and some more. */
+  edgesNear(bounds: RingBounds, haloMm: number): LinkedEdge[];
+  /** Inside the outer ring and in no hole: a line from the point then crosses the rings an odd number of times. */
+  contains(point: PcbPointMm): boolean;
+  /** The segment starts on the copper or comes within `reachMm` of its edge. */
+  reaches(a: PcbPointMm, b: PcbPointMm, reachMm: number): boolean;
+}
+
+export function indexRings(
+  rings: ReadonlyArray<ReadonlyArray<PcbPointMm>>,
+): IndexedRings {
+  const edges = rings.flatMap((ring) => {
+    const linked = ring.map((a, at) => {
+      const b = ring[(at + 1) % ring.length]!;
+      return { a, b, bounds: boundsOfPoints([a, b]), ring: 0 } as LinkedEdge;
+    });
+    linked.forEach((edge, at) => {
+      edge.next = linked[(at + 1) % linked.length]!;
+    });
+    return linked;
+  });
+  const index = buildRegionIndex({ edges });
+  const edgesNear = (bounds: RingBounds, haloMm: number): LinkedEdge[] =>
+    index.edgesNear(bounds, haloMm).map((at) => edges[at]!);
+  const contains = (point: PcbPointMm): boolean =>
+    pointInPolygonEdges(
+      point,
+      index.edgesStraddling(point.y, 0).map((at) => edges[at]!),
+    );
+  return {
+    edgesNear,
+    contains,
+    reaches: (a, b, reachMm) =>
+      contains(a) ||
+      edgesNear(boundsOfPoints([a, b]), reachMm).some(
+        (edge) => segmentToSegmentDistance(a, b, edge.a, edge.b) <= reachMm,
+      ),
   };
 }

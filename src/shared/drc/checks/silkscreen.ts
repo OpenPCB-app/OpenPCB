@@ -388,10 +388,11 @@ function judgeFabWidth(
   out: DrcViolationDraft[],
 ): void {
   if (!preset) return;
+  // The outline of a filled shape is not printed as a line of its own.
+  if (group.items.some((item) => item.closed)) return;
   let worst: SilkItem | null = null;
   for (const item of group.items) {
-    // A filled region carries no pen width; only strokes have one.
-    if (item.closed || !(item.widthMm > 0)) continue;
+    if (!(item.widthMm > 0)) continue;
     if (!worst || item.widthMm < worst.widthMm) worst = item;
   }
   if (!worst || !below(worst.widthMm, preset.minSilkLineWidthMm)) return;
@@ -517,7 +518,10 @@ function judgeOpenings(
     if (!below(bound.hit.gapMm, fabRowMm)) continue;
     out.push({
       code: "FAB_SILK_CLEARANCE",
-      message: `${group.subject} is ${bound.hit.gapMm.toFixed(3)} mm from a pad's ${bound.what} < ${preset.name} min ${fabRowMm.toFixed(3)} mm`,
+      message:
+        bound.hit.gapMm < 0
+          ? `${group.subject} runs ≈${(-bound.hit.gapMm).toFixed(3)} mm into a pad's ${bound.what} (${preset.name} min ${fabRowMm.toFixed(3)} mm away)`
+          : `${group.subject} is ${bound.hit.gapMm.toFixed(3)} mm from a pad's ${bound.what} < ${preset.name} min ${fabRowMm.toFixed(3)} mm`,
       anchors: [group.anchor, opening.anchor],
       locationMm: bound.hit.at,
       layer,

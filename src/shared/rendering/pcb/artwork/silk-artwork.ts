@@ -14,8 +14,9 @@
  * footprint graphic whose authored width is unusable — zero, negative or
  * non-finite, all of which occur in the stock KiCad libraries as
  * `(stroke (width 0))` — reads as `DEFAULT_FOOTPRINT_STROKE_MM`, the same
- * 0.12 mm `kicad-import` gives a graphic with no width at all; an overlay
- * shape reads as the canvas default. Text has no authored thickness and is
+ * 0.12 mm `kicad-import` gives a graphic with no width at all, unless it is
+ * filled: then it has no outline, as in KiCad. An overlay shape reads as the
+ * canvas default. Text has no authored thickness and is
  * always `max(0.1, 0.15 · size)`.
  */
 import type {
@@ -94,7 +95,7 @@ const SILK_LAYER_FACE: Readonly<Record<string, SilkFace>> = {
 /** Overlay text and every label are drawn at this fraction of the cap height. */
 const TEXT_STROKE_RATIO = 0.15;
 const MIN_TEXT_STROKE_MM = 0.1;
-const DEFAULT_OVERLAY_STROKE_MM = 0.15;
+export const DEFAULT_OVERLAY_STROKE_MM = 0.15;
 /**
  * Width of a footprint silk graphic whose authored `strokeWidthMm` is unusable
  * — absent, zero, negative or non-finite. `(stroke (width 0))` is real stock
@@ -244,18 +245,17 @@ function pushPlacement(out: SilkArtwork, placement: PcbPlacedPart): void {
       placementId: placement.id,
       graphicIndex,
     };
-    out.strokes.push({
-      face,
-      pointsMm,
-      widthMm: usableWidthMm(
-        graphic.strokeWidthMm,
-        DEFAULT_FOOTPRINT_STROKE_MM,
-      ),
-      source,
-    });
-    if (flat.filled && pointsMm.length >= 4) {
-      out.regions.push({ face, ring: pointsMm, source });
+    const filled = flat.filled && pointsMm.length >= 4;
+    const widthMm = usableWidthMm(graphic.strokeWidthMm, 0);
+    if (widthMm > 0 || !filled) {
+      out.strokes.push({
+        face,
+        pointsMm,
+        widthMm: widthMm || DEFAULT_FOOTPRINT_STROKE_MM,
+        source,
+      });
     }
+    if (filled) out.regions.push({ face, ring: pointsMm, source });
   });
 
   for (const label of preview.labels) {
@@ -318,13 +318,13 @@ function pushLabel(
 // Graphic flattening (footprint-local mm)
 // =========================================================================
 
-interface FlatGraphic {
+export interface FlatGraphic {
   pointsMm: PcbPointMm[];
   /** The polyline is a closed ring that also carries a filled interior. */
   filled: boolean;
 }
 
-function flattenGraphic(graphic: PreviewGraphic): FlatGraphic | null {
+export function flattenGraphic(graphic: PreviewGraphic): FlatGraphic | null {
   switch (graphic.kind) {
     case "line":
       return { pointsMm: [graphic.a, graphic.b], filled: false };

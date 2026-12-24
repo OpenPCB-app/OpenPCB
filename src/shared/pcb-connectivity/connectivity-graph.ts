@@ -14,10 +14,11 @@
 // `minX`, so the exact (expensive) predicates only run on overlapping bounds.
 
 import type { PcbCopperLayerId, PcbPointMm } from "../../sdks/designer";
+import { pointToPolylineDistance } from "../pcb-geometry/pcb-trace-geometry";
 import { CONNECT_EPS_MM } from "../pcb-geometry/tolerance";
-import type { CopperItem } from "./copper-items";
+import type { CopperItem, TraceCopperItem } from "./copper-items";
 import { JunctionCollector } from "./junctions";
-import { farthestWithinReach } from "./trace-arc";
+import { farthestWithinReach, traceArc } from "./trace-arc";
 import type { Junction } from "./net-path-types";
 import {
   boundsOverlap,
@@ -124,6 +125,27 @@ function groupByLayer(
 }
 
 /**
+ * Both caps of `stub` reach `body`: the end that is no joint, or null. A stub
+ * shorter than the copper is wide reaches the track it leaves with its free cap
+ * too. That is no fold-back by the measure of `capTouchesOwnBody`, so only the
+ * nearer end rests on the track.
+ */
+function shortStubEnd(
+  stub: TraceCopperItem,
+  body: TraceCopperItem,
+  eps: number,
+): 0 | 1 | null {
+  const points = stub.pointsMm;
+  const track = [...body.pointsMm];
+  const start = pointToPolylineDistance(points[0]!, track).distance;
+  const end = pointToPolylineDistance(points[points.length - 1]!, track).distance;
+  if (Math.abs(start - end) <= eps) return null;
+  const reachMm = Math.max(start, end);
+  if (traceArc(points).lengthMm - reachMm > 2 * stub.halfWidthMm) return null;
+  return start > end ? 0 : 1;
+}
+
+/**
  * Record whichever contacts this candidate pair produces on `layer`. The rule
  * is ASYMMETRIC (contract §2): unassigned copper is in contact with anything it
  * touches, but a named-net end cap or via barrel is in contact only with copper
@@ -139,8 +161,11 @@ function recordContacts(
   if (a.netId !== null && a.netId !== b.netId) return;
   if (a.kind === "trace") {
     const caps = contacts.endpoints.get(a.key)!;
-    if (endCapTouches(a, 0, b, eps)) caps[0].add(b.key);
-    if (endCapTouches(a, 1, b, eps)) caps[1].add(b.key);
+    const start = endCapTouches(a, 0, b, eps);
+    const end = endCapTouches(a, 1, b, eps);
+    const free = start && end && b.kind === "trace" ? shortStubEnd(a, b, eps) : null;
+    if (start && free !== 0) caps[0].add(b.key);
+    if (end && free !== 1) caps[1].add(b.key);
   } else if (a.kind === "via") {
     if (viaTouchesOnLayer(a, b, layer, eps)) {
       contacts.viaLayers.get(a.key)!.get(layer)!.add(b.key);

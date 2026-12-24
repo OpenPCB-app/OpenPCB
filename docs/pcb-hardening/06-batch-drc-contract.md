@@ -89,17 +89,17 @@ only for the memoised context (rules and areas first because they contextualise 
 | `constraints` | `TRACE_LAYER_MISMATCH`, `PAD_LAYER_MISMATCH`, `VIA_LAYER_SPAN` | traces, pads, vias | — | — |
 | `structural` | `PLACED_PART_MISSING_FOOTPRINT`, `NPTH_PAD_NET`, `NET_PIN_WITHOUT_PAD` (01 §2), `TH_PAD_WITHOUT_HOLE` (10 §2.5) | placements, pad records, `projection.unmatchedNetPins` | — | — |
 | `manufacturability` | `TRACE_WIDTH_MIN`, `VIA_DIAMETER_MIN`, `VIA_DRILL_MIN`, `ANNULAR_RING_MIN`, `DRILL_SIZE_MIN`, `VIA_ASPECT_RATIO`, `FAB_TRACE_WIDTH`, `FAB_DRILL`, `FAB_PAD`, `FAB_ANNULAR_RING`, `OUTLINE_INTERNAL_RADIUS`, `OUTLINE_SLOT_WIDTH` | traces, vias, holes, outline **and cutouts** (S7) | resolver scalars; `findSmallInternalRadii`, `findNarrowestSlot` | minimums `below`; fab `below`; aspect `exceeds` |
-| `netclass` | `NETCLASS_TRACE_WIDTH`, `NETCLASS_VIA_DIAMETER`, `NETCLASS_VIA_DRILL` | traces, vias (intent-gated nets) | resolver class | minimums |
-| `clearance` | six `*_CLEARANCE`, `NET_SHORT_CIRCUIT`, `FAB_CLEARANCE`, `PAD_NET_UNASSIGNED_CONTACT` (13 §4.6) | traces, pads, vias — every different-net pair on a shared layer | `pair-gap.ts` (S2 kernels), resolver `clearance` / `clearanceBound`, `splitSegmentAtRings` | short inclusive; clearance `clearanceViolated`; fab `below` |
-| `copper-to-hole` (S7) | `COPPER_TO_HOLE` | traces, pads, vias × non-plated holes | `pair-gap.ts` `copperHoleGap`, `copperToHoleClearanceMm` | clearance |
+| `netclass` | `NETCLASS_TRACE_WIDTH`, `NETCLASS_VIA_DIAMETER`, `NETCLASS_VIA_DRILL` | traces, vias (intent-gated nets); not a neck at a crowded pad (05 §3.1) | resolver class; `pad-neck.ts` | minimums; neck extent `clearanceViolated` / `GEOM_EPS_MM` |
+| `clearance` | six `*_CLEARANCE`, `NET_SHORT_CIRCUIT`, `FAB_CLEARANCE`, `FAB_HOLE_TO_COPPER` (plated drills, §4), `PAD_NET_UNASSIGNED_CONTACT` (13 §4.6) | traces, pads, vias — every different-net pair on a shared layer | `pair-gap.ts` (S2 kernels), resolver `clearance` / `clearanceBound`, `splitSegmentAtRings` | short inclusive; clearance `clearanceViolated`; fab `below` |
+| `copper-to-hole` (S7) | `COPPER_TO_HOLE`, `FAB_HOLE_TO_COPPER` (non-plated holes, §4) | traces, pads, vias × non-plated holes | `pair-gap.ts` `copperHoleGap`, `copperToHoleClearanceMm` | clearance; fab `below` |
 | `connectivity` | `UNCONNECTED_NET`, `PIN_PADS_NOT_JOINED` (01 §2) | the engine's own ratsnest (§1), connectivity components | `ratsnestFromConnectivity` | — |
-| `copper-pour` | `ZONE_FILL_FAILED`, `ZONE_EMPTY_FILL` (no island), `ISOLATED_COPPER_ISLAND` | pour results, connectivity components | S5 kernel | — |
+| `copper-pour` | `ZONE_FILL_FAILED`, `ZONE_EMPTY_FILL` (no island), `ISOLATED_COPPER_ISLAND`, `STARVED_THERMAL` (04 §6) | pour results, connectivity components | S5 kernel | — |
 | `dangling` | `TRACK_DANGLING`, `VIA_DANGLING` | connectivity contact records | S1 kernel | — |
 | `electrical` | `TRACE_CURRENT_WIDTH` (per trace, tier net's class current, inner / outer copper weight — 13 §5) | traces | `ipc2221-spacing.ts` | minimums |
 | `clearance` (S13 constituent) | `CREEPAGE_DISTANCE` — the IPC-2221 spacing constituent of every pair verdict, its own row beside the ordinary row (13 §3.3); pads of one footprint get the voltage constituent only | the six pair kinds | `rule-resolver.ts` voltage term, `pair-gap.ts` | clearance |
 | `signal-integrity` | `DIFF_PAIR_GAP`, `DIFF_PAIR_SKEW`, `DIFF_PAIR_UNCOUPLED_LENGTH`, `NET_LENGTH_UNDEFINED` | the members' PATHS (`ctx.netPaths()`, contract 14 §2) against the partner's copper traces | `drc/si/coupled-span.ts` (closed-form sublevel intervals, contract 14 §4) | `below()` at `DRC_EPS_MM` (14 §4.2; amended 2026-09-13, was "bare") |
 | `length` | `NET_LENGTH_OUT_OF_RANGE`, `NET_LENGTH_UNDEFINED` | the net's PATH per group (anchor `net` + `lengthGroup`, S7) | `ctx.netPaths()` — the minimal terminal-spanning subtree (contract 14 §2–§3) | `below()` at `DRC_EPS_MM` (14 §4.2) |
-| `board` | `COPPER_TO_BOARD_EDGE`, `COPPER_OFF_BOARD`, `HOLE_TO_BOARD_EDGE`, `HOLE_OFF_BOARD`, `HOLE_TO_HOLE`, `FAB_HOLE_TO_HOLE` | traces, pads (disc-aware), vias, holes vs the biased region | region kernels, resolver `edgeClearance` / `holeToHole` | clearance for copper edge; minimums for holes |
+| `board` | `COPPER_TO_BOARD_EDGE`, `COPPER_OFF_BOARD`, `HOLE_TO_BOARD_EDGE`, `HOLE_OFF_BOARD`, `HOLE_TO_HOLE`, `FAB_HOLE_TO_HOLE`, `HOLES_CO_LOCATED` | traces, pads (disc-aware), vias, holes vs the biased region | region kernels, resolver `edgeClearance` / `holeToHole` | clearance for copper edge; minimums for holes |
 | `keepouts` | `KEEPOUT_VIOLATION` | traces, vias, pads (disc-aware), placement extents | `keepoutAffects` (S3a) | open interior |
 | `courtyard` (S12) | `COURTYARD_OVERLAP`, `COURTYARD_INVALID` | per-side courtyard regions (`ctx.placementCourtyard`) | `courtyard-rings.ts`, kernel `intersection` (11 §2) | positive area |
 | `silkscreen` (S12) | `SILK_TO_MASK_CLEARANCE`, `SILK_TO_BOARD_EDGE`, `FAB_SILK_CLEARANCE`, `FAB_SILK_WIDTH`, `FAB_SILK_TEXT_HEIGHT` | the silk artwork × mask openings, board region | `filled-gap.ts` signed gap (11 §3) | clearance / minimums |
@@ -120,10 +120,10 @@ pair, or the reason no check does.
 | | trace | pad | via | NPTH drill | board edge / cutout | keepout | zone (other net) | pour copper |
 |---|---|---|---|---|---|---|---|---|
 | **trace** | clearance (`traceToTrace`) | clearance (`traceToPad`) | clearance (`traceToVia`) | copper-to-hole | board (`edgeClearance`, off-board) | keepouts | pour carves around it (S5) | by construction |
-| **pad** | · | clearance (`padToPad`; same-footprint pairs: short tier only) | clearance (`padToVia`) | copper-to-hole | board | keepouts | carve | by construction |
+| **pad** | · | clearance (`padToPad`; same-footprint pairs: without the board clearance tier) | clearance (`padToVia`) | copper-to-hole | board | keepouts | carve | by construction |
 | **via** | · | · | clearance (`viaToVia`) | copper-to-hole | board | keepouts | carve | by construction |
 | **NPTH drill** | · | · | · | board (`HOLE_TO_HOLE`) | board (`HOLE_TO_BOARD_EDGE` / `HOLE_OFF_BOARD`) | not a copper item — no restriction applies | pour clears it by `copperToHoleClearanceMm` | — |
-| **PTH / via drill** | covered by the copper pair | · | · | board (`HOLE_TO_HOLE`) | board | · | · | — |
+| **PTH / via drill** | covered by the copper pair, plus the fab's drill-wall row | · | · | board (`HOLE_TO_HOLE`) | board | · | · | — |
 | **zone** | · | · | · | · | `ZONE_INVALID` off-board | `copperPour` restriction (subtracted) | `ZONE_OVERLAP` (equal priority) | — |
 | **null-net copper** | pairwise: clearance tier (a null net matches no scope); **a null-net item touching two known nets is a short** (S7) | | | | | | | |
 
@@ -134,20 +134,44 @@ suite owns that assertion (filed S5).
 Copper-to-hole (S7): `required = clearance.copperToHoleMm ?? copperToBoardEdgeMm` — the
 non-plated wall is a bare substrate edge, which is exactly the value the fill has always applied
 to its NPTH halo, so DRC and the pour agree by construction and an absent field changes nothing
-in the artwork. A copper item's own drill is not a pair (anchor identity). Plated drills are
-covered by their copper. No scoped rule reaches the value (S11 adds hole pair kinds).
+in the artwork. New boards store 0.25 mm (05 §12 item 5). A copper item's own drill is not a pair
+(anchor identity). Plated drills are covered by their copper: no design rule names their wall. No
+scoped rule reaches the value (S11 adds hole pair kinds).
+
+Copper to a drill wall, fab tier (`FAB_HOLE_TO_COPPER`, warning): the drill wanders, and no ring
+width protects copper of another net from it. The rows are `minViaHoleToCopperMm`,
+`minPthToCopperMm` and `minNpthToCopperMm` of the preset (10 §4); a preset without a row reaches no
+verdict. For a plated hole it is the LAST ordinary tier of the copper pair: short → clearance →
+`FAB_CLEARANCE` → this one, so a pair reports once, copper of the hole's own net is never judged,
+and the live gate gives the same answer. The distance is `copperHoleGap` to the drill itself, so a
+drill offset counts. With a hole on both sides the one further below its row reports. For a
+non-plated hole it applies where the board's own `COPPER_TO_HOLE` value passes. The pour does not
+know these rows, as it does not know `FAB_CLEARANCE`: its halos are the design rules' (04 §5).
+
 Non-plated FOOTPRINT pads are seen since S11 (contract 10 §2): a `plated: false` pad (KiCad
 `np_thru_hole`, or a legacy row whose stored raw pad type says so) is an `npth` hole and a
 `COPPER_TO_HOLE` obstacle, and its copper — if any survives the drill — is a mechanical ring.
 
-Intra-footprint pads (S7): pads of one placement skip the clearance and fab tiers (spacing inside
-a footprint is the library's responsibility) but never the short tier — overlapping different-net
-pads of one footprint are a dead short on the board. Symmetric with the hole↔hole rule, which
-keeps overlapping drills of one footprint. Exception (R1 #4): a pair in which either pad is a
+Intra-footprint pads: pads of one placement skip the board's CLEARANCE tier only (spacing inside a
+footprint is the library's responsibility). Overlapping different-net pads of one footprint are a
+dead short on the board, and a gap the fabricator cannot etch cannot be etched because a library
+drew it, so the short and the fab tiers apply. Shapes with one non-empty pad number are one pin and
+no pair, wired or not. Symmetric with the hole↔hole rule: inside one footprint `HOLE_TO_HOLE`
+reports only overlapping drills, `FAB_HOLE_TO_HOLE` every breach. The preset has a via row and a pad
+row for it; several holes of one non-empty pad number take the via row, because KiCad draws thermal
+and stitching vias as such pads. Two mounting pegs that share a number are judged at the via row
+too. Exception (R1 #4): a pair in which either pad is a
 `custom` / `trapezoid` bounding rectangle (`exactShape === false`) is not judged at all inside a
 footprint — its ring is a declared superset, and a short is non-waivable, so the pre-S7 skip
 stays (trapezoid / custom outlines are S12c — the importer degrades them to rectangles at the source, contract 10 §0). Across footprints such pads keep today's (conservative)
 verdicts.
+
+Holes at one centre (`HOLES_CO_LOCATED`, warning): two holes of one net, or of one pin, whose
+centres coincide are no spacing breach but a second drill that meets an open hole. Any two OBJECTS
+report (two vias, a via in a drilled pad), whatever their drills; two shapes of one pin report only
+when their drills differ, because a pin with several copper shapes repeats its ONE drill. Blind,
+buried and micro vias stacked end to end share one layer at most and do not report: each is drilled
+before the next pair of layers is joined. Holes of different nets at one centre stay `HOLE_TO_HOLE`.
 
 Null-net bridges (S7): the clearance loops record, for every null-net item, each known net whose
 copper it touches (`gap ≤ SHORT_EPS_MM`, shared layer). An item touching two or more distinct
@@ -162,7 +186,8 @@ pair as different nets and reported a negative-gap `*_CLEARANCE` — a conductor
 with itself, or with the net it extends. Since S8 `emit` returns before the clearance and fab tiers
 for any touching pair with a null side (the bridge record of a (null, named) touch is kept); a
 null-net item that is merely close (`0 < gap < required`) to any copper is still judged, since it
-may be a different conductor. The `census` golden carried such rows; §10 records the delta. Since S13
+may be a different conductor. Two null-net items that hang together through other null-net copper
+are not: the effective-net components (13 §4) say they are one conductor. The `census` golden carried such rows; §10 records the delta. Since S13
 (B7-1 closed, `13-electrical-contract.md` §4) the unassigned copper also TAKES the rule tier of
 the net it extends: its pairs with other nets resolve as that net's, in batch and at the live
 gate alike.
@@ -174,7 +199,7 @@ gate alike.
 | Minimums | `below(v, limit)` = `v < limit − 1e-6` | manufacturability, net-class, hole↔hole, hole↔edge, current width, creepage |
 | Clearance | `clearanceViolated(gap, req)` = `gap < req − GEOM_EPS_MM` (0.5 nm) | six copper pairs, copper↔edge, copper↔hole |
 | Short | `gap <= SHORT_EPS_MM` (1e-4), inclusive | short tier, null-net bridges |
-| Fab | `below(gap, fabMin)` | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, the fab validators |
+| Fab | `below(gap, fabMin)` | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, `FAB_HOLE_TO_COPPER`, the fab validators |
 | Bare | `>` / `<` with no grace | — (SI and length moved to `below()` at `DRC_EPS_MM` in S14, contract 14 §4.2) |
 
 (`OPEN_FINDINGS.md` §5.1 listed the FAB tier under the clearance regime; the code uses `below`,
@@ -200,7 +225,7 @@ so it cannot skip a violating pair.
   shapes of ONE pad number share a logical anchor (records carry `occurrence`, anchors do not), so
   drafts that hash alike are collapsed by the engine to the worst witness (smallest `measuredMm`)
   — one pin against one hole is one violation — and the hole↔hole loop never pairs a pin's own
-  drills (R1 #2).
+  drill with its repeats (R1 #2).
 - Class and severity come from the tables; `override → matched rule → default`; the
   non-overridable set is `NET_SHORT_CIRCUIT`, `VIA_LAYER_SPAN`, `PAD_LAYER_MISMATCH`,
   `TRACE_LAYER_MISMATCH` (S7), `BOARD_OUTLINE_INVALID`, `ZONE_INVALID`, `ZONE_FILL_FAILED`,
@@ -241,8 +266,11 @@ default from the projection (05 §8); none re-orders or re-derives.
 
 - `drillSizeMm`, the pad annular ring and `holeToBoardEdgeMm` read the board minimums directly —
   no scalar kind exists, so no scoped rule can reach them (contract 10 §0 keeps this open).
-- `custom` / `trapezoid` pads are bounding rectangles in every consumer (the importer degrades
-  them to `rect` at the source; S12c) — excluded from the intra-footprint short tier (§4).
+- `custom` / `trapezoid` pads are rectangles in every consumer (S12c) — excluded from the
+  intra-footprint tiers (§4). The KiCad import stores a custom pad as its ANCHOR (`rect` or
+  `circle`), which holds only what the anchor covers. So it refuses the footprint, naming the pads,
+  when a custom primitive reaches outside the anchor, for a tapered trapezoid, and for a drawing or
+  a filled area on a copper layer (KF1 §6). Rows stored before that guard keep their reduced pads.
   Footprint slots, drill offsets and the plating attribute are modelled since S11 (contract 10).
 - A slotted free-pad drill's two widths (`drillMm` and `drillSlot.widthMm`) are one value since
   S11: the store hydrator enforces `drillMm === drillSlot.widthMm` (contract 10 §1.2).
@@ -261,6 +289,12 @@ default from the projection (05 §8); none re-orders or re-derives.
 - Invalid-layer traces are not clamped (§2); the guard is non-waivable.
 - Pour copper is never re-measured against foreign copper (§4).
 - Chained null-net shorts (§4).
+- There are no net ties: copper that joins two named nets on purpose is `NET_SHORT_CIRCUIT`, which
+  cannot be waived. An exemption needs an explicit pad group on the footprint, may only cover
+  contact inside the copper of those pads (never the net pair), and has to hold in the pair judge,
+  the bridges, the live gate and the mask bridge check alike. No footprint can declare one today:
+  the pad model has no such field, and KiCad's net-tie footprints draw the tie as copper graphics,
+  which the import refuses (see above).
 - The exact-arc second chance inside the chord band — CLOSED in S12b (contract 12 §4: certified interval, exact on ambiguity).
 - Via barrel length: a through via traversed outer-to-outer contributes `boardThicknessMm`; any other barrel traversal is `NET_LENGTH_UNDEFINED(via)` (S14, contract 14 §2.5). SI and length comparisons use `below()` at `DRC_EPS_MM` (S14).
 - Outline-milling advisories are fab-advisory (`custom` fab: none). Cutouts are judged with the

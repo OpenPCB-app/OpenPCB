@@ -32,7 +32,10 @@ export const EMIT_SITE_BY_CODE: Record<DrcRuleCode, { checks: readonly string[] 
   HOLE_TO_BOARD_EDGE: { checks: ["board"] },
   HOLE_OFF_BOARD: { checks: ["board"] },
   HOLE_TO_HOLE: { checks: ["board"] },
+  HOLES_CO_LOCATED: { checks: ["board"] },
   FAB_HOLE_TO_HOLE: { checks: ["board"] },
+  // Plated holes in the pair judge, non-plated ones beside `COPPER_TO_HOLE`.
+  FAB_HOLE_TO_COPPER: { checks: ["clearance-judge", "copper-to-hole"] },
   // constraints
   TRACE_LAYER_MISMATCH: { checks: ["constraints"] },
   PAD_LAYER_MISMATCH: { checks: ["constraints"] },
@@ -74,6 +77,7 @@ export const EMIT_SITE_BY_CODE: Record<DrcRuleCode, { checks: readonly string[] 
   // (`zones`) or because the fill kernel returned no island (`copper-pour`).
   ZONE_EMPTY_FILL: { checks: ["zones", "copper-pour"] },
   ZONE_FILL_FAILED: { checks: ["copper-pour"] },
+  STARVED_THERMAL: { checks: ["copper-pour"] },
   // dfm
   TRACK_DANGLING: { checks: ["dangling"] },
   VIA_DANGLING: { checks: ["dangling"] },

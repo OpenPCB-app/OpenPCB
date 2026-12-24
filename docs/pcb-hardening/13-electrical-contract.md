@@ -226,9 +226,9 @@ B4 outer), so that layer is the outer one whenever an outer layer is shared.
 
 Applicability before the maximum:
 
-- Pads of one footprint: the short tier and the voltage constituent apply; the ordinary and fab
-  constituents do not (the library owns geometric spacing inside a footprint, the board owns
-  voltages). The `exactShape` guard that skips inexact (`custom` / `trapezoid`) same-footprint
+- Pads of one footprint: the short tier, the fab tiers and the voltage constituent apply; the
+  board's clearance does not (the library owns geometric spacing inside a footprint, the fabricator
+  what can be etched, the board voltages; 06 §4). The `exactShape` guard that skips inexact (`custom` / `trapezoid`) same-footprint
   pairs lets the voltage constituent through on the bounding rectangle (a superset of the pad —
   false-fail direction, stated), so the pre-S13 coverage of those pads is kept.
 - Same tier net (§4): no ordinary, fab or voltage constituent. The short tier and the bridge
@@ -415,9 +415,11 @@ For each trace item with a class current on its tier net:
 requiredWidthMm = requiredTraceWidthMm(currentA, tempRiseC, copperOz(layer), isInternal(layer))
 ```
 
-with `tempRiseC = electrical.tempRiseC ?? 10`, `copperOz = electrical.innerCopperWeightOz ??
-electrical.copperWeightOz ?? 1` on inner layers and `electrical.copperWeightOz ?? 1` on outer
-layers. `TRACE_CURRENT_WIDTH` (warning) when `below(widthMm,
+with `tempRiseC = electrical.tempRiseC ?? 10` and `copperOz = copperWeightOn(layer, board)`
+(`fab-presets.ts`): on outer layers `electrical.copperWeightOz ?? 1`; on inner layers
+`electrical.innerCopperWeightOz`, else what the fabricator builds by default (0.5 oz for
+`jlcpcb_4l`, 10 §4), else 1. Inner copper never follows the outer weight: 2 oz outside says nothing
+about the core, and 0.5 oz needs twice the width of 1 oz. `TRACE_CURRENT_WIDTH` (warning) when `below(widthMm,
 requiredWidthMm)` holds (minimums regime, unchanged — this is a width minimum, not a spacing).
 The defaults 10 °C and 1 oz are policy defaults and every message names the values used. The
 formula is evaluated only for finite, strictly positive current, rise and copper weight; any
@@ -430,10 +432,16 @@ Assumptions, stated in the message and the docs: every segment carries the full 
 nominal, declared value (not minimum finished thickness); the inner weight applies to every
 inner layer.
 
+A neck at a pad (05 §3.1) is reported here like every other trace. A short thin piece runs cooler than
+the formula says, because the pad and the wide track behind it carry its heat away, but no source for
+how much is at hand, so nothing is taken off. The warning gives the width that the current needs, and
+the designer decides.
+
 Not judged (§10): via barrels (the barrel area `A = π·t·(d + t)` with plating thickness `t` is
-recorded for a future session; treating it as an internal trace is an unverified thermal
-substitution, and no plating thickness is sourced); pour necks (`COPPER_CONNECTION_WIDTH`
-stays a declared design rule); pads.
+recorded for a future session; treating it as a trace, internal or external, is an unverified
+thermal substitution, and only an average plating is sourced, no minimum; the `pcb_calculate` tool
+gives an estimate to whoever asks and says all of this with it); pour necks
+(`COPPER_CONNECTION_WIDTH` stays a declared design rule); pads.
 
 ## 6. Constants
 
@@ -582,7 +590,7 @@ for every spacing constituent (→ §3.5); KiCad 8's transcription supports the 
 above-500 V rule, IPC-2221C differs (→ §6); narrower claims (→ §1). Plan-critique — all folded:
 per-pair `clearanceBound` (§3.4); enumeration on the original net (§4.2); the overlay off the
 context, keyed by object (§4.4); the board pass is its own walk (§4.4); code from the strictest
-candidate per constituent (§3.3); intra-footprint inexact pads (§3.3); `shortTierOnly` →
+candidate per constituent (§3.3); intra-footprint inexact pads (§3.3); the pads of one footprint →
 constituents (§3.3); the infinite halo (§3.4); the pour obstacle halo (§3.4); the fab
 else-branch (§3.3); refusal ignores severity overrides (§3.6); overlay before `netClassItems`
 (§4.4); labels are frontend; `maxClearanceBound` uses null nets (§3.4); grep census excludes

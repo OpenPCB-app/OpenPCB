@@ -17,8 +17,9 @@ derived result can be recomputed from the persisted copper. The dead ends are th
 information is **destroyed**, or where a **definition is frozen** in a way a later extension must
 break.
 
-This contract claims nothing about impedance, delay, crosstalk or return-path quality. It builds no
-solver, no impedance engine, no router behaviour. Its code changes are two: board settings stop
+This contract claims nothing about the impedance, delay, crosstalk or return-path quality of a board.
+It builds no solver, no impedance check, no router behaviour. A calculator that somebody asks is a
+different thing and is allowed, within §5.1. Its code changes are two: board settings stop
 erasing data they do not understand (§2.1), and the manufacturing export refuses a board it would
 silently truncate (§7.1).
 
@@ -39,7 +40,7 @@ and must be entered) · `blocked` (information destroyed or a definition that mu
 | L0 | Routed length, same-layer coupled-span measures | copper geometry, S1 junctions | `pcb-connectivity/net-path*.ts`, `drc/si/` (contract 14) | ready |
 | L1 | Per-layer propagation delay | per-segment layer and length; per-layer velocity; the conductor through pads and via lands | `PathSegment.layer` is retained; interior spans are clipped from the RESULT (`net-path-graph.ts`, the `clipped` test on each cut interval) but regenerate from persisted copper; velocity has no source | additive on the graph (§3.1) + needs declaration (§4) |
 | L1 | Via barrel path and stub | which via, the set of traversed layer gaps, elevations, physical drill termination | barrel edges carry no weight and are not emitted (`net-path-graph.ts`, one edge per adjacent span-layer pair); no elevation exists; `fromLayer` / `toLayer` is a nominal span, not a drill depth | additive on the graph + needs declaration |
-| L2 | Single-ended / differential impedance TARGETS by closed-form formula | ordered dielectric items, copper thickness, trace width, reference conductor, mask | none of the stack data exists; widths and gaps exist | needs declaration; a formula that does not apply to a declared arrangement stays UNRESOLVED (§6) |
+| L2 | Single-ended / differential impedance TARGETS by closed-form formula | ordered dielectric items, copper thickness, trace width, reference conductor, mask | none of the stack data exists; widths and gaps exist; the formulas exist for typed-in numbers (`src/shared/drc/line-impedance.ts`, §5.1) | needs declaration; a formula that does not apply to a declared arrangement stays UNRESOLVED (§6) |
 | L3 | Reference-plane identification, return-path continuity | per-layer copper coverage with connectivity, layer adjacency, intent | positive per-net single-layer zones; filled islands in the DRC context (`ctx.pourResults()`); no `(layer, net)` index, no coverage query, no adjacency helper | additive (§3.4); intent needs declaration |
 | L3 | Broadside coupling | cross-layer partner copper, the dielectric gap | the coupled-span kernel is same-layer 2D by definition (14 §4, §10) | additive as NEW codes and a NEW measure (§3.5) |
 | L3 | Extended nets through series parts | component pin-to-pin data, selected endpoints | `NetPath.terminals` are pins; no composition layer | additive (§3.6) |
@@ -231,7 +232,8 @@ S15b owns the persisted model. S15 fixes what it may and may not be:
 4. **Material properties are qualified.** Dk and Df are dimensionless and each carries its own
    frequency qualifier; an unqualified value stays unqualified. No material library, no default
    Dk: `/eda-standards` holds no sourced dielectric value today (its "εr ≈ 4.2–4.6" line is
-   unsourced and must not be used).
+   unsourced and must not be used). The one stackup that the calculator knows by name (§5.1) is
+   input for a question, never a value for a board.
 5. **`boardThicknessMm` stays authoritative as a mechanical requirement — a NOMINAL with a fab
    tolerance, not a geometric sum.** Sourced 2026-09-18 (`sources/jlcpcb-stackup-2026-09-18.md`):
    JLCPCB states ± 10 % (≥ 1.0 mm) / ± 0.1 mm (< 1.0 mm) and does NOT state which surfaces bound the
@@ -264,9 +266,28 @@ S15b owns the persisted model. S15 fixes what it may and may not be:
 
 ## 5. Non-goals
 
-No field solver, 2D or 3D. No impedance calculator, no propagation-delay number, no crosstalk
-estimate, no automated high-speed routing, no material database, no fab stack-up catalogue. No new
-DRC code and no golden change in S15.
+No field solver in the app, 2D or 3D. No impedance VERDICT: no DRC check, no review finding and no
+router reads an impedance. No propagation-delay number, no crosstalk estimate, no automated
+high-speed routing, no material database, no fab stack-up catalogue. No new DRC code and no golden
+change in S15.
+
+### 5.1 What a calculator may do
+
+A person or an agent may ask for a number: `pcb_calculate` over `src/shared/drc/line-impedance.ts`.
+It answers a question about a cross-section that the caller describes, not about the board.
+
+1. **Every input is given or named.** Height and permittivity have no default. A published stackup
+   (`src/shared/drc/fab-stackups.ts`, with source and date) counts only when the caller names it.
+   What was not given (planes without gaps, no solder mask, the copper weight) is listed as assumed.
+2. **The formula, its range and its error travel with the number.** The error is measured against
+   field solutions of the same cross-sections
+   (`sources/line-impedance-reference-2026-12-24.md`), not quoted from a paper, and is about the
+   formula only: tolerances of the board come on top.
+3. **Outside of the range there is no number**, only the reason. No clamping, no extrapolation.
+4. **It is static and lossless**, one track or one symmetric pair, planes without gaps. It does not
+   look at the board: whether the plane is there is for the caller to check.
+
+A stackup that a board declares (§4) may later fill the inputs. That changes rule 1, not the others.
 
 ## 6. Open product questions (recorded, not decided)
 

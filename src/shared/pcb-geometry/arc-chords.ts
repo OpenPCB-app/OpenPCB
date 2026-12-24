@@ -144,6 +144,43 @@ export function arcChordPoints(
 }
 
 /**
+ * Inscribed chords of the arc from `start` through `mid` to `end`, EXCLUDING the
+ * start point. Collinear points have no circle and give the two straight chords.
+ */
+export function threePointArcChords(
+  start: PcbPointMm,
+  mid: PcbPointMm,
+  end: PcbPointMm,
+): PcbPointMm[] {
+  const [bx, by] = [mid.x - start.x, mid.y - start.y];
+  const [cx, cy] = [end.x - start.x, end.y - start.y];
+  const d = 2 * (bx * cy - by * cx);
+  if (!Number.isFinite(d) || Math.abs(d) < 1e-12) return [{ ...mid }, { ...end }];
+  const [b2, c2] = [bx * bx + by * by, cx * cx + cy * cy];
+  const ux = (cy * b2 - by * c2) / d;
+  const uy = (bx * c2 - cx * b2) / d;
+  const center = { x: start.x + ux, y: start.y + uy };
+  const radius = Math.hypot(ux, uy);
+  const angle = (p: PcbPointMm) => Math.atan2(p.y - center.y, p.x - center.x);
+  const a0 = angle(start);
+  const turn = (p: PcbPointMm) => {
+    const t = (angle(p) - a0) % (2 * Math.PI);
+    return t < 0 ? t + 2 * Math.PI : t;
+  };
+  const toEnd = turn(end);
+  const sweep = turn(mid) <= toEnd ? toEnd : toEnd - 2 * Math.PI;
+  return arcChordPoints(
+    center,
+    radius,
+    a0,
+    a0 + sweep,
+    arcSegmentCount(radius, sweep),
+    "inscribed",
+    end,
+  );
+}
+
+/**
  * Closed ring (no duplicate closing point) for a full ellipse. The tangent
  * chain is the affine image of the circle's — affine maps preserve tangency —
  * so both radii scale by `sec(π/steps)` and the vertices sit on the angle

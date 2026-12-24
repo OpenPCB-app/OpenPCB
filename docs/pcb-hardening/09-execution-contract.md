@@ -88,7 +88,10 @@ The engine runs on ONE persistent `node:worker_threads` worker per backend proce
   `afterAll`; Electron's `closeCurrentRuntime` calls it before `runtime.close()`).
   `setDrcWorkerEntry(url)` overrides the entry (§2.1); `setDrcWorkerFactoryForTesting(factory)`
   substitutes the transport for lifecycle tests (§8).
-- `protocol.ts` — the message types above.
+- `worker-owner.ts` — the lifecycle of §3 as a class. The autorouter owns a second worker over the
+  same entry file (`16-autoroute-contract.md` §6), so the two never wait for each other;
+  `disposeDrcWorker()` stops both.
+- `protocol.ts` — the message types above, and the autorouter's.
 
 ### 2.1 Entry resolution (the one bundler-aware seam)
 
@@ -187,8 +190,17 @@ violation list is returned, streamed or persisted. The previous stored report st
 "previous run" while a run is active (§7).
 
 A completed run's report is the report of its `revision`. If the design moved while the run
-executed, the row is still written (correct for that revision) and the existing stale banner
-(`report.revision !== projection.revision`) applies; there is no auto re-run.
+executed, the row is still written (correct for that revision) and the stale banner applies; there
+is no auto re-run.
+
+A stored report can also go stale without a new revision. `backend/drc/freshness.ts` is the one
+comparison of the row's provenance with the design as it is now. `drcStaleReason` returns the first
+of `revision`, `legacy-result` (no provenance), `engine-changed`, `content-changed`,
+`options-changed` and `library-changed` (the reasons of H19 §3.5), or null. `GET /drc` returns it as
+`report.staleReason` and the DRC view names it. The view loads the report once per design open, so a
+library row edited while the view is open shows at the next open. The design card is listed without
+loading boards: its `stale` covers the first three, which the row itself shows
+(`storedDrcStaleReason`).
 
 ## 5. Concurrency
 
@@ -204,6 +216,12 @@ executed, the row is still written (correct for that revision) and the existing 
 - **No interaction with command dispatch.** A run computes over a projection snapshot cloned
   into the worker; commands keep dispatching on the main thread; the report's `revision` says
   what it describes. The legality gate inside command dispatch is unchanged (07 §6).
+- **Zone fills use the same worker.** `fillOnDrcWorker(keys)` posts `{ type: "fill", keys }`; a key
+  is the whole input of one fill (04 §9), so the answer belongs to no board and no revision. The
+  worker keeps what it filled, and the check that follows finds it. The request is only made when no
+  check runs or waits (it would queue behind them) and when the input is large enough to be worth
+  the way (`MIN_FILL_INPUT`); it never fails: what the worker did not answer is computed by the
+  caller.
 - **SSE subscribers never drive the run.** A stream disconnect unsubscribes; it does not cancel.
 
 ## 6. Determinism
@@ -223,7 +241,8 @@ table — the same 17 checks in the same order the spread expression ran them, p
 on the stage list, not only on report bytes — calling `tick(stage, i, 17)` before each; and
 `ensurePourResults` runs its zones in a loop with `tick("pour", i, n)` before each, and since S12
 `checks/copper-shape.ts` ticks `tick("copperShapeUnit", i, n)` per unit and per erosion through
-`ctx.tick` (the same `DrcOptions.tick` seam, forwarded by the context). `tick`
+`ctx.tick` (the same `DrcOptions.tick` seam, forwarded by the context). Copper that an earlier run
+has examined is not examined again (11 §5.5), and a unit then ticks once. `tick`
 never reads or writes a draft. The S9 oracle harness (goldens in both modes, corpus, fixture
 reversals) is the regression for the seam. No intra-check ticks exist: at 10k primitives every
 check is ≤ 50 ms, so stage granularity bounds cancel latency at about that, and the pour is the
@@ -237,6 +256,7 @@ only stage that needed finer grain.
 | PCB toolbar / status chip | store `run` | spinner while a run is active; counts from the stored report |
 | Export dialog pre-export gate (`PcbExportDialog`) | `POST /drc/run` (unchanged) | needs a report, not progress; may wait behind another design's run on the single worker (its "Running DRC…" state covers it) |
 | `usePcbWorkspace.runDrc` | `POST /drc/run` (unchanged) | as above |
+| `getPcbProjection`, `previewCommand` | `fillOnDrcWorker` | the rows are read inside the transaction, the zones are filled after it, off the main thread; the ratsnest follows from the fills |
 | SDK `runDrc` — assistant `designer_run_drc`, MCP `openpcb://design/{id}/drc`, proposal apply | `runAndWait` | joins an active run; resolves with the report; `null` for a missing design AND for a run cancelled under the caller (the proposal apply reads it after a committed change) |
 | Cloud apply ×3 | `runAndWait` via `drcAfterApply` | post-apply report, never gating: a run cancelled or superseded under the caller yields `null`, never a failed request for a committed board change |
 | `drc-entry-point-parity.test.ts` | SDK vs route | still byte-equal (both are `runAndWait`) |

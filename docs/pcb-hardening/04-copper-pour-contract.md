@@ -37,7 +37,7 @@ ring is never a pour member (contract 10 §2.4).
 Coordinate domain: every input to the kernel is millimetres (traces are converted from integer
 nanometres once, by the projection). Every output ring is quantised to the 0.1 µm grid. Eps
 regime: `GEOM_EPS_MM = 5e-7` for predicates (S2), `CONNECT_EPS_MM = GEOM_EPS_MM` for membership
-(S1), `CLEARANCE_SAFETY_EPS_MM = 2 · ARC_TOLERANCE_MM = 0.01 mm` added to every clipper round
+(S1), `CLEARANCE_SAFETY_EPS_MM = 2 · ARC_TOLERANCE_MM = 0.004 mm` added to every clipper round
 offset (halo, extent inset, zone exclusion) to cover the offset's own chord error.
 
 ## 2. Inputs — nothing is re-derived
@@ -65,7 +65,7 @@ For one effective zone `Z` on layer `L` with net `N` (possibly `null`), resolved
    `Extent₀ ⊆ R_true − e` (no copper closer than `e` to a true board edge or cutout). A region
    ring the S2 builder could only flatten unbiased (`fallbacks`) is accepted and reported as a
    warning, and the inset grows by a further `0.01 mm` for that pour (`ε_fallback`): the
-   unbiased chord error (≤ 0.01) and the offset's own chord error (≤ 0.005) plus one output
+   unbiased chord error (≤ 0.01) and the offset's own chord error (≤ 0.002) plus one output
    rounding (≤ q/√2) do not fit inside one `ε` (Astra run 1 #2).
 2. **Extent₁** `= Extent₀ ∩ (int(P_Z) − ∪ int(H_i))` for a polygon zone with outer ring `P_Z` and
    hole rings `H_i` (§11); the board zone skips this step. Exact up to quantisation: a zone's own
@@ -88,15 +88,16 @@ For one effective zone `Z` on layer `L` with net `N` (possibly `null`), resolved
    read), board zones exactly `−1`; the numeric comparison therefore never inverts the S3a
    board-below-explicit rule (Astra run 1 #12, rejected as already guaranteed, recorded).
 4. **Extent₃** `= Extent₂ − ∪ offset(K_j, 10^{−PRECISION})` over every enabled keepout with
-   `copperPour` on `L` (S3a §4, one output-grid step so rounding never lands inside), then the
-   aesthetic remove-only fillet (`cornerRadiusMm`, anti-extensive, cannot add copper).
+   `copperPour` on `L` (S3a §4, one output-grid step so rounding never lands inside). Corners are
+   rounded by the minimum width (step 7) alone: a wider rounding takes away every drawn strip that
+   is narrower than twice its radius, and with it the connection that the strip makes.
 5. **Obstacles** `O = ∪ shape(x)` over every record `x` classified *different-net* on `L` (§4);
    **halo** `Hₒ = ∪_v offset(O_v, v + ε)` where `O_v` groups the obstacles whose resolved
    clearance (§5: per item net) is `v`. **Apertures** `A = ∪ drill discs` of every plated hole on
    `L` (pads with `drillMm > 0`, vias; the drill, not the annulus) and every NPTH (free holes,
    `hole`-type free pads); **NPTH halo** `H_n = offset(NPTH discs, e + ε)` (§5). **Thermal
-   knockouts** `T = ∪ (offset(pad, g) − pad − spokes)` for every same-net pad resolved `thermal`
-   (§6).
+   knockouts** `T = ∪ (offset(pad, g) − pad − spokes) − ∪ (offset(pad, g) ∩ whole spokes)` over the
+   same-net pads resolved `thermal`; which spokes stay whole where reliefs overlap is in §6.
 6. **Raw** `= Extent₃ − (Hₒ ∪ A ∪ H_n ∪ T)`.
 7. **Fill** `= (open_{w}(Raw) ∩ Raw ∩ Extent₃) − (Hₒ ∪ A ∪ H_n ∪ T)` — the minimum-width pass
    (§7) re-clipped so it can neither leave the extent nor re-enter a void.
@@ -123,12 +124,12 @@ Records come from `buildCopperRecords` with the board's real stackup. For layer 
 | `declaredLayerInvalid` (pad named a layer off the stackup) or `layerSpanInvalid` (via span resolves to < 2 valid layers) | **different-net obstacle on every copper layer** — its true position is unknown, so it may neither merge (no phantom connectivity) nor be flooded (no short). The structural DRC codes own the report; the pour only refuses to guess |
 | `netId === N`, `N ≠ null`, pad connection resolves to `solid` | same-net: flooded, anchor, member |
 | `netId === N`, pad connection resolves to `thermal` | same-net: anchor, member, plus a thermal knockout (§6) |
-| `netId === N`, pad connection resolves to `none` (explicit `none`, or `thruHoleThermal` on a pad with `drillMm = 0`) | different-net obstacle (S3a §6: the zone disconnects the pad; connectivity then reports what is true) |
+| `netId === N`, pad connection resolves to `none` (explicit `none`) | different-net obstacle (S3a §6: the zone disconnects the pad; connectivity then reports what is true) |
 | `netId === N` trace or via | same-net (pad connection modes apply to pads only; vias flood solid) |
 | any other `netId`, or `netId === null`, or `N === null` | different-net obstacle; `null` never equals `null` |
 
 Pad connection resolution (`resolvePadConnection`): `none → none`, `thermal → thermal`,
-`thruHoleThermal → thermal if drillMm > 0 else none`, otherwise `solid`. A `std` free pad is
+`thruHoleThermal → thermal if drillMm > 0 else solid`, otherwise `solid`. A `std` free pad is
 drilled by definition (S3a). Degenerate records are not records (S1 §2) and never reach this table.
 
 **Shape and bias.** A pad is its record `ring` — `padOutlineWorldMm`, which circumscribes arcs
@@ -139,12 +140,10 @@ A via is the disc of radius `r_via` sampled circumscribed (`buildDiscRing` at
 (`buildTraceSegmentStadium` with `circumscribed`: caps at `TRACE_CAP_SEGMENTS = 16` as a tangent
 chain — vertices at the half-step angles pushed to `r · sec(π/2n)`, continuing the exact flat
 sides). Drill apertures are circumscribed discs.
-Membership (§8) uses the exact `disc` for true circles and the ring otherwise, exactly as S1 §3.
-The circumscribed ring of an oval / roundrect / stadium pad exceeds the true copper by
-`r·(sec(π/48) − 1) ≈ 0.2146 %` of the arc radius; membership on that ring can therefore call a
-fill that ends inside that band (≤ 2.1 µm for `r = 1 mm`) a contact — the same residual S1 and S2
-accepted for connectivity and DRC, kept here for parity with S1 rather than fixed with a second
-pad geometry; exact discs for TRUE circles landed in DRC in S7 (`06-batch-drc-contract.md` §2), exact arcs for ovals / roundrects landed in S12b for DRC and connectivity (contract 12 §1); the POUR still clears against the circumscribed record ring — a conservative, recorded limit (12 §10).
+Membership (§8) uses the exact copper of a pad (12 §1), exactly as S1 §3: the circumscribed ring of
+an oval pad exceeds it by `r·(sec(π/48) − 1) ≈ 0.21 %` of the arc radius, that of a roundrect by
+`r·(sec(π/24) − 1) ≈ 0.86 %`, and would call a fill that ends inside that band a contact. Exact
+discs for TRUE circles landed in DRC in S7 (`06-batch-drc-contract.md` §2), exact arcs for ovals / roundrects landed in S12b for DRC and connectivity (contract 12 §1); the POUR still clears against the circumscribed record ring — a conservative, recorded limit (12 §10).
 
 ## 5. Clearances
 
@@ -152,18 +151,19 @@ pad geometry; exact discs for TRUE circles landed in DRC in S7 (`06-batch-drc-co
 |---|---|---|
 | pour ↔ different-net copper of net `M` | **S6:** `c(M) = max(zone.clearanceMm ?? 0, R(pourTo<kind(M)>, L, N, M))` where `R` is the one rule resolver (`05-rule-semantics-contract.md` §6): implicit tier `max(pourToCopperMm ?? 0.5, traceTo<kind>Mm, class(N), class(M))`, an explicit rule only through a `pairKind` scope naming the pour kind, area scopes never relax a pour, floor last; since S13 `R` also carries the IPC-2221 voltage constituent (`13-electrical-contract.md` §3.2 — obstacles resolve on their tier net and, on outer layers of a coated board, as exposed) | S3a §6 tighten-only. Before S6: `max(c_zone, class(N), class(M), floor)` with `c_zone = max(zone.clearanceMm ?? 0, max(0.5, traceToTrace, traceToPad, padToPad, traceToVia))` — one blunt maximum for every obstacle kind; the 0.5 constant became the board rule `pourToCopperMm` (absent = 0.5) |
 | pour ↔ board edge / cutout | `e = copperToBoardEdgeMm` | via the extent (§3.1) |
-| pour ↔ NPTH | `copperToHoleMm ?? e` | `clearance.copperToHoleMm` since S7, the edge rule as its default; since S11 the halo also covers non-plated FOOTPRINT drills (`footprintPadDrill`, contract 10 §8) |
+| pour ↔ NPTH | `copperToHoleMm ?? e` | `clearance.copperToHoleMm` since S7 (0.25 on new boards), the edge rule as its default; since S11 the halo also covers non-plated FOOTPRINT drills (`footprintPadDrill`, contract 10 §8) |
 | pour ↔ plated drill | 0 beyond the drill disc | the annulus is the pad's own copper |
 | pour ↔ `copperPour` keepout | 0 (+ one grid step) | S3a §4 |
 | pour ↔ other zone (different net) | `max(Z.clearanceMm ?? 0, Z'.clearanceMm ?? 0, R(pourToPour, L, net Z, net Z'))` around the other zone's *polygon* (S6, symmetric by construction) | §3.3, `05-rule-semantics-contract.md` §6 |
 | pour ↔ own zone outline / hole | 0 | §3.2 |
 
-Every round offset adds `ε = 0.01 mm`. **Lower bound** (the guarantee): every manufactured gap is
-`≥ value + ε − a − q/√2 ≈ value + 0.0049 mm` where `a = ARC_TOLERANCE_MM` is the offset's chord
-error and `q/√2` one output rounding — i.e. never below the value. There is **no useful upper
-bound**: a circumscribed pad ring adds up to `r·0.2146 %` (21 µm at `r = 10 mm`), min-width
+Every round offset adds `ε = 0.004 mm`. **Lower bound** (the guarantee): every manufactured gap is
+`≥ value + ε − a − q/√2 ≈ value + 0.0019 mm` where `a = ARC_TOLERANCE_MM` is the offset's chord
+error and `q/√2` one output rounding — i.e. never below the value. A neck between two halos pays `ε`
+twice, so one within 8 µm of the minimum width is lost. There is **no useful upper bound**: a circumscribed pad ring adds up to `r·0.2146 %` (21 µm at `r = 10 mm`), min-width
 removal and precedence remove more copper still (Astra run 1 #13). Scoped rules enter only through
-an explicit pour `pairKind` scope (S6).
+an explicit pour `pairKind` scope (S6). The fabricator's minimums are no input: a board whose own
+rules allow less than the fabricator makes gets its pours at the board's rules (§13).
 
 ## 6. Thermal relief
 
@@ -180,9 +180,10 @@ current kernel uses a fixed world angle, which on a rotated rectangular or oval 
 spokes at corners and can leave the pad unbridged — that is the defect this section fixes.
 
 **Defaults.** `n = 4`, `θ₀ = 90°` (spokes cross the edge midpoints of a rect / roundrect / oval
-pad; on a circle every angle is equivalent), `g = 0.4`, `s = 0.4`. Astra run 1 is asked what
-KiCad and fabrication guidance use; those answers are marked *needs verification* and the
-defaults follow them only after a source check. The IPC-2221 note in the kernel ("2–4 spokes,
+pad) and `45°` on a `circle` pad, `g = 0.4`, `s = 0.4`. The angles are KiCad's (7.0.11,
+`PAD::GetThermalSpokeAngleDegrees()`, read through `pcbnew`). The pins of a connector stand beside,
+above and below each other, so the diagonals of a round pad stay free: at 90° four GND pins of a
+96-pin connector on a real KiCad board lost the plane that KiCad joins them to. The IPC-2221 note in the kernel ("2–4 spokes,
 0.2–0.5 mm") is the only cited standard and is not a manufacturing constant this file invents.
 
 **Guarantee.** A spoke bridges iff its stadium reaches from inside the pad ring to outside
@@ -194,6 +195,26 @@ below `w` is removed by §7 like any other neck (Astra run 1 Q7). Where two same
 on one pad with different pad-connection modes, the union of their copper is what is manufactured
 — a `solid` zone over a `thermal` zone floods the relief (Astra run 1 Q6, recorded).
 
+**Overlapping reliefs.** At a fine pitch the relief of one pad covers the spokes of the next. A spoke
+stays whole there when its end — where its centre line leaves the pad's own relief — is in the pour, in
+another pad of the net or on another spoke. An end in the relief gap of another pad leads nowhere, and
+that spoke is cut by the gap. KiCad 7 lays the spokes after all reliefs too, and keeps the ones that hit
+the fill or another spoke. It drops a dead spoke whole, where a stub stays here: without the stubs the
+same boards had more narrow joints and more opens.
+
+**Counted bridges.** The kernel reports how many bridges each thermal pad REALLY has into each
+island it is a member of (`thermalSpokes`, §8). They are counted on the finished island, after
+halos and the minimum width: where the island crosses the ring half-way through the relief gap
+(`offset(pad, g/2)`), as KiCad's zone-connection check does. Beyond the ring the edge of the island
+is followed, because a halo further out can cut a spoke off: a piece of copper that hangs on this
+pad only, with no other copper of the net in it, is a dead end and its spokes do not count. (When
+the pad is the island's only member nothing is called a dead end: whether that island is joined to
+another pour is not known to the kernel.) Copper inside another pad of the net is that pad's own and
+no bridge. A trace of the net that crosses the ring where the pour has no copper counts as one more
+bridge, but only beside a spoke of the pour. Fewer than two in all is `STARVED_THERMAL` (§10): one spoke carries the whole current of the pad,
+and nothing is left if it breaks. The minimum is KiCad 9's `DEFAULT_MINRESOLVEDSPOKES`; it is no
+board setting, because a zone has no spoke-count setting either.
+
 `trapezoid` / `custom` pads use their record ring (a bounding rectangle for `custom`, S11);
 spokes are placed on that ring's frame.
 
@@ -203,13 +224,27 @@ spokes are placed on that ring's frame.
 `open_w(Raw) = offset_round(offset_chamfer(Raw, −(w/2 − 0.001)), +(w/2 − 0.001))`, then
 re-clipped as in §3.7. **Guarantee:** the fill of one pour is a union of discs of radius
 `w/2 − 0.001 mm` (the morphological opening), so every copper point lies in a disc of that radius
-inside the fill — an isolated neck or sliver thinner than `w − 0.002 mm` cannot survive. That is
-weaker than "no local width below `w`": where two fat lobes come within `w` of each other, the
-re-inflated discs of both lobes can re-join through a neck of the original polygon narrower than
-`w` (Astra run 2 #3 — a diagonal 0.49 mm neck between two lobes at `w = 1`). The kernel does not
-enforce a minimum *connection* width; that is `COPPER_CONNECTION_WIDTH` on the final copper (S12,
-`11-dfm-contract.md` §5.3 — erosion cores, not the opening, decide; with the same-net union case
-of #7 below). For `w ≤ 0.002 mm` the pass is skipped. After the pass every ring
+inside the fill — an isolated neck or sliver thinner than `w − 0.002 mm` cannot survive.
+
+**One core per island.** The opening alone is weaker than "no local width below `w`": where the
+erosion parts two lobes that lie less than `w` from each other, the re-inflated discs of both
+overlap and join them again through a neck narrower than `w` (Astra run 2 #3 — a diagonal 0.49 mm
+neck between two lobes at `w = 1`). So before the re-inflation `separateCores` looks at the
+components ("cores") of the erosion: where the discs of two cores cover the same copper, that
+overlap, inflated by `w/2 − 0.001`, is cut out of the copper and the erosion is repeated, until no
+two cores meet. Two cores that become one when the pads, tracks and vias of the net that the pour
+joins are counted in (each as its solid outline: a plated hole conducts) are not cut apart: where
+thermal spokes run onto a pad the fill is only the ring around the hole, often narrower than `w`, and
+the pad joins them. A connection between two parts of a fill is therefore at least as wide as the
+minimum, carried by such an item, or it does not exist, by the same measure
+`COPPER_CONNECTION_WIDTH` uses (erosion cores of pour and items together,
+`11-dfm-contract.md` §5.2), and a pad that only such a neck reached is an open connection
+(`UNCONNECTED_NET`) that names its pads. The parts of a cut stay about `w` apart, so that the slit
+can be etched. A fill without such a neck is the plain opening, bit for bit. **Limits:** the
+arcs of the fill are 0.005 mm coarse, so a neck up to about that much below `w` can stay; a core
+that comes near ITSELF (a ring almost closed) is one core and is not cut.
+
+For `w ≤ 0.002 mm` the pass is skipped. After the pass every ring
 whose area is `< DEGENERATE_AREA_MM2` is discarded regardless of `islandRemoval` (a degenerate
 sliver is not copper, S1 §2). Thermal spokes are at least `w` wide (§6). **Limit:** the union of
 two *same-net* pours can contain a neck narrower than `w` where their independently-opened
@@ -226,6 +261,7 @@ interface CopperFillIsland {
   centerMm: PcbPointMm;       // area centroid of the outer ring
   memberKeys: string[];       // sorted S1 item keys (pad:/freepad:/trace:/via:)
   attached: boolean;          // touches same-net bare copper (removal criterion)
+  thermalSpokes?: { padKey: string; count: number }[]; // bridges per thermal pad (§6)
 }
 type CopperFillResult =
   | { status: "ok"; islands: CopperFillIsland[]; warnings: CopperFillWarning[] }
@@ -249,6 +285,10 @@ function buildCopperFillIslands(params: CopperFillPourParams): CopperFillResult;
   island below the area limit that touches no bare item but overlaps a *kept* island of another
   same-net zone is still removed — per-pour removal cannot see other pours' fills; the direction
   is less copper and connectivity is computed on what is kept, so no phantom connection results.
+- **`"always"` never empties a zone.** Where no island of the zone is attached, all of them stay, as in
+  KiCad: a plane is there before its first via, and a zone without a net pours. KiCad judges the layers
+  of a zone together; an imported zone is one zone per layer here, so a layer that nothing touches
+  keeps its copper (with `ISOLATED_COPPER_ISLAND`) where KiCad drops it.
 - **Canonical form** (Astra run 1 #11): every ring starts at its lexicographically smallest
   `(x, y)` vertex; the outer ring is CCW, holes CW; holes are ordered by the same canonical key
   as islands; `areaMm2` and `centerMm` are accumulated in that fixed order; warnings are sorted.
@@ -269,6 +309,16 @@ function buildCopperFillIslands(params: CopperFillPourParams): CopperFillResult;
   `toShapes` and `CopperIsland.shape` are gone.
 
 ## 9. Consumers — one copper
+
+**A fill is computed once per content.** Everything the copper of one zone on one layer follows
+from is one plain object (`PourInput`: the extent, the obstacles that can carve it with their
+clearances, the same-net copper, the reliefs, the widths). Its JSON text is the key under which
+the kernel remembers the islands (`ContentCache`, 64 MB, the least recently used first); nothing
+but another input makes an entry wrong, so nothing invalidates it. An edit thus fills again
+exactly the zones whose input it changed. A `failed` fill is never remembered, and an input with a
+number JSON cannot write has no key. Which islands the board loses (§8, `islandRemoval`) is
+decided on the remembered result and is not part of the key. Consumers share the islands: they are
+read only. `getPcbProjection` has the missing fills computed on the DRC worker (contract 09 §7).
 
 | consumer | reads | may add | may not |
 |---|---|---|---|
@@ -296,6 +346,7 @@ canvas overdraw (Astra run 1 #10) — recorded, below any fabrication resolution
 | `ZONE_EMPTY_FILL` | `structural` · warning | `ok` with zero islands, or a net-unbound zone (S4 §13.1) | unchanged |
 | _(null-net zones)_ | — | a **net-less** zone's islands are manufactured copper that belongs to no net: no S1 node, no `ISOLATED_COPPER_ISLAND` (S3a §3.2 decision: net-less copper "joins no net graph" and is never reported as isolated — it is intent, like a disabled zone). Recorded explicitly because §10 otherwise defines the verdict through a component that does not exist (Astra run 1 #5) | — |
 | **`ZONE_FILL_FAILED`** (new) | `structural` · error · **non-overridable, non-waivable** | `status: "failed"` — the zone ships no copper for a reason that is not its geometry | `{ zone }` · the layer · the zone's first vertex / outline |
+| `STARVED_THERMAL` | `structural` · warning · waivable | exactly one bridge joins a `thermal` pad to the copper of its net on a layer (§6). Per pad and layer: the islands of every zone of the net add up, a zone that joins the pad without a relief settles it, overlapping pads of the net are one pad (a thermal via hangs on its exposed pad), and an island that holds this pad alone and touches no other pour does not count. No bridge at all is an open (`UNCONNECTED_NET`), not this | `{ pad }`, `{ zone }` · the layer · the pad centre |
 | `ZONE_OVERLAP` | `constraint` · error | narrowed to **equal-priority polygon pairs** of different nets with positive-area overlap (S4 widened it to any priority and to board planes because the carve did not exist; §3.3 now carves them, so only the genuinely ambiguous case remains) | unchanged |
 | `ZONE_INVALID` | unchanged | gains the derivation warning `zone_hole_invalid` (§11) | `{ zone }`, no layer for the same reasons as S4 |
 
@@ -339,15 +390,19 @@ depends on that beyond what the snapshot already pins.
   when set, else the edge rule — the same value batch DRC's `COPPER_TO_HOLE` compares against
   (S7, `06-batch-drc-contract.md` §4); every non-plated free-pad drill gets the halo, not only
   `hole`-type pads.
+- The pour's halos do not know the fabricator's minimums (`FAB_CLEARANCE`, `FAB_HOLE_TO_COPPER`,
+  06 §4). Pour copper is never re-measured, so a board whose own rules allow less than the
+  fabricator makes gets no report about its pours.
 - Spokes are not relocated when blocked (§6). `custom` / `trapezoid` pads pour against their
   bounding ring (the importer degrades them to rectangles at the source; S12).
 - An UNPLATED pad's copper ring (contract 10 §2.4) is never a pour member: no thermal / solid
   connection is attempted and the ring receives the pour's ordinary clearance — the graph could
   never join it (per-layer null-net items), so the artwork must not either (S11 R1 #6).
 - `ZONE_OVERLAP` and keepout / placement predicates ignore zone holes (§11).
-- The fill runs synchronously on the caller's thread, except inside a batch DRC run: S10 moved
-  that run — its pours included — to a worker thread with a checkpoint before every zone
-  (`09-execution-contract.md` §3); Gerber export, the cloud snapshot pours and
+- The fill runs synchronously on the caller's thread, except inside a batch DRC run and for
+  `getPcbProjection`: S10 moved the run — its pours included — to a worker thread with a checkpoint
+  before every zone (`09-execution-contract.md` §3), and the projection asks the same worker for the
+  fills that nobody has computed yet. Gerber export, the cloud snapshot pours and
   `pcb_cleanup_pour_traces` still fill on the caller's thread. Precedence is `O(Z²)` per layer and
   obstacle collection `O(items)` per pour without an index (S9).
 - The Gerber union re-splits islands; island *indices* in the artwork are not the connectivity
@@ -409,7 +464,7 @@ GND-airwire change (documented in S1), not to S5.
 |---|---|---|---|---|
 | 1 | clearance formula omits net-class tightening — a 0.8 mm class pours at 0.5 | blocker | **accepted** — `drc-context.ts` `clearanceMm` resolves `max(board, classA, classB, floor)` for every pair; the fill used the board tier only | §5: per-obstacle clearance from the implicit net-class tier; scoped rules stay S6 (they can relax; no pour pair kind) |
 | 2 | no conservative quantisation contract; fallback + offset + rounding exhaust `ε` | high | **accepted** — nearest-grid rounding can move copper `q/√2` into a hole; `fallbacks` error stacks with the offset chord error | §3.1–§3.2: forbidden regions inflated by `q`, outer deflated by `q`, `ε_fallback` |
-| 3 | circumscribed non-circular pad rings can fabricate contact (≤ 0.2146 % of `r`) | blocker | **accepted as the recorded S1/S2 limit** — the same ring is S1's own contact predicate for non-circles (`copper-records.ts` comment); parity with S1 beats a second geometry; exact arcs are S7's | §4 records it |
+| 3 | circumscribed non-circular pad rings can fabricate contact (≤ 0.2146 % of `r`) | blocker | **accepted as the recorded S1/S2 limit** — the same ring is S1's own contact predicate for non-circles (`copper-records.ts` comment); parity with S1 beats a second geometry; exact arcs are S7's. Closed: membership reads the exact copper since S1 does (12 §1.3) | §4 |
 | 4a | positive-area attachment drops an island that touches a pad along a shared edge | high | **accepted** — clipper intersection of edge-touching polygons is empty; `copper-fill-island-members.test.ts` already proves membership counts the flush pad | §8: `attached = memberKeys.length > 0` |
 | 4b | per-pour removal deletes a small island bridged only through another same-net zone's fill | high | **accepted as a limit** — direction is less copper, connectivity is computed on kept copper | §8, §13 |
 | 5 | null-net islands have no isolation verdict | high | **accepted (doc)** — S3a §3.2 decided net-less copper is never isolated; the text now says so; the union-equals-S1 claim is restricted to net-bound pours | §10, §9 |
@@ -428,11 +483,11 @@ GND-airwire change (documented in S1), not to S5.
 |---|---|---|---|---|
 | 1 | obstacle union mixed CCW pad rings with CW stadiums; the NonZero overlap cancelled into an un-clearanced void the pour flooded (a VCC pad under a VCC trace shorted to the GND plane) | blocker | **accepted** — traced; the S4 keepout lesson repeated for obstacles | every obstacle ring normalised CCW before grouping (`pushObstacle`); test (q) |
 | 2 | circumscribed trace caps as positive evidence of membership: a zone ending 2 µm short of a trace's true cap was called a member, so a dead island reached a pad | high | **accepted** — the circumscribed stadium is an obstacle superset, not a contact predicate | trace membership decided on the exact segment (`segmentTouchesIsland`: end-cap island distance or segment-to-ring distance `≤ hw + ε`), as S1; test (r) |
-| 3 | the opening re-joins two lobes through a neck narrower than `w` (one zone) | high | **accepted as a limit**, closed in S12 — the opening guarantees a union of `w/2` discs, not a local width; `COPPER_CONNECTION_WIDTH` on the final copper reports the neck | §7 reworded; `11-dfm-contract.md` §5 |
+| 3 | the opening re-joins two lobes through a neck narrower than `w` (one zone) | high | **accepted (high)** — the opening guarantees a union of `w/2` discs, not a local width; where two cores of the erosion would meet again the copper is cut (`separateCores`). `COPPER_CONNECTION_WIDTH` still reports a neck where two pours, or a pour and an item, join | §7; `11-dfm-contract.md` §5 |
 | 4 | the canvas bucketed vias by global layer index (`viasByLayer`) and omitted a blind via from the B.Cu pour every backend fill cleared | high | **accepted** — a pre-S5 canvas optimisation the kernel's record-based span resolution made wrong | `PcbScene` passes every via; the kernel resolves the span |
 | 5 | `pcb_cleanup_pour_traces` deleted the trace whose membership kept its island alive under `islandRemoval: "always"` — trace and copper both gone | high | **accepted** | coverage re-validated against a refill with the deletions applied, iterated to a fixed point |
 | 6 | KiCad import classified a hole against the INWARD-flattened outer; an arc of sagitta below the chord budget flattened across the hole, which was dropped as an "extra outline" while the zone imported enabled | high | **accepted** — fail-open on import | classification against the outward-flattened outer (a superset of the true outline); a hole that then fails validity imports the zone disabled, never dropped |
 | 7 | slotted NPTH / PTH drills were subtracted as their centre disc; copper stayed inside the routed slot and 0.25 mm from its edge | high | **accepted** — B2-5 extended to pours | slots are circumscribed stadiums of their centreline for apertures and NPTH halos |
 | 8 | a 20 nm-wide obstacle quantised to nothing inside a non-empty union; its clearance band vanished with the pour still `ok` | medium | **accepted** — the whole-group emptiness test could not see one member vanish | an obstacle ring that collapses on the output grid fails the pour ("below the output resolution"); test (s) |
 | 9 | at `copperToBoardEdgeMm = 0` the extent skipped the inset and rounding put copper 40 nm outside the board | low | **accepted** | the extent is always inset by `q` (plus the fallback allowance); test (t) |
-| Q2 | the remove-only fillet is anti-extensive only in exact arithmetic | — | recommendation **adopted** | the fillet result is intersected with its input; test (u) |
+| Q2 | the remove-only fillet is anti-extensive only in exact arithmetic | — | recommendation **adopted** | the fillet result was intersected with its input; the fillet itself is gone since (§3 step 4) |

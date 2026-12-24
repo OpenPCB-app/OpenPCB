@@ -170,7 +170,12 @@ divergence is recorded there with S18 as owner.
 
 Trace–trace body overlap without endpoint contact unions the two components (the copper is
 physically continuous) but leaves the overlapping trace's endpoints dangling — a stub crossing
-another trace is still a stub. This is intended. A trace's end cap may also contact the trace's
+another trace is still a stub. This is intended. Where both caps of a trace no longer than its
+width reach the same other trace, only the nearer end contacts it: the other cap reaches over the
+joint, and the end is free. A component of a net that holds no pad and no pour, and has no
+dangling end or via (a ring of traces, two vias joined on two layers), is reported once as
+`TRACK_DANGLING`, or as `VIA_DANGLING` if it is nothing but vias: nothing else would name that
+copper. A trace's end cap may also contact the trace's
 **own** body when the copper folds back onto it: for a point `q` on a non-incident segment with
 Euclidean distance `d = |q − p|` and arc length `s(q)` along the polyline from the endpoint, the
 cap self-contacts iff `d ≤ 2·hw + ε` and `s − d > 2·hw`, evaluated at the **farthest** point of

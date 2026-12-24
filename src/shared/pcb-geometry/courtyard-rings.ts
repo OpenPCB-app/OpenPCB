@@ -32,6 +32,7 @@ import {
 import { placementMirrorX, transformPadCenterMm } from "./pad-geometry";
 import { placementPads } from "./pad-geometry";
 import { shapeRingAroundOrigin } from "./pad-outline";
+import { footprintBoxMm } from "./footprint-pads";
 import { rawGraphicsInPreviewFrame } from "./footprint-frame";
 import { rawPointMm, rawPolyPoints } from "./raw-graphics";
 import { nearRing } from "./region-rings";
@@ -646,7 +647,7 @@ export function placementCourtyardRegionsMm(
 }
 
 /**
- * No courtyard on either path: the footprint's own bounds (or, failing that,
+ * No courtyard on either path: the box of its pads and drawings (or, failing that,
  * its pad rings' box) inflated by `fallbackMm` on every side and transformed as
  * a rotated rectangle, on the placement's OWN face only — a back-side part's
  * fallback courtyard is on the bottom, never on both.
@@ -655,10 +656,8 @@ function fallbackRegions(
   placement: PcbPlacedPart,
   fallbackMm: number,
 ): PlacementCourtyardRegions {
-  const preview = placement.footprint?.preview;
   const box =
-    finiteBox(preview?.bounds as LocalBox | null | undefined) ??
-    padBox(placement);
+    footprintBoxMm(placement.footprint?.preview) ?? padBox(placement);
   if (!box) return { top: [], bottom: [], source: null, malformed: false };
   const mirrorX = placementMirrorX(placement);
   const ring = inflatedCorners(box, fallbackMm).map((p) => {

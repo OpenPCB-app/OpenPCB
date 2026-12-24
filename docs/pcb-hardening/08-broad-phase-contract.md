@@ -50,7 +50,7 @@ does not touch.
 
 **L1 — pair enumeration.** For every pair kind the index returns every pair whose true gap (the
 value `pair-gap.ts` computes) is at most the query halo, and the halo is an upper bound of every
-requirement the pair can resolve to (§5), of the fabricator floor and of `SHORT_EPS_MM`. A pair the
+requirement the pair can resolve to (§5), of the fabricator rows and of `SHORT_EPS_MM`. A pair the
 index does not return therefore has a gap above every threshold any tier compares against —
 `clearanceViolated(gap, required)`, `below(gap, fabMin)`, `gap ≤ SHORT_EPS_MM` — and under the
 unchanged bodies (`clearance-judge.ts`) it emits no draft, banks no null-net bridge, and changes no
@@ -209,8 +209,8 @@ checks compare against, so it bounds every value a pair can resolve to; each is 
 
 | Halo | Terms | Bound argument |
 |---|---|---|
-| `maxClearanceBoundMm` (S8) | `SHORT_EPS_MM`, `fabMinClearanceMm(fabricator)`, `resolver.clearanceBound(kind, null, null)` for every pair kind, every class's `clearanceMm` | `clearance(kind, layer, a, b).mm = max(explicit rule value or implicitTier(kind, a, b), floor)`; `implicitTier = max(board[kind], class(a).clearanceMm, class(b).clearanceMm)`; `clearanceBound(kind, null, null) = max(board[kind], maxClearanceRuleMm, floor)`; every class value is in the max — so the halo ≥ every resolved value, the fab tier and the short tier |
-| `maxHoleBoundMm` (S8) | `SHORT_EPS_MM`, `copperToHoleClearanceMm`, the board `holeToHole` minimum, every `holeToHole` rule (enabled or not), both fab hole floors | enumerated term by term |
+| `maxClearanceBoundMm` (S8) | `SHORT_EPS_MM`, `fabPairReachMm(board)` (the fab clearance of either copper weight, the fab distance from a via or plated drill wall: that wall lies inside the copper, so the copper gap is smaller than the distance), `resolver.clearanceBound(kind, null, null)` for every pair kind, every class's `clearanceMm` | `clearance(kind, layer, a, b).mm = max(explicit rule value or implicitTier(kind, a, b), floor)`; `implicitTier = max(board[kind], class(a).clearanceMm, class(b).clearanceMm)`; `clearanceBound(kind, null, null) = max(board[kind], maxClearanceRuleMm, floor)`; every class value is in the max — so the halo ≥ every resolved value, the fab tier and the short tier |
+| `maxHoleBoundMm` (S8) | `SHORT_EPS_MM`, `copperToHoleClearanceMm`, the board `holeToHole` minimum, every `holeToHole` rule (enabled or not), both fab hole floors, `minNpthToCopperMm` | enumerated term by term |
 | `maxEdgeBoundMm` (new) | `copperToBoardEdgeMm`, `holeToBoardEdgeMm`, every `edgeClearance` rule's `minMm` (enabled or not) | `scalar("edgeClearance", …).mm` is a rule value or the board value |
 | `maxCreepageBoundMm` (new) | `ipc2221SpacingMm(max(V ∪ {0}) − min(V ∪ {0}), "B2") + GEOM_EPS_MM`, `V` = every class `voltageV` | the pair value is `u.voltage − v.voltage` with one side possibly 0 V, so the largest difference is max − min over `V ∪ {0}` (not `max|V|`); `ipc2221SpacingMm` is monotone non-decreasing in |ΔV| and B2 ≥ B1 on every band and above 500 V; `strictestSpacing` maxes over `column(layer)` |
 

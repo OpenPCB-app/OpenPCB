@@ -660,7 +660,7 @@ function boardItemsExhaustive(
         // (contract §7) — the former dual-severity HOLE_TO_BOARD_EDGE hid an
         // error and a near-miss warning behind one id.
         code: "HOLE_OFF_BOARD",
-        message: `Hole breaches the board edge (${v.gapMm.toFixed(3)} mm)${v.note}`,
+        message: `Hole cuts the board edge or lies outside the board${v.note}`,
         anchors: [hole.anchor],
         locationMm: hole.center,
         measuredMm: v.gapMm,
@@ -913,7 +913,7 @@ function boardItemsIndexed(
     if (!v.inside) {
       out.push({
         code: "HOLE_OFF_BOARD",
-        message: `Hole breaches the board edge (${v.gapMm.toFixed(3)} mm)${v.note}`,
+        message: `Hole cuts the board edge or lies outside the board${v.note}`,
         anchors: [hole.anchor],
         locationMm: hole.center,
         measuredMm: v.gapMm,
@@ -933,12 +933,34 @@ function boardItemsIndexed(
   for (const draft of exactBudgetNote(state)) out.push(draft);
 }
 
+/** Centres this close are one point (mm). */
+const COINCIDENT_EPS_MM = 1e-3;
+
+/** The same tool path: one drill hit, however often a pin repeats it. */
+function sameDrill(a: DrcHole, b: DrcHole): boolean {
+  if (a.drillMm !== b.drillMm) return false;
+  if (!a.slot || !b.slot) return !a.slot && !b.slot;
+  const far = (p: PcbPointMm, q: PcbPointMm): boolean =>
+    distance(p, q) > COINCIDENT_EPS_MM;
+  const [s, t] = [a.slot, b.slot];
+  return !(far(s.a, t.a) || far(s.b, t.b)) || !(far(s.a, t.b) || far(s.b, t.a));
+}
+
 /**
- * Hole ↔ hole spacing (mechanical; skip holes of the same footprint) plus the
- * fab tier, for one subject set against one other set (07 §3). Coincident
- * drills (centers within ~1 µm) on the SAME net are a via dropped onto a
- * through-hole pad — a legitimate stack, not a spacing breach. `replaces`
- * filters the OTHER (board) side only.
+ * Blind or buried vias stacked end to end: they share one layer at most, so
+ * each is drilled before the other's layers are joined.
+ */
+function stackedVias(a: DrcHole, b: DrcHole): boolean {
+  if (a.kind !== "via" || b.kind !== "via" || !a.copper || !b.copper) return false;
+  const other = b.copper.layers;
+  return a.copper.layers.filter((l) => other.includes(l)).length < 2;
+}
+
+/**
+ * Hole ↔ hole spacing plus the fab tier, for one subject set against one other
+ * set (07 §3). Pads of one footprint skip the board's rule and keep the fab
+ * tier. Coincident drills of ONE net are no spacing breach but one hole drilled
+ * twice (`HOLES_CO_LOCATED`). `replaces` filters the OTHER (board) side only.
  */
 export function holePairs(
   ctx: LegalityContext,
@@ -950,7 +972,6 @@ export function holePairs(
   // A drilled hole passes through the whole stackup, so every valid copper
   // layer is "a layer the item occupies" for a `layer` scope (§4.2).
   const allLayers = [...ctx.validCopperLayers];
-  const COINCIDENT_EPS_MM = 1e-3;
   const fabPreset =
     ctx.fabricator === "custom" ? null : (FAB_PRESETS[ctx.fabricator] ?? null);
   // Hoisted: the key of an item is a per-item fact, not a per-pair one, and the
@@ -984,34 +1005,39 @@ export function holePairs(
     const a = keyI < keyJ ? subjects[i]! : others[j]!;
     const b = keyI < keyJ ? others[j]! : subjects[i]!;
     const centerGap = distance(a.center, b.center);
-    // Two drills under ONE pad number (a multi-shape pin) are one item only
-    // when they are the same physical drill (coincident); two DISTINCT drill
-    // hits of one pin still ship in the Excellon file and must still be
-    // judged for overlap (R1 #2, Astra S7 #3).
-    if (keyI === keyJ && centerGap <= COINCIDENT_EPS_MM) return;
-    const drillsOverlap = centerGap < a.drillMm / 2 + b.drillMm / 2;
-    // Intra-footprint pad SPACING is the footprint's responsibility — but
-    // only when the drills don't physically overlap. Overlapping drills in
-    // one footprint are still a broken drill file (audit B4-3).
     if (
+      centerGap <= COINCIDENT_EPS_MM &&
+      (keyI === keyJ || (a.netId !== null && a.netId === b.netId))
+    ) {
+      // A pin with several copper shapes repeats its ONE drill; two different
+      // drills under one pad number, or two objects, are two tool hits.
+      if ((keyI === keyJ && sameDrill(a, b)) || stackedVias(a, b)) return;
+      out.push({
+        code: "HOLES_CO_LOCATED",
+        message: `Two holes (${a.drillMm.toFixed(3)} mm and ${b.drillMm.toFixed(3)} mm) are drilled at the same point; keep one of them`,
+        anchors: [a.anchor, b.anchor],
+        locationMm: a.center,
+      });
+      return;
+    }
+    const drillsOverlap = centerGap < a.drillMm / 2 + b.drillMm / 2;
+    // The board's spacing rule inside a footprint is the footprint's
+    // responsibility — but only when the drills don't physically overlap.
+    // Overlapping drills in one footprint are still a broken drill file (audit
+    // B4-3), and the fab's own minimum holds whoever drew the holes.
+    const footprintOwned =
       a.anchor.kind === "pad" &&
       b.anchor.kind === "pad" &&
       a.anchor.placementId === b.anchor.placementId &&
-      !drillsOverlap
-    ) {
-      return;
-    }
-    if (
-      centerGap <= COINCIDENT_EPS_MM &&
-      a.netId !== null &&
-      a.netId === b.netId
-    ) {
-      return;
-    }
+      !drillsOverlap;
     // Slot-aware edge gap: a slotted drill uses its centerline (segment)
     // instead of the round center, so overlapping slot ends between distant
     // centers are still caught (Codex review; audit B2-5 follow-through).
     const gap = holeEdgeGap(a, b, centerGap);
+    const spacing =
+      gap < 0
+        ? `Holes overlap by ${(-gap).toFixed(3)} mm`
+        : `Holes are ${gap.toFixed(3)} mm apart`;
     // `net` / `netClass` match if EITHER hole qualifies, `area` needs BOTH
     // (contract §5.1); the scope geometry is the drill, not the copper.
     const holeReq = ctx.resolver.scalarPair(
@@ -1027,13 +1053,13 @@ export function holePairs(
         geometry: holeGeometry(b),
       },
     );
-    if (below(gap, holeReq.mm)) {
+    if (!footprintOwned && below(gap, holeReq.mm)) {
       out.push({
         code: "HOLE_TO_HOLE",
         ...(holeReq.rule?.severity
           ? { ruleSeverity: holeReq.rule.severity }
           : {}),
-        message: `Holes are ${gap.toFixed(3)} mm apart (min ${holeReq.mm.toFixed(3)} mm)${ruleSuffix(holeReq)}`,
+        message: `${spacing} (min ${holeReq.mm.toFixed(3)} mm)${ruleSuffix(holeReq)}`,
         anchors: [a.anchor, b.anchor],
         locationMm: {
           x: (a.center.x + b.center.x) / 2,
@@ -1045,15 +1071,18 @@ export function holePairs(
     } else if (fabPreset) {
       // Fab capability tier (P8): JLCPCB publishes distinct hole-to-hole
       // floors for via-via vs anything involving a component (PTH/NPTH)
-      // drill. Only surfaces when the board rule above did not already fire.
+      // drill. Several holes of ONE pin are its thermal or stitching vias, drawn
+      // as pads. Only surfaces when the board rule above did not already fire.
+      const onePin =
+        keyI === keyJ && a.anchor.kind === "pad" && a.anchor.padNumber !== "";
       const fabReq =
-        a.kind === "via" && b.kind === "via"
+        onePin || (a.kind === "via" && b.kind === "via")
           ? fabPreset.holeToHoleViaMm
           : fabPreset.holeToHolePthMm;
       if (below(gap, fabReq)) {
         out.push({
           code: "FAB_HOLE_TO_HOLE",
-          message: `Holes are ${gap.toFixed(3)} mm apart (${fabPreset.name} min ${fabReq.toFixed(3)} mm)`,
+          message: `${spacing} (${fabPreset.name} min ${fabReq.toFixed(3)} mm)`,
           anchors: [a.anchor, b.anchor],
           locationMm: {
             x: (a.center.x + b.center.x) / 2,

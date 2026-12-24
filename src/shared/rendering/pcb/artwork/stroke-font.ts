@@ -744,6 +744,11 @@ function glyphFor(ch: string): Glyph {
   return TOFU;
 }
 
+/** False for a character that prints as an empty box. */
+export function hasGlyph(ch: string): boolean {
+  return glyphFor(ch) !== TOFU;
+}
+
 /**
  * Vertical anchor, matching `PreviewLabel["anchorY"]`. The shift is defined on
  * the CAP BOX `[0, GLYPH_CAP_HEIGHT]`, never on the ink: `top` hangs the box

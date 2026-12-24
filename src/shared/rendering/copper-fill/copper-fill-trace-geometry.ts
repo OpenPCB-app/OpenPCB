@@ -187,6 +187,12 @@ export function isSameNetAsPour(
   return itemNetId !== null && pourNetId !== null && itemNetId === pourNetId;
 }
 
+export interface ThermalSpoke {
+  poly: ClipperPolygon;
+  /** Unit vector away from the pad. */
+  direction: PcbPointMm;
+}
+
 /**
  * `spokeCount` thermal-relief spoke bars radiating from `centerMm`, each a
  * stadium of half-width `spokeWidthMm/2` reaching out to `outerRadiusMm` (chosen
@@ -201,18 +207,19 @@ export function buildThermalSpokes(
   spokeWidthMm: number,
   spokeCount: number,
   angleDeg: number,
-): ClipperPolygon[] {
+): ThermalSpoke[] {
   if (spokeWidthMm <= 0 || spokeCount <= 0 || outerRadiusMm <= 0) return [];
   const half = spokeWidthMm / 2;
-  const spokes: ClipperPolygon[] = [];
+  const spokes: ThermalSpoke[] = [];
   for (let i = 0; i < spokeCount; i += 1) {
     const a = ((angleDeg + (360 / spokeCount) * i) * Math.PI) / 180;
+    const direction = { x: Math.cos(a), y: Math.sin(a) };
     const tip: PcbPointMm = {
-      x: centerMm.x + Math.cos(a) * outerRadiusMm,
-      y: centerMm.y + Math.sin(a) * outerRadiusMm,
+      x: centerMm.x + direction.x * outerRadiusMm,
+      y: centerMm.y + direction.y * outerRadiusMm,
     };
     const ring = buildTraceSegmentStadium(centerMm, tip, half);
-    if (ring) spokes.push([ring]);
+    if (ring) spokes.push({ poly: [ring], direction });
   }
   return spokes;
 }

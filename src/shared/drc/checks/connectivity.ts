@@ -1,4 +1,4 @@
-import type { RatsnestSegment } from "../../../sdks/designer";
+import type { RatsnestEndpoint, RatsnestSegment } from "../../../sdks/designer";
 import type { PadCopperItem } from "../../pcb-connectivity/copper-items";
 import {
   ratsnestFromConnectivity,
@@ -53,7 +53,7 @@ export function checkConnectivity(ctx: DrcContext): DrcViolationDraft[] {
     const first = segs[0]!;
     out.push({
       code: "UNCONNECTED_NET",
-      message: `Net "${name}" is not fully routed (${segs.length} airwire${segs.length > 1 ? "s" : ""} remaining)`,
+      message: `Net "${name}" is not fully routed (${segs.length} airwire${segs.length > 1 ? "s" : ""} remaining): ${openEnds(ctx, segs)}`,
       anchors: [{ kind: "net", netId }],
       locationMm: {
         x: (first.fromMm.x + first.toMm.x) / 2,
@@ -63,6 +63,22 @@ export function checkConnectivity(ctx: DrcContext): DrcViolationDraft[] {
   }
   unjoinedPinPads(ctx, out);
   return out;
+}
+
+/** A message names this many airwires; the board shows the others. */
+const MAX_NAMED_AIRWIRES = 3;
+
+function openEnds(ctx: DrcContext, segs: readonly RatsnestSegment[]): string {
+  const name = (end: RatsnestEndpoint): string =>
+    end.kind === "pad"
+      ? `${ctx.placementReference(end.placementId)}.${end.padNumber}`
+      : "a free pad";
+  const named = segs
+    .slice(0, MAX_NAMED_AIRWIRES)
+    .map((seg) => `${name(seg.from)} to ${name(seg.to)}`)
+    .join(", ");
+  const more = segs.length - MAX_NAMED_AIRWIRES;
+  return more > 0 ? `${named} and ${more} more` : named;
 }
 
 /** Total order on pad shapes, so the marker does not follow the input order. */

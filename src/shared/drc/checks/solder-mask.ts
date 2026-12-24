@@ -57,7 +57,7 @@ import type {
   DrcViaGeom,
   MaskFaceIndex,
 } from "../drc-context";
-import { FAB_PRESETS } from "../fab-presets";
+import { fabPresetOn, type PcbFabPreset } from "../fab-presets";
 import type { DrcViolationDraft } from "../types";
 import { ringGapToRing, stadiumGapToRing, type FilledGap } from "./filled-gap";
 
@@ -93,6 +93,7 @@ interface CopperCandidate {
   key: string | null;
   /** Same-net item keys the island merges with — the pour's own touch answer. */
   memberKeys?: ReadonlySet<string>;
+  netId: string | null;
   subject: string;
   bounds: RingBounds;
 }
@@ -235,36 +236,25 @@ function pointInIslandMaterial(
 
 export function checkSolderMask(ctx: DrcContext): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];
-  const preset =
-    ctx.fabricator === "custom" ? null : (FAB_PRESETS[ctx.fabricator] ?? null);
   const minBridgeMm = ctx.designRules.solderMask?.minBridgeMm;
 
   for (const face of FACES) {
     const mask = ctx.maskIndex(face);
     if (mask.openings.length === 0) continue;
     const layer = faceLayer(face);
+    const preset = fabPresetOn(layer, ctx.board);
     // The components are built whatever the rules say: `FAB_MASK_TO_COPPER`
     // reads them too, because an opening is entitled to the copper of every
     // opening it MERGED with, not only to its own.
     const damHalo = Math.max(minBridgeMm ?? 0, preset?.maskDamMm ?? 0);
     const components = buildFaceComponents(mask, damHalo);
-    if (damHalo > 0) {
-      judgeComponents(ctx, mask, components, { minBridgeMm, preset, layer }, out);
-    }
-    if (preset?.maskToCopperMm !== undefined) {
-      judgeMaskToCopper(
-        ctx,
-        mask,
-        components,
-        { rowMm: preset.maskToCopperMm, presetName: preset.name, layer },
-        out,
-      );
-    }
+    judgeComponents(ctx, mask, components, { minBridgeMm, preset, layer }, out);
+    judgeMaskToCopper(ctx, mask, components, { preset, layer }, out);
   }
   return out;
 }
 
-type Preset = (typeof FAB_PRESETS)[keyof typeof FAB_PRESETS] | null;
+type Preset = PcbFabPreset | null;
 
 function netLabel(ctx: DrcContext, netId: string | null): string {
   if (netId === null) return "unassigned";
@@ -512,7 +502,6 @@ function judgeMergedComponent(
     witness.hit.at,
     0,
     params,
-    "openings merge — no dam",
     out,
   );
 }
@@ -549,7 +538,6 @@ function judgeComponentPair(
       pair.hit.at,
       gapMm,
       params,
-      `${gapMm.toFixed(4)} mm`,
       out,
     );
     return;
@@ -577,15 +565,29 @@ function pushBridge(
   locationMm: PcbPointMm,
   gapMm: number,
   params: { minBridgeMm: number | undefined; preset: Preset; layer: PcbCopperLayerId },
-  measured: string,
   out: DrcViolationDraft[],
 ): void {
   const { minBridgeMm, preset, layer } = params;
   const nets = `${netLabel(ctx, a.netId)} / ${netLabel(ctx, b.netId)}`;
+  const finding = (required: string) =>
+    gapMm > 0
+      ? `Solder-mask dam between ${nets} is ${gapMm.toFixed(4)} mm < ${required}`
+      : `No solder-mask dam between ${nets}: the openings merge (${required} needed)`;
+  // That there is no dam at all needs no minimum to be judged by.
+  if (minBridgeMm === undefined && !preset && gapMm <= 0) {
+    out.push({
+      code: "MASK_BRIDGE",
+      message: `No solder-mask dam between ${nets}: the openings merge`,
+      anchors,
+      locationMm,
+      layer,
+      measuredMm: gapMm,
+    });
+  }
   if (minBridgeMm !== undefined && below(gapMm, minBridgeMm)) {
     out.push({
       code: "MASK_BRIDGE",
-      message: `Solder-mask dam between ${nets} is ${measured} < ${minBridgeMm.toFixed(4)} mm`,
+      message: finding(`${minBridgeMm.toFixed(4)} mm`),
       anchors,
       locationMm,
       layer,
@@ -596,7 +598,7 @@ function pushBridge(
   if (preset && below(gapMm, preset.maskDamMm)) {
     out.push({
       code: "FAB_MASK_BRIDGE",
-      message: `Solder-mask dam between ${nets} is ${measured} < ${preset.name} min ${preset.maskDamMm.toFixed(4)} mm; reduce solderMaskExpansionMm or accept the fab's dam removal`,
+      message: `${finding(`${preset.name} min ${preset.maskDamMm.toFixed(4)} mm`)}; reduce the solder-mask expansion, or accept that there is no mask between them`,
       anchors,
       locationMm,
       layer,
@@ -614,10 +616,13 @@ function judgeMaskToCopper(
   ctx: DrcContext,
   mask: MaskFaceIndex,
   face: FaceComponents,
-  params: { rowMm: number; presetName: string; layer: PcbCopperLayerId },
+  params: { preset: Preset; layer: PcbCopperLayerId },
   out: DrcViolationDraft[],
 ): void {
-  const { rowMm, presetName, layer } = params;
+  const { preset, layer } = params;
+  // Without a fab row, copper of another net INSIDE the opening is still a
+  // bridge: that needs no number.
+  const rowMm = preset?.maskToCopperMm ?? 0;
   const padByKey = new Map(ctx.pads.map((p) => [p.key, p] as const));
   const viaByKey = new Map(
     ctx.vias.map((v) => [viaItemKey(v.via.id), v] as const),
@@ -643,27 +648,43 @@ function judgeMaskToCopper(
     const component = face.components[face.componentOf[i]!]!;
     const owners = ownersByComponent[face.componentOf[i]!]!;
     const candidates = copperNear(ctx, layer, bounds, rowMm, islands);
+    // An opening is entitled to its OWN copper and to whatever touches it —
+    // the trace entering the pad, the via in the pad. Net equality is NOT the
+    // test (Astra run 1 #10).
+    const own = candidates.filter(
+      (c) =>
+        (c.key !== null && component.ownerKeys.has(c.key)) ||
+        owners.some((o) => touchesOwner(c, o.copper, o.key, layer)),
+    );
     for (const candidate of candidates) {
-      // An opening is entitled to its OWN copper and to whatever touches it —
-      // the trace entering the pad, the via in the pad. Net equality is NOT the
-      // test (Astra run 1 #10).
-      if (candidate.key !== null && component.ownerKeys.has(candidate.key)) {
-        continue;
-      }
-      if (
-        owners.some((o) => touchesOwner(candidate, o.copper, o.key, layer))
-      ) {
-        continue;
-      }
+      if (own.some((o) => o === candidate || goesOn(o, candidate))) continue;
       const hit = copperGapToRing(candidate.geom, ring, bounds, rowMm + GEOM_EPS_MM);
-      if (!below(hit.gapMm, rowMm)) continue;
       const measuredMm = Math.max(hit.gapMm, 0);
+      if (preset?.maskToCopperMm === undefined) {
+        if (
+          hit.gapMm <= 0 &&
+          component.copperNets.size > 0 &&
+          netSetsDiffer(new Set([candidate.netId]), component.copperNets)
+        ) {
+          out.push({
+            code: "MASK_BRIDGE",
+            message: `Solder-mask opening exposes ${candidate.subject} of another net`,
+            anchors: [opening.anchor, candidate.anchor],
+            locationMm: hit.at,
+            layer,
+            measuredMm,
+          });
+        }
+        continue;
+      }
+      if (!below(hit.gapMm, rowMm)) continue;
       out.push({
         code: "FAB_MASK_TO_COPPER",
         message:
-          hit.gapMm <= 0
-            ? `Solder-mask opening exposes ${candidate.subject} that is not its own (${presetName} min ${rowMm.toFixed(3)} mm)`
-            : `Solder-mask opening is ${hit.gapMm.toFixed(3)} mm from ${candidate.subject} < ${presetName} min ${rowMm.toFixed(3)} mm`,
+          (hit.gapMm <= 0
+            ? `Solder-mask opening exposes ${candidate.subject} (${preset.name} min ${rowMm.toFixed(3)} mm away)`
+            : `Solder-mask opening is ${hit.gapMm.toFixed(4)} mm from ${candidate.subject} < ${preset.name} min ${rowMm.toFixed(4)} mm`) +
+          exposureRisk(ctx, opening, candidate),
         anchors: [opening.anchor, candidate.anchor],
         locationMm: hit.at,
         layer,
@@ -672,6 +693,19 @@ function judgeMaskToCopper(
       });
     }
   }
+}
+
+/** What the assembler has to fear: a bridge between two nets, or no short at all. */
+function exposureRisk(
+  ctx: DrcContext,
+  opening: MaskOpening,
+  candidate: CopperCandidate,
+): string {
+  const net = netLabel(ctx, candidate.netId);
+  if (!opening.copper) return `; the bared copper is ${net}`;
+  return netsDiffer(opening.netId, candidate.netId)
+    ? `; solder can bridge ${netLabel(ctx, opening.netId)} and ${net}`
+    : `; both are ${net}, so this is no short, but solder can flow onto the bared copper`;
 }
 
 /**
@@ -748,6 +782,20 @@ function touchesOwner(
 }
 
 /**
+ * `next` starts at the end of the track `own`. A route is several tracks where
+ * its width changes, as behind a neck at a pad (05 §3.1), but it is one strip of
+ * copper, so what enters the pad does not depend on the split.
+ */
+function goesOn(own: CopperCandidate, next: CopperCandidate): boolean {
+  const [a, b] = [own.geom, next.geom];
+  if (a.kind !== "stroke" || b.kind !== "stroke") return false;
+  const ends = ({ pointsMm }: typeof a) => [pointsMm[0]!, pointsMm.at(-1)!];
+  return ends(a).some((p) =>
+    ends(b).some((q) => Math.hypot(p.x - q.x, p.y - q.y) <= CONNECT_EPS_MM),
+  );
+}
+
+/**
  * One island's boundary as INDEXED segments. A board-wide plane is tens of
  * thousands of vertices whose bounds meet every opening on the board, so an
  * un-indexed body would walk the whole plane once per opening — quadratic in
@@ -803,6 +851,7 @@ function layerIslands(
         anchor: { kind: "zone", zoneId: zone.id },
         key: null,
         memberKeys: new Set(island.memberKeys),
+        netId: zone.netId,
         subject: "pour copper",
         bounds: boundsOfPoints(outer),
       });
@@ -866,6 +915,7 @@ function traceCandidate(trace: DrcTrace): CopperCandidate {
     },
     anchor: { kind: "trace", traceId: trace.id },
     key: `trace:${trace.id}`,
+    netId: trace.netId,
     subject: "a trace",
     bounds: trace.bounds,
   };
@@ -880,6 +930,7 @@ function padCandidate(ctx: DrcContext, pad: DrcPad): CopperCandidate {
     geom: { kind: "ring", ring: pad.ring },
     anchor: pad.anchor,
     key: pad.key,
+    netId: pad.netId,
     subject,
     bounds: pad.bounds,
   };
@@ -890,6 +941,7 @@ function viaCandidate(via: DrcViaGeom): CopperCandidate {
     geom: { kind: "disc", center: via.center, radiusMm: via.radiusMm },
     anchor: { kind: "via", viaId: via.via.id },
     key: viaItemKey(via.via.id),
+    netId: via.netId,
     subject: "a via",
     bounds: via.bounds,
   };

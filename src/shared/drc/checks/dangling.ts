@@ -22,6 +22,11 @@ import type { DrcViolationDraft } from "../types";
  *    has zero connected span layers and is reported dangling (it also raises
  *    `VIA_LAYER_SPAN`).
  *
+ * Copper whose ends all rest on each other — a ring of tracks, two vias that
+ * overlap or are joined on two layers — is no stub, yet it dangles as a whole
+ * when it reaches no pad of its net. A piece with a pour is
+ * ISOLATED_COPPER_ISLAND's (contract 04).
+ *
  * The null-net rule is the kernel's and is asymmetric: unassigned copper is in
  * contact with anything it touches, but a named-net end cap or via barrel is in
  * contact only with same-net copper — null-net copper never rescues a named-net
@@ -30,8 +35,13 @@ import type { DrcViolationDraft } from "../types";
 export function checkDangling(ctx: DrcContext): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];
   const conn = ctx.connectivity();
+  /** Components with a pad, and those that another finding names. */
+  const answered = new Set<number | undefined>();
 
   for (const item of ctx.copperItems()) {
+    if (item.kind === "pad" || item.kind === "pour") {
+      answered.add(conn.componentOf.get(item.key));
+    }
     // Traces: either end cap touching nothing ⇒ dangling (one report per
     // trace, the start cap winning when both ends are free).
     if (item.kind === "trace") {
@@ -45,6 +55,7 @@ export function checkDangling(ctx: DrcContext): DrcViolationDraft[] {
             ? item.pointsMm[item.pointsMm.length - 1]
             : undefined;
       if (!end) continue;
+      answered.add(conn.componentOf.get(item.key));
       out.push({
         code: "TRACK_DANGLING",
         message: "Trace has a dangling (unconnected) end",
@@ -65,6 +76,7 @@ export function checkDangling(ctx: DrcContext): DrcViolationDraft[] {
         }
       }
       if (connectedLayers < 2) {
+        answered.add(conn.componentOf.get(item.key));
         out.push({
           code: "VIA_DANGLING",
           message: `Via connects on only ${connectedLayers} layer${connectedLayers === 1 ? "" : "s"} (needs 2)`,
@@ -73,6 +85,23 @@ export function checkDangling(ctx: DrcContext): DrcViolationDraft[] {
         });
       }
     }
+  }
+
+  for (const { id, itemKeys } of conn.components) {
+    if (answered.has(id)) continue;
+    const item = ctx.copperItems().find(({ key }) => key === itemKeys[0]);
+    const via = item?.kind === "via";
+    if (!via && item?.kind !== "trace") continue;
+    const at = via ? item.center : item.pointsMm[0];
+    out.push({
+      code: via ? "VIA_DANGLING" : "TRACK_DANGLING",
+      message: `${via ? "Via" : "Trace"} and the copper it joins reach no pad of their net`,
+      anchors: [
+        via ? { kind: "via", viaId: item.id } : { kind: "trace", traceId: item.id },
+      ],
+      ...(at ? { locationMm: { x: at.x, y: at.y } } : {}),
+      ...(via ? {} : { layer: item.layer }),
+    });
   }
 
   return out;

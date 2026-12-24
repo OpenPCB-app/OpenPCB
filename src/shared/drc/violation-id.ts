@@ -101,6 +101,8 @@ const LOCATION_HASHED_CODES = new Set<DrcRuleCode>([
   "FAB_CLEARANCE",
   "HOLE_TO_HOLE",
   "FAB_HOLE_TO_HOLE",
+  "FAB_HOLE_TO_COPPER",
+  "HOLES_CO_LOCATED",
   // Several hits on the outline / cutout set share the single `boardEdge`
   // anchor, so only the location keeps them apart.
   "OUTLINE_INTERNAL_RADIUS",

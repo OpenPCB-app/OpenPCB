@@ -33,10 +33,13 @@ export interface ChainResult {
   loops: AssembledLoop[];
   /** Chains that never closed (dangling / gapped geometry). */
   openChainCount: number;
+  /** The edges of those chains, as they were given. */
+  openEdges: EdgeSeg[];
   diagnostics: string[];
 }
 
 interface InternalEdge {
+  source: EdgeSeg;
   aRep: number;
   bRep: number;
   arc?: EdgeArc;
@@ -95,7 +98,7 @@ export function chainEdgesToLoops(
       diagnostics.push("dropped a zero-length edge");
       continue; // degenerate; a full circle must arrive pre-split into 2 arcs
     }
-    internal.push({ aRep, bRep, ...(e.arc ? { arc: e.arc } : {}) });
+    internal.push({ source: e, aRep, bRep, ...(e.arc ? { arc: e.arc } : {}) });
   }
 
   // Incidence: rep index → edges touching it.
@@ -132,6 +135,7 @@ export function chainEdgesToLoops(
 
   const loops: AssembledLoop[] = [];
   let openChainCount = 0;
+  const openEdges: EdgeSeg[] = [];
 
   for (let seed = 0; seed < internal.length; seed += 1) {
     if (used[seed]) continue;
@@ -139,6 +143,7 @@ export function chainEdgesToLoops(
     used[seed] = true;
     const first = orient(seed, loopStart);
     const loopEdges: EdgeSeg[] = [first.seg];
+    const sources: EdgeSeg[] = [internal[seed]!.source];
     let current = first.toRep;
 
     while (current !== loopStart) {
@@ -159,15 +164,15 @@ export function chainEdgesToLoops(
       used[pick] = true;
       const step = orient(pick, current);
       loopEdges.push(step.seg);
+      sources.push(internal[pick]!.source);
       current = step.toRep;
     }
 
-    if (current === loopStart) {
-      loops.push({ edges: loopEdges });
-    }
+    if (current === loopStart) loops.push({ edges: loopEdges });
+    else openEdges.push(...sources);
   }
 
-  return { loops, openChainCount, diagnostics };
+  return { loops, openChainCount, openEdges, diagnostics };
 }
 
 /** Signed area (shoelace) of a loop, using edge endpoints (arcs as chords). */

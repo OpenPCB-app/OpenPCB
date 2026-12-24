@@ -116,6 +116,12 @@ export function ipc2221SpacingMm(
   return baseMm + slopeMmPerV * (diffV - 500);
 }
 
+/** I = k·ΔT^b·A^c, with the area A in square mil (§6.3). */
+export const IPC2221_CURRENT = { kOuter: 0.048, kInner: 0.024, b: 0.44, c: 0.725 } as const;
+
+/** Thickness of 1 oz/ft² of copper. */
+export const MIL_PER_OZ = 1.378;
+
 /**
  * IPC-2221 minimum trace width (mm) to carry `currentA` at `tempRiseC` on the
  * given copper weight (§6.3):
@@ -151,9 +157,10 @@ export function requiredTraceWidthMm(
       );
     }
   }
-  const k = isInternal ? 0.024 : 0.048;
-  const areaMil2 = Math.pow(currentA / (k * Math.pow(tempRiseC, 0.44)), 1 / 0.725);
-  const thicknessMil = copperOz * 1.378;
+  const { kOuter, kInner, b, c } = IPC2221_CURRENT;
+  const k = isInternal ? kInner : kOuter;
+  const areaMil2 = Math.pow(currentA / (k * Math.pow(tempRiseC, b)), 1 / c);
+  const thicknessMil = copperOz * MIL_PER_OZ;
   const widthMil = areaMil2 / thicknessMil;
   const widthMm = widthMil * 0.0254; // mil → mm
   if (!Number.isFinite(widthMm)) {

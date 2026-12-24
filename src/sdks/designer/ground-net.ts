@@ -5,7 +5,7 @@
  */
 export const GND_NAMES = /^(GND|GROUND|AGND|DGND|EARTH|VSS|VEE)$/i;
 
-export function isGroundNetName(name: string): boolean {
+function isGroundNetName(name: string): boolean {
   return GND_NAMES.test(name.trim());
 }
 

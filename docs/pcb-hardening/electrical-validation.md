@@ -35,7 +35,7 @@ subscriptions; Open Beta features are identified below. Sources are listed at th
 | Capability | OpenPCB baseline and correction boundary | Professional reference |
 | --- | --- | --- |
 | Schematic ERC | Baseline checks disconnected input-like pins, conflicting output drivers, and connected `no_connect` pin types. Connection existence is not proof of a driver. | KiCad provides configurable pin conflicts, drive checks, hierarchy/bus checks, NC intent, and library consistency. Altium combines connection-matrix and project validation. [K1, A1] |
-| Power and NC intent | Power primitives name nets. Placed pins now support intentional NC and external-source assertions, with inspector controls and distinct schematic markers. Imported KiCad assertions remain unsupported. | KiCad distinguishes `PWR_FLAG`, normal power symbols, NC flags, and unconnected pin types. Power does not automatically propagate through passive parts. [K1] |
+| Power and NC intent | Power primitives name nets. Placed pins now support intentional NC and external-source assertions, with inspector controls and distinct schematic markers. A KiCad import sets them from no-connect markers and power flags. | KiCad distinguishes `PWR_FLAG`, normal power symbols, NC flags, and unconnected pin types. Power does not automatically propagate through passive parts. [K1] |
 | PCB geometry and DFM | Shared connectivity, rounded-pad geometry, copper/edge/hole rules, annular rings, zones, mask, silk and courtyard checks exist. Coverage exceptions remain below. | Both tools cover connectivity and manufacturing constraints; Altium also organizes testpoint and placement constraints. [K2, A2] |
 | Rule reporting | Scoped rules, severity, ignores, waivers, deterministic IDs, worker runs and live subsets exist. A live pass is not a full batch pass. | KiCad offers rule-resolution inspection and exclusion comments. Altium records waiver author, date and reason in reports. [K2, A3] |
 | Voltage and current | `CREEPAGE_DISTANCE` measures same-layer straight-line copper spacing against an IPC-2221B transcription. `TRACE_CURRENT_WIDTH` is an empirical width estimate. | These are narrower than surface creepage, insulation coordination, or thermal/PI simulation. See standards below. |
@@ -77,8 +77,8 @@ the validation section, not in the presence or names of these regressions.
 
 | Defect or omission | Required corrected behavior | Regression source |
 | --- | --- | --- |
-| KiCad `PWR_FLAG` interpreted as a named rail | Identify `power:PWR_FLAG` by library identity, independent of display value; omit the unsupported assertion rather than joining unrelated supplies. Inspect emits `kicad_power_flag_unsupported` at warning severity. | `src/core/backend/tests/kicad-electrical-markers-import.test.ts` |
-| Imported NC intent disappeared silently | Inspect emits `kicad_no_connect_unsupported` and the marker count. Import still omits these markers; this is disclosure of unsupported intent, not NC support. | Same marker-import regression. |
+| KiCad `PWR_FLAG` interpreted as a named rail | Identify `power:PWR_FLAG` by library identity, independent of display value; the pin of its net nearest to it becomes a power source, and no net is joined. A flag on a net without a pin is reported as `erc_flag_skipped`. | `src/core/backend/tests/kicad-electrical-markers-import.test.ts` |
+| Imported NC intent disappeared silently | The marked pin becomes no-connect; a marker on an unnamed wire marks the pins of that wire. Markers on a named net or on nothing are reported as `no_connect_without_pin`. | Same marker-import regression, `src/core/backend/tests/kicad-schematic-nets-import.test.ts` |
 | Connected inputs could lack a driver | Check signal and power drive independently of graphical attachment. A wire, junction, label, or named power primitive does not itself prove a source. Preserve isolated-pin diagnostics without duplicates. | `src/core/backend/tests/erc-hardening.test.ts` |
 | Net naming/attachment evidence was not surfaced in ERC | Preserve conflicting power-rail and ground-label diagnostics through both projection paths; report unattached labels and named ports with precise anchors. | `src/core/backend/tests/erc-net-diagnostics.test.ts`, `erc-hardening.test.ts` |
 | Unsupported symbol metadata could appear checked | Emit `MULTI_UNIT_SYMBOL_UNSUPPORTED` when pins of different units of one placement share a position (a part placed before units were laid out side by side) and `PIN_ELECTRICAL_TYPE_UNKNOWN` for unsupported types. These diagnostics expose unreliable or unassessed connectivity; they do not repair it. | `src/core/backend/tests/erc-hardening.test.ts` |
@@ -96,10 +96,10 @@ These distinctions prevent a deliberate limited contract from being confused wit
 
 | Boundary | Classification and consequence |
 | --- | --- |
-| Imported NC and power-source assertions | Native pin-bound assertions are supported; imported KiCad markers are still warned about and omitted. Assertions on arbitrary wire locations need a faithful mapping before import can preserve them. Named rails remain naming intent, not proof of a source. |
-| Multi-unit symbols | A placed part carries all its units, drawn side by side on the grid (`src/modules/library/backend/symbol-unit-layout.ts`), so no two pins of different units share a position. A unit cannot be placed or moved on its own. Parts placed earlier keep their stored pins; where units overlap there, ERC reports `MULTI_UNIT_SYMBOL_UNSUPPORTED` and the part has to be placed again. KiCad project import keeps the library positions its wires were drawn to. |
-| Hierarchical import | Representation gap with correctness consequences. Sheets are flattened; local/hierarchical scope is not faithfully preserved. Equal labels in separate instances can acquire unintended shared identity. |
-| Same-footprint pad pairs | Deliberate exemption with incomplete coverage. `checks/clearance-judge.ts` uses `shortTierOnly` for exact intra-footprint pairs, bypassing ordinary clearance/fab tiers; inexact pairs have a broader exception. Replace blanket provenance exemptions with explicit supported intent, not silently with a new threshold. |
+| Imported NC and power-source assertions | Assertions belong to pins here. A KiCad no-connect marker on a named net has no pin of its own, so it is reported and left out. Named rails remain naming intent, not proof of a source. |
+| Multi-unit symbols | A placed part carries all its units, drawn side by side on the grid (`src/modules/library/backend/symbol-unit-layout.ts`), so no two pins of different units share a position. A unit cannot be placed or moved on its own. Parts placed earlier keep their stored pins; where units overlap there, ERC reports `MULTI_UNIT_SYMBOL_UNSUPPORTED` and the part has to be placed again. KiCad project import puts each unit where KiCad has it (`placeUnits` in `import/kicad-project/insert-schematic.ts`), and a pin that the units share on the unit where it is wired. |
+| Hierarchical import | Representation gap without consequences for the nets. Every sheet instance is laid out on the one sheet, and labels get names that connect what KiCad connects (see [Nets of an imported KiCad schematic](#nets-of-an-imported-kicad-schematic)). |
+| Same-footprint pad pairs | Deliberate exemption. `checks/clearance-judge.ts` skips the board's clearance rule for pads of one footprint; shorts, the fabricator's minimums and the voltage spacing are checked. Pads stored without an exact shape get the voltage spacing only. |
 | Custom and degenerate pads | Geometry coverage gap. Bounding-shape approximations and skipped/inexact shapes cannot establish exact shorts, clearance, or connectivity. Unsupported geometry requires visible coverage diagnostics before a clean report can be interpreted broadly. |
 | Legacy rule input parsing | New SI writes are validated atomically. Stored malformed or unsupported rule data produces non-overridable diagnostics. Existing explicit-write normalization still replaces malformed known optional values and can drop non-record array entries; preserving unknown fields does not imply preserving every invalid known value. |
 | Persisted SI net IDs | Identity boundary. Derived net IDs can change after edits. Missing-member warnings reveal some stale references; stable pin/pad endpoint bindings and re-resolution are still needed. |
@@ -107,6 +107,40 @@ These distinctions prevent a deliberate limited contract from being confused wit
 | Active-tool/dock focus | Interaction hazard. Leaving an active Route tool can remove its parameter row during a pointer click and shift dock controls before mouseup. The batch smoke waits for client commit completion and exits Route before opening DRC; broader pointer/layout stability remains unresolved. |
 | Electrical estimates | Deliberate bounded model. Undeclared voltages use the reference-potential assumption; effective-net derivation excludes pours and uncertain contacts. Current sharing, finished copper and via/pour ampacity are unassessed. |
 | Stackup, insulation and simulation | Missing analysis foundations. Geometry alone cannot supply material properties, source/load behavior, insulation intent, valid device models, or operating conditions. |
+
+## Nets of an imported KiCad schematic
+
+`import/kicad-project/sheet-nets.ts` works out KiCad's nets before anything is inserted. The rules
+were read off KiCad 7.0.11 with `kicad-cli sch export netlist` on small schematics.
+
+- Wires join at their ends only. An end on the middle of another wire, or a pin there, joins nothing.
+  OpenPCB does join those; `schematic_nets_differ` names the pins when that changes a net.
+- A label joins the wire it lies on, also in its middle. All names on one wire count.
+- On one sheet, equal names are one net, whatever their kind; a sheet pin joins only what it is wired
+  to. Letter case matters.
+- Across sheets, a global label, a power symbol and a hidden power input pin join by name; a
+  hierarchical label joins the sheet pin of its name one sheet up; a local label joins nothing.
+- Up to KiCad 7 a power symbol is named by its pin, from KiCad 8 on by its value.
+- Members of vector buses meet across a sheet pin by position, those of group buses by name.
+- The labels on a bus name its members on that sheet. A bus without one goes by its first sheet pin (an
+  output first, then the alphabet), except for a member that another bus of the sheet has too.
+- A part has the body style (De Morgan) and the pin functions that its symbols chose. OpenPCB's library
+  gets one symbol per choice, because its symbols have one body and one function per pin.
+- A net is named after the strongest kind on it (global, power, local, hierarchical, sheet pin), then
+  the sheet closest to the root (not for global names), then the alphabet.
+
+What is drawn differs in one point: a label in the middle of a wire that leads nowhere else, or only to
+a bus, goes to the open end, where a wire ends here. `checkImportedNets` compares the nets afterwards.
+
+Three times KiCad 7.0.11 does not do what the sheet shows, and OpenPCB does not follow it. With the
+parts on the board, `pcb_pads_mismatch` names the pads.
+
+- Two wires on different sheets that share only their second global name stay apart. OpenPCB joins
+  them, as KiCad itself does on one sheet.
+- A power symbol or global label on a bus member in one subsheet does not reach the same member in
+  another subsheet, though it does from the sheet above. OpenPCB joins all of them.
+- The second name of a wire joins a sheet pin of that name that nothing is wired to; as the only name it
+  does not. OpenPCB leaves the pin alone.
 
 ## Native intent and report contracts
 

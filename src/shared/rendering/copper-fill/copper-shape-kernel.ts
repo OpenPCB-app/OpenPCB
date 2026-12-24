@@ -63,7 +63,7 @@ export const EROSION_MARGIN_MM = 1e-3;
 /**
  * Round-join chord budget for every offset in this kernel (§5.2): ≈50 chords
  * per full turn at r ≈ 0.05 mm, chord sag ≤ 1e-4 mm. Deliberately NOT the
- * pour's `ARC_TOLERANCE_MM` (0.005), which would make the join a 7-gon.
+ * pour's `ARC_TOLERANCE_MM` (0.002), which would make the join an 11-gon.
  */
 export const SHAPE_ARC_TOLERANCE_MM = 1e-4;
 /** Bisection step `δ` on the erosion radius (§5.3); the neck is exact to `2δ`. */
@@ -1487,14 +1487,11 @@ function groupContains(group: CopperGroup, point: PcbPointMm): boolean {
 
 /** Ray-cast containment in an island: inside the outer, outside every hole. */
 export function islandContains(island: CopperIsland, point: PcbPointMm): boolean {
-  const rings = island.paths.map(ringOf);
-  const outer = rings[0];
+  // On the paths themselves: a zone has thousands of vertices, and the search
+  // for a neck asks this once per probe.
+  const [outer, ...holes] = island.paths;
   if (!outer || outer.length < 3) return false;
-  if (!pointInRing(point, outer)) return false;
-  for (let i = 1; i < rings.length; i += 1) {
-    if (pointInRing(point, rings[i]!)) return false;
-  }
-  return true;
+  return pointInRing(point, outer) && !holes.some((h) => pointInRing(point, h));
 }
 
 function pointInRing(point: PcbPointMm, ring: readonly PcbPointMm[]): boolean {

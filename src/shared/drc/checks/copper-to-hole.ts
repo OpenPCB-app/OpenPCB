@@ -2,9 +2,11 @@ import type {
   DrcAnchor,
   PcbCopperLayerId,
 } from "../../../sdks/designer";
+import { FAB_PRESETS } from "../fab-presets";
 import { copperToHoleClearanceMm } from "../rule-resolver";
 import type { RingBounds } from "../../pcb-geometry/pad-outline";
 import {
+  below,
   clearanceViolated,
   GEOM_EPS_MM,
 } from "../../pcb-geometry/tolerance";
@@ -71,7 +73,8 @@ function copperSubjects(copper: ItemSet): CopperSubject[] {
 }
 
 /**
- * `COPPER_TO_HOLE` for one copper set against one hole set — the shared body
+ * `COPPER_TO_HOLE`, or `FAB_HOLE_TO_COPPER` when only the fabricator asks for
+ * more, for one copper set against one hole set — the shared body
  * batch and the live gate both run (07 §3). `replaces` filters the BOARD side
  * (a replaced via takes its barrel with it); the copper set is the caller's
  * chosen subject set and is never filtered by it.
@@ -84,6 +87,9 @@ export function copperToHolePairs(
 ): void {
   const out = opts.out;
   const required = copperToHoleClearanceMm(ctx.designRules);
+  const preset =
+    ctx.fabricator === "custom" ? null : (FAB_PRESETS[ctx.fabricator] ?? null);
+  const fabRequired = preset?.minNpthToCopperMm ?? 0;
   const subjects = copperSubjects(copper);
   if (subjects.length === 0) return;
   // The grid indexes the CONTEXT's holes; any other `holes` falls back to the
@@ -108,9 +114,11 @@ export function copperToHolePairs(
     // The same threshold grace `farApart` carries (Astra R2 #2): `aabbGap` is a
     // different float computation from `copperHoleGap`, so it must not be the
     // stricter of the two at an exact-boundary pair.
-    if (aabbGap(s.bounds, holeBounds(hole)) > required + GEOM_EPS_MM) return;
+    const reach = Math.max(required, fabRequired) + GEOM_EPS_MM;
+    if (aabbGap(s.bounds, holeBounds(hole)) > reach) return;
     const { gap } = copperHoleGap(s.item, hole);
-    if (!clearanceViolated(gap, required)) return;
+    const ruleBroken = clearanceViolated(gap, required);
+    if (!ruleBroken && !below(gap, fabRequired)) return;
     // Canonical anchor orientation (contract 06 §7): the smaller anchor key
     // leads. This was the one pair check without it — two coincident drilled
     // free pads are each other's copper AND hole, their two drafts hash to one
@@ -118,14 +126,26 @@ export function copperToHolePairs(
     // `anchors` followed draft order, which the S9 mode switch reverses (R1 #1).
     const anchors: [DrcAnchor, DrcAnchor] =
       s.key < holeKey ? [s.anchor, hole.anchor] : [hole.anchor, s.anchor];
+    const where =
+      gap < 0
+        ? `runs ${(-gap).toFixed(3)} mm into`
+        : `is ${gap.toFixed(3)} mm from`;
     out.push({
-      code: "COPPER_TO_HOLE",
-      message: `${s.subject} is ${gap.toFixed(3)} mm from a non-plated hole (min ${required.toFixed(3)} mm)`,
+      ...(ruleBroken
+        ? {
+            code: "COPPER_TO_HOLE",
+            message: `${s.subject} ${where} a non-plated hole (min ${required.toFixed(3)} mm)`,
+            requiredMm: required,
+          }
+        : {
+            code: "FAB_HOLE_TO_COPPER",
+            message: `${s.subject} ${where} a non-plated hole (${preset!.name} min ${fabRequired.toFixed(3)} mm)`,
+            requiredMm: fabRequired,
+          }),
       anchors,
       locationMm: hole.center,
       ...(s.layer ? { layer: s.layer } : {}),
       measuredMm: gap,
-      requiredMm: required,
     });
   };
 
@@ -168,8 +188,9 @@ export function copperToHolePairs(
  * exactly what `copperToBoardEdgeMm` describes, and an absent
  * `clearance.copperToHoleMm` therefore changes nothing in either.
  *
- * A plated drill needs no pair of its own — its barrel is copper, and that
- * copper is already judged by `checks/clearance.ts`.
+ * A plated drill needs no design rule of its own — its barrel is copper, and
+ * that copper is judged by `checks/clearance.ts`, which also applies the fab's
+ * drill-wall row to it.
  */
 export function checkCopperToHole(ctx: DrcContext): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];

@@ -9,7 +9,6 @@ import type { PcbCopperLayerId, PcbPointMm } from "../../sdks/designer";
 import {
   pointInPolygon,
   pointToRingEdgeDistance,
-  ringToRingEdgeDistance,
 } from "../pcb-geometry/pcb-clearance-geometry";
 import {
   pointToPolylineDistance,
@@ -22,6 +21,7 @@ import {
   roundedTouch,
 } from "../pcb-geometry/rounded-shape";
 import type { RingBounds } from "../pcb-geometry/pad-outline";
+import { indexRings, type IndexedRings } from "../pcb-geometry/region-index";
 import { CONNECT_EPS_MM } from "../pcb-geometry/tolerance";
 import type {
   CopperItem,
@@ -106,6 +106,27 @@ export function pointToIslandDistance(
     if (d < best) best = d;
   }
   return best;
+}
+
+const indexedIslands = new WeakMap<object, IndexedRings>();
+
+/**
+ * A plane is asked for every via, end cap and other zone of its net, so its
+ * index is kept as long as its rings are.
+ */
+function indexedIsland(rings: PourCopperItem["rings"]): IndexedRings {
+  let island = indexedIslands.get(rings);
+  if (!island) indexedIslands.set(rings, (island = indexRings(rings)));
+  return island;
+}
+
+/** `pointToIslandDistance(p, rings) <= reachMm`, read from the edges near the point only. */
+function reachesIsland(
+  p: PcbPointMm,
+  rings: PourCopperItem["rings"],
+  reachMm: number,
+): boolean {
+  return indexedIsland(rings).reaches(p, p, reachMm);
 }
 
 /**
@@ -268,18 +289,13 @@ function pourTouch(
   eps: number,
 ): boolean {
   if (a.pourIndex === b.pourIndex) return false;
-  for (const p of a.rings[0] ?? []) {
-    if (pointToIslandDistance(p, b.rings) === 0) return true;
-  }
-  for (const p of b.rings[0] ?? []) {
-    if (pointToIslandDistance(p, a.rings) === 0) return true;
-  }
-  for (const ringA of a.rings) {
-    for (const ringB of b.rings) {
-      if (ringToRingEdgeDistance(ringA, ringB) <= eps) return true;
-    }
-  }
-  return false;
+  // Where no edges meet, one point of `b` tells whether all of it lies in `a`.
+  const start = b.rings[0]?.[0];
+  if (start && indexedIsland(a.rings).contains(start)) return true;
+  const other = indexedIsland(b.rings);
+  return a.rings.some((ring) =>
+    ring.some((p, i) => other.reaches(p, ring[(i + 1) % ring.length]!, eps)),
+  );
 }
 
 /**
@@ -320,7 +336,7 @@ export function endCapTouches(
         hw + other.radiusMm + eps
       );
     case "pour":
-      return pointToIslandDistance(p, other.rings) <= hw + eps;
+      return reachesIsland(p, other.rings, hw + eps);
   }
 }
 
@@ -359,6 +375,6 @@ export function viaTouchesOnLayer(
         via.radiusMm + other.radiusMm + eps
       );
     case "pour":
-      return pointToIslandDistance(via.center, other.rings) <= via.radiusMm + eps;
+      return reachesIsland(via.center, other.rings, via.radiusMm + eps);
   }
 }

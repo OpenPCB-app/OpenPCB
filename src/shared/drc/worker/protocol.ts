@@ -9,6 +9,12 @@
  * (§3).
  */
 import type { DesignerPcbProjection, DrcReport } from "../../../sdks/designer";
+import type {
+  AutorouteProgress,
+  AutorouteRequest,
+  AutorouteResult,
+} from "../../pcb-routing/autoroute/types";
+import type { CopperFillResult } from "../../rendering/copper-fill/copper-fill-geometry";
 import type { DrcStage } from "../types";
 
 /**
@@ -25,8 +31,8 @@ export const PROGRESS_MIN_MS = 50;
  */
 export const CANCEL_GRACE_MS = 250;
 
-/** Start a run. The only message the client sends. */
-export interface DrcWorkerRunRequest {
+/** Start a run. */
+export interface DrcWorkerRequest {
   type: "run";
   runId: string;
   projection: DesignerPcbProjection;
@@ -40,7 +46,16 @@ export interface DrcWorkerRunRequest {
   cancel: SharedArrayBuffer;
 }
 
-export type DrcWorkerRequest = DrcWorkerRunRequest;
+/**
+ * Fill copper zones. A key holds the whole input of one fill
+ * (`missingFillKey`), so the answer cannot belong to another board. The worker
+ * keeps it too: a check of the same board then finds its zones filled.
+ */
+export interface DrcWorkerFillRequest {
+  type: "fill";
+  runId: string;
+  keys: string[];
+}
 
 /** Posted once, after the worker's own imports finish. */
 export interface DrcWorkerReadyMessage {
@@ -64,6 +79,13 @@ export interface DrcWorkerDoneMessage {
   report: DrcReport;
 }
 
+export interface DrcWorkerFilledMessage {
+  type: "done";
+  runId: string;
+  /** In the order of the keys. */
+  fills: CopperFillResult[];
+}
+
 export interface DrcWorkerCancelledMessage {
   type: "cancelled";
   runId: string;
@@ -80,5 +102,40 @@ export type DrcWorkerResponse =
   | DrcWorkerReadyMessage
   | DrcWorkerProgressMessage
   | DrcWorkerDoneMessage
+  | DrcWorkerFilledMessage
+  | DrcWorkerCancelledMessage
+  | DrcWorkerErrorMessage;
+
+/**
+ * The autorouter runs from the same entry file, on a thread of its own
+ * (contract 16 §6). A cancelled run stops searching, then still has to prove
+ * the copper it keeps. It has this long from one progress message to the next.
+ */
+export const AUTOROUTE_CANCEL_GRACE_MS = 30_000;
+
+export interface AutorouteWorkerRequest {
+  type: "autoroute";
+  runId: string;
+  projection: DesignerPcbProjection;
+  request: AutorouteRequest;
+  cancel: SharedArrayBuffer;
+}
+
+export interface AutorouteWorkerProgressMessage {
+  type: "progress";
+  runId: string;
+  progress: AutorouteProgress;
+}
+
+export interface AutorouteWorkerDoneMessage {
+  type: "done";
+  runId: string;
+  result: AutorouteResult;
+}
+
+export type AutorouteWorkerResponse =
+  | DrcWorkerReadyMessage
+  | AutorouteWorkerProgressMessage
+  | AutorouteWorkerDoneMessage
   | DrcWorkerCancelledMessage
   | DrcWorkerErrorMessage;

@@ -16,7 +16,11 @@ and the "scheduled, not sanctioned" private connectivity answers in the designer
 
 Out of scope, with owners: impedance, propagation delay, crosstalk, real stack-up (per-layer
 dielectric and copper, inner-layer elevations) — S15b (contract 15 §3, §4); tune meander generation, bundle lanes,
-diff-pair routing — S17; ERC; the cloud snapshot (strips `diffPairGapMm`; `diffPairs` /
+diff-pair routing — S17 (the MCP tools `pcb_route_pair` and `pcb_tune_length` lay copper with
+`src/shared/pcb-routing/{pair-route,length-tuning}.ts` and take the lengths, spans and target gap of
+this contract as their measure; what they lay along a pair or as a bend is no shorter than the track
+is wide, which the path model would drop, except the 45° step off two pads that stand closer than
+that); ERC; the cloud snapshot (strips `diffPairGapMm`; `diffPairs` /
 `lengthMatchGroups` enter only the content digest); the live gate — every code here is batch-only
 (`DRC_STAGES`, never `LIVE_CODES`), recorded as a boundary.
 
@@ -196,8 +200,12 @@ it after rev 2 had dropped the maximum-gap verdict):
   `tight` as the closed set `{g ≤ t − tol − eps}` under the `below()` regime — identical in measure,
   differing only at exact equality (R1 #7). A table with `t − tol > G` is rejected by the rule
   model as `DRC_RULE_INVALID` (its tight band lies outside the coupling window; R1 #8).
-- **`DIFF_PAIR_GAP`** fires iff `offBand_P > 0` or `offBand_N > 0`, where `offBand_M =
-  measure(tight_M ∪ wide_M)` on that member's own arc length. `measuredMm` = `max(offBand_P,
+- **`DIFF_PAIR_GAP`** is measured iff `offBand_P > 0` or `offBand_N > 0`, where `offBand_M =
+  measure(tight_M ∪ wide_M)` on that member's own arc length. Copper at the wrong gap is not coupled
+  as asked for, so it spends the length the pair may run apart (KiCad 9 judges it so): with
+  `offBand_M + uncoupled_M ≤ maxUncoupledMm` on every member that has off-band copper, a pair that
+  states `maxUncoupledMm` gets no finding, and one that lives on the 15 mm default gets a warning
+  (`offBandAllowance`). Above it the finding is the error of the severity table. `measuredMm` = `max(offBand_P,
   offBand_N)` — the same off-band stretch seen from both members is reported ONCE (the message
   states both figures; the worse member carries the marker, ties → the smaller net id). Exact from
   interval endpoints; no lower-envelope maximum is needed (critique #2); the message states the minimum copper gap
@@ -232,8 +240,9 @@ it after rev 2 had dropped the maximum-gap verdict):
 
 ## 5. Identity (D5)
 
-`src/shared/drc/diff-pair-resolver.ts` owns ONE suffix table: `_P/_N`, `_+/_-`, trailing `+/-`
-(bare `P/N` removed — it paired `VIP` / `VIN`; Decision 4). Matching is case-insensitive on the
+`src/shared/drc/diff-pair-resolver.ts` owns ONE suffix table: `_DP/_DN` (USB, MIPI), `_P/_N`,
+`_+/_-`, trailing `+/-` (bare `P/N` removed — it paired `VIP` / `VIN`; Decision 4). `V+` / `V-`,
+`VCC+` / `VCC-` and the like are supplies, no pair. Matching is case-insensitive on the
 suffix; partner-NAME generation is case-preserving (`lvds0_p → lvds0_n`). Explicit
 `board.diffPairs` rows win; two explicit rows over the same unordered net set with DIFFERENT
 parameters are a `DRC_RULE_INVALID` row (Astra #14); an inferred pair whose base name has more
@@ -294,7 +303,7 @@ determinism is a claim about input ORDER, not about record decomposition (stated
 |---|---|---|---|
 | `NET_LENGTH_OUT_OF_RANGE` | constraint / warning | net + lengthGroup | path length (mm) |
 | `NET_LENGTH_UNDEFINED` (new) | constraint / warning | net + lengthGroup or diffPair | — (message carries the reason) |
-| `DIFF_PAIR_GAP` | signal-integrity / error | diffPair (canonical) | max over members of the off-tolerance coupled length (mm) |
+| `DIFF_PAIR_GAP` | signal-integrity / error; warning within the default 15 mm (§4.2) | diffPair (canonical) | max over members of the off-tolerance coupled length (mm) |
 | `DIFF_PAIR_SKEW` | signal-integrity / warning | diffPair | \|L_P − L_N\| (mm) |
 | `DIFF_PAIR_UNCOUPLED_LENGTH` | signal-integrity / warning | diffPair + net (the worse member) | uncoupled length (mm) |
 Messages name the two terminals, the via count, `branchLengthMm` when non-zero, and the reason
@@ -329,7 +338,10 @@ looped `lg2`) and re-baselined 87 → 85 with attribution, the other nine byte-i
 - Contract 06 §5's regime table lists SI / length under "bare `<` / `>`"; §4.2 here uses `below()`
   at `DRC_EPS_MM`. 06 §5 is amended when this contract goes binding (WP6).
 - A near-parallel merge locates its junction within the contact band: ≤ `b·(1 − cos θ)` length
-  uncertainty; overlapping copper is reported by `TRACE_OVERLAP`, not modelled as a conductor.
+  uncertainty; overlapping copper is reported by `TRACE_OVERLAP`, not modelled as a conductor. A
+  reader that needs every piece of copper once (the voltage drop in `pcb_calculate`) builds its graph
+  from `uncoveredTraces` (`pcb-connectivity/uncovered-traces.ts`), which leaves the copper as it is and
+  takes out what lies wholly inside another trace.
 - Two identical trace records are a `loop` (Astra #8: a conservative verdict on a data defect,
   co-reported by `TRACE_OVERLAP`).
 - Inner-layer via traversal and every non-through via → `undefined (via)` until S15b supplies

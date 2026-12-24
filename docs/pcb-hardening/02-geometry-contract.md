@@ -277,7 +277,7 @@ minimum-web / connected-material checks that outline validity does not make (`fi
 | `courtyard.ts` `pushCircle` | S12: `ellipseChordRing` at the S2 count, circumscribed under `superset` (the 16-gon is gone) | closed |
 | `computeOutlineBboxMm` | boxes the inscribed ring (≤ 0.01 mm under-report at a bulge); feeds only the cached width/height | documented |
 | `pcb-trace-geometry.ts` path validators (`simplifyCollinearPath`, `validate45Path`) | exact comparisons, no epsilon | S16 |
-| KiCad `tessellateArcChords` (16), DXF `pushEllipse`, SVG `arcToSvgPath` | import / preview fidelity | out of program |
+| KiCad `tessellateArcChords` (≥ 16 per 90°, chord deviation ≤ 0.01 mm), DXF `pushEllipse`, SVG `arcToSvgPath` | import / preview fidelity | out of program |
 
 `outline-manufacturability.ts` loses its private `pointSegDistance` / `segSegDistance` in favour of
 the shared kernels (a superset on validated rings).

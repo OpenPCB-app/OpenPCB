@@ -14,9 +14,14 @@
  * `drcEngineVersion`), so an upgrade invalidates old evidence even when a bump
  * is forgotten; in dev builds this constant is what counts.
  */
-export const DRC_ENGINE_VERSION = 2;
+export const DRC_ENGINE_VERSION = 4;
 
 /** The ONE spelling of the stamp: `${DRC_ENGINE_VERSION}+${appVersion}`. */
 export function drcEngineVersion(appVersion: string): string {
   return `${DRC_ENGINE_VERSION}+${appVersion}`;
+}
+
+/** The stamp of the running app. */
+export function currentDrcEngineVersion(): string {
+  return drcEngineVersion(process.env.OPENPCB_APP_VERSION ?? "dev");
 }
