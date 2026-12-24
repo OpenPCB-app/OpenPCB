@@ -39,14 +39,16 @@ describe("parseKicadProject", () => {
             clearance: 0.2,
             track_width: 0.25,
             diff_pair_gap: 0.15,
+            diff_pair_width: 0.12,
             uvia_diameter: 0.3,
           },
         ],
       },
     });
     const result = parseKicadProject(source);
+    expect(result.netClasses[0].diffPairGapMm).toBe(0.15);
     expect(result.netClasses[0].unknownRules).toEqual({
-      diff_pair_gap: 0.15,
+      diff_pair_width: 0.12,
       uvia_diameter: 0.3,
     });
     expect(

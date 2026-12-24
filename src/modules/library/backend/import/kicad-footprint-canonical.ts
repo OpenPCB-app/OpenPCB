@@ -39,6 +39,11 @@ import {
 import type { FootprintPasteAperture } from "../../../../shared/rendering/pcb/artwork/pad-openings";
 import { rawPolyPoints } from "../../../../shared/pcb-geometry/raw-graphics";
 import {
+  readLayerNames,
+  removesUnusedLayers,
+  tessellateArcChords,
+} from "../infrastructure/parsers/kicad/kicad-pcb-common";
+import {
   installedKicadTransformVersion,
   KICAD_INTAKE_TRANSFORM_VERSION,
 } from "./frame-qualification";
@@ -77,10 +82,15 @@ export interface CanonicalFootprintModel extends FootprintRenderModel {
 interface PadSource {
   slot?: { width: number; height: number };
   chamfered: boolean;
+  clearance: boolean;
   maskMargin: boolean;
   pasteMargin: boolean;
-  /** Custom copper outside the anchor, or a tapered trapezoid. */
-  extraCopper: boolean;
+  /** It says itself how copper areas join it. */
+  zoneConnection: boolean;
+  /** It has no ring on a layer where nothing joins it. */
+  removesUnusedLayers: boolean;
+  /** Custom primitives outside the anchor, or a tapered trapezoid. */
+  leavesAnchor: boolean;
   anchorCircle: boolean;
 }
 
@@ -105,47 +115,126 @@ function point(node: Node | null): Pt | null {
   return x === null || y === null ? null : { x, y };
 }
 
+function nonZero(node: Node, tag: string): boolean {
+  return (numeric(child(node, tag)?.[1]) ?? 0) !== 0;
+}
+
+/** Distances KiCad keeps on a pad, or on the footprint for all its pads. */
+function ownDistances(node: Node) {
+  return {
+    clearance: nonZero(node, "clearance"),
+    maskMargin: nonZero(node, "solder_mask_margin"),
+    pasteMargin:
+      nonZero(node, "solder_paste_margin") ||
+      nonZero(node, "solder_paste_margin_ratio") ||
+      nonZero(node, "solder_paste_ratio"),
+    // `(zone_connect 0)` means no connection at all, so zero counts here.
+    zoneConnection: ZONE_CONNECTION_TAGS.some((tag) => child(node, tag) !== null),
+  };
+}
+
+const ZONE_CONNECTION_TAGS = [
+  "zone_connect",
+  "thermal_width",
+  "thermal_bridge_width",
+  "thermal_bridge_angle",
+  "thermal_gap",
+];
+
 const COPPER_EPS_MM = 1e-6;
 
-/** True when a custom primitive reaches outside the anchor's bounding box. */
-function primitivesLeaveAnchor(primitives: Node, w: number, h: number): boolean {
-  const outside = (p: Pt | null, pad: number): boolean =>
-    p === null ||
-    Math.abs(p.x) + pad > w / 2 + COPPER_EPS_MM ||
-    Math.abs(p.y) + pad > h / 2 + COPPER_EPS_MM;
-  for (const item of primitives) {
-    if (!Array.isArray(item)) continue;
-    const half = (numeric(child(item, "width")?.[1]) ?? 0) / 2;
-    switch (item[0]) {
-      case "gr_poly":
-        for (const xy of child(item, "pts") ?? [])
-          if (Array.isArray(xy) && outside(point(xy), half)) return true;
-        break;
-      case "gr_circle": {
-        const c = point(child(item, "center"));
-        const e = point(child(item, "end"));
-        const r = c && e ? Math.hypot(e.x - c.x, e.y - c.y) : Infinity;
-        if (outside(c, half + r)) return true;
-        break;
-      }
-      case "gr_line":
-      case "gr_rect":
-        if (
-          outside(point(child(item, "start")), half) ||
-          outside(point(child(item, "end")), half)
-        )
-          return true;
-        break;
-      // An arc or a curve can bulge past its defining points: not provable here.
-      case "gr_arc":
-      case "gr_curve":
-      case "gr_bbox":
-        return true;
-      default:
-        break;
+/**
+ * True when `p`, grown by `radius`, stays in a custom pad's anchor. The anchor is
+ * convex, so a shape is inside when the points that span it are.
+ */
+type InAnchor = (p: Pt, radius: number) => boolean;
+
+function anchorTest(w: number, h: number, circle: boolean): InAnchor {
+  return circle
+    ? (p, radius) => Math.hypot(p.x, p.y) + radius <= w / 2 + COPPER_EPS_MM
+    : (p, radius) =>
+        Math.abs(p.x) + radius <= w / 2 + COPPER_EPS_MM &&
+        Math.abs(p.y) + radius <= h / 2 + COPPER_EPS_MM;
+}
+
+/** Points along a three-point arc, close enough that no copper hides between them. */
+function arcPoints(node: Node): (Pt | null)[] {
+  const [start, mid, end] = ["start", "mid", "end"].map((tag) =>
+    point(child(node, tag)),
+  );
+  if (!start || !mid || !end) return [null];
+  const mm = (p: Pt) => ({ xMm: p.x, yMm: p.y });
+  return [
+    mid,
+    ...tessellateArcChords(mm(start), mm(mid), mm(end), 64).map((p) => ({
+      x: p.xMm,
+      y: p.yMm,
+    })),
+  ];
+}
+
+/** A Bézier lies in the hull of its control points; split it until that decides. */
+function curveInAnchor(
+  [a, b, c, d]: readonly [Pt, Pt, Pt, Pt],
+  half: number,
+  inside: InAnchor,
+  depth = 0,
+): boolean {
+  if (!inside(a, half) || !inside(d, half)) return false;
+  if (inside(b, half) && inside(c, half)) return true;
+  if (depth === 12) return false;
+  const middle = (p: Pt, q: Pt): Pt => ({ x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 });
+  const [ab, bc, cd] = [middle(a, b), middle(b, c), middle(c, d)];
+  const [abc, bcd] = [middle(ab, bc), middle(bc, cd)];
+  const m = middle(abc, bcd);
+  return (
+    curveInAnchor([a, ab, abc, m], half, inside, depth + 1) &&
+    curveInAnchor([m, bcd, cd, d], half, inside, depth + 1)
+  );
+}
+
+/** False when a primitive reaches outside, or cannot be read. */
+function primitiveInAnchor(item: Node, inside: InAnchor): boolean {
+  const width = child(item, "width") ?? child(child(item, "stroke") ?? [], "width");
+  const half = (numeric(width?.[1]) ?? 0) / 2;
+  const at = (tag: string): Pt | null => point(child(item, tag));
+  const all = (points: readonly (Pt | null)[]): boolean =>
+    points.every((p) => p !== null && inside(p, half));
+  switch (item[0]) {
+    case "gr_poly":
+      return (child(item, "pts") ?? [[]])
+        .filter((entry): entry is Node => Array.isArray(entry))
+        .every((entry) =>
+          all(entry[0] === "arc" ? arcPoints(entry) : [point(entry)]),
+        );
+    case "gr_circle": {
+      const c = at("center");
+      const e = at("end");
+      return !!c && !!e && inside(c, half + Math.hypot(e.x - c.x, e.y - c.y));
     }
+    case "gr_line":
+      return all([at("start"), at("end")]);
+    case "gr_rect": {
+      const a = at("start");
+      const b = at("end");
+      return !!a && !!b && all([a, b, { x: a.x, y: b.y }, { x: b.x, y: a.y }]);
+    }
+    case "gr_arc":
+      return all(arcPoints(item));
+    case "gr_curve": {
+      const [a, b, c, d] = (child(item, "pts") ?? [])
+        .filter((entry): entry is Node => Array.isArray(entry))
+        .map(point);
+      return !!a && !!b && !!c && !!d && curveInAnchor([a, b, c, d], half, inside);
+    }
+    // KiCad's box for the pad number and its thermal spoke template: not copper
+    // (`SetIsProxyItem`, pcb_io_kicad_sexpr_parser.cpp).
+    case "gr_bbox":
+    case "gr_vector":
+      return true;
+    default:
+      return false;
   }
-  return false;
 }
 
 function readPadSource(node: Node): PadSource {
@@ -154,49 +243,103 @@ function readPadSource(node: Node): PadSource {
   const w = numeric(size?.[1]) ?? 0;
   const h = numeric(size?.[2]) ?? w;
   const slotW = drill?.[1] === "oval" ? numeric(drill[2]) : null;
-  const primitives = child(node, "primitives");
+  const anchorCircle = child(child(node, "options") ?? [], "anchor")?.[1] === "circle";
+  const inside = anchorTest(w, h, anchorCircle);
   const taper = child(node, "rect_delta");
-  const nonZero = (tag: string): boolean =>
-    (numeric(child(node, tag)?.[1]) ?? 0) !== 0;
   return {
     ...(slotW !== null
       ? { slot: { width: slotW, height: numeric(drill![3]) ?? slotW } }
       : {}),
+    ...ownDistances(node),
+    removesUnusedLayers: removesUnusedLayers(node),
     chamfered:
-      nonZero("chamfer_ratio") && (child(node, "chamfer")?.length ?? 0) > 1,
-    maskMargin: nonZero("solder_mask_margin"),
-    pasteMargin:
-      nonZero("solder_paste_margin") || nonZero("solder_paste_margin_ratio"),
-    extraCopper:
+      nonZero(node, "chamfer_ratio") && (child(node, "chamfer")?.length ?? 0) > 1,
+    leavesAnchor:
       (node[3] === "custom" &&
-        primitives !== null &&
-        primitivesLeaveAnchor(primitives, w, h)) ||
+        (child(node, "primitives") ?? []).some(
+          (item) => Array.isArray(item) && !primitiveInAnchor(item, inside),
+        )) ||
       (node[3] === "trapezoid" &&
         ((numeric(taper?.[1]) ?? 0) !== 0 || (numeric(taper?.[2]) ?? 0) !== 0)),
-    anchorCircle: child(child(node, "options") ?? [], "anchor")?.[1] === "circle",
+    anchorCircle,
   };
 }
 
 const NO_PAD_SOURCE: PadSource = {
   chamfered: false,
+  clearance: false,
   maskMargin: false,
   pasteMargin: false,
-  extraCopper: false,
+  zoneConnection: false,
+  removesUnusedLayers: false,
+  leavesAnchor: false,
   anchorCircle: false,
 };
 
-/** One entry per `(pad …)` node in file order, or null when they do not line up. */
-function readPadSources(raw: ParsedKicadFootprint): PadSource[] | null {
+interface FootprintSource {
+  /** One entry per `(pad …)` node, in file order. */
+  pads: PadSource[];
+  /** The layers of drawings and areas that are copper of their own. */
+  copperDrawings: string[];
+  /** The layers of visible texts on copper. */
+  copperTexts: string[];
+  /** The layers of drawings and visible texts that open the mask or the stencil. */
+  openingDrawings: string[];
+  /** It has a rule area: an antenna's keep-out, for one. */
+  keepout: boolean;
+  /** The layers of curves and text boxes, which the parser does not read. */
+  unreadDrawings: string[];
+}
+
+function isHidden(node: Node): boolean {
+  const hide = child(node, "hide");
+  return node.includes("hide") || (hide !== null && hide[1] !== "no");
+}
+
+/** What the pinned parser drops, or null when the text and the pads do not line up. */
+function readFootprintSource(raw: ParsedKicadFootprint): FootprintSource | null {
+  let tree: SExpr;
   try {
-    const tree = parseSexpr(raw.rawSource);
-    if (!Array.isArray(tree)) return null;
-    const nodes = tree.filter(
-      (n): n is Node => Array.isArray(n) && n[0] === "pad",
-    );
-    return nodes.length === raw.pads.length ? nodes.map(readPadSource) : null;
+    tree = parseSexpr(raw.rawSource);
   } catch {
     return null;
   }
+  if (!Array.isArray(tree)) return null;
+  const nodes = tree.filter((n): n is Node => Array.isArray(n));
+  const common = ownDistances(tree);
+  const pads = nodes
+    .filter((n) => n[0] === "pad")
+    .map(readPadSource)
+    .map((pad) => ({
+      ...pad,
+      clearance: pad.clearance || common.clearance,
+      maskMargin: pad.maskMargin || common.maskMargin,
+      pasteMargin: pad.pasteMargin || common.pasteMargin,
+      zoneConnection: pad.zoneConnection || common.zoneConnection,
+    }));
+  if (pads.length !== raw.pads.length) return null;
+  const copperDrawings: string[] = [];
+  const copperTexts: string[] = [];
+  const openingDrawings: string[] = [];
+  const unreadDrawings: string[] = [];
+  let keepout = false;
+  for (const node of nodes) {
+    const tag = String(node[0]);
+    const text = tag === "property" || tag.startsWith("fp_text");
+    if (!text && !tag.startsWith("fp_") && tag !== "zone") continue;
+    if (text && isHidden(node)) continue;
+    if (!text && child(node, "keepout") !== null) {
+      keepout = true;
+      continue;
+    }
+    const layers = readLayerNames(node);
+    const copper = layers.filter((l) => l.endsWith(".Cu"));
+    (text ? copperTexts : copperDrawings).push(...copper);
+    openingDrawings.push(...layers.filter((l) => /\.(Mask|Paste)$/.test(l)));
+    if ((tag === "fp_curve" || tag === "fp_text_box") && copper.length === 0)
+      unreadDrawings.push(...layers);
+  }
+  return { pads, copperDrawings, copperTexts, openingDrawings, keepout, unreadDrawings };
 }
 
 /** `raw` with slotted drills restored. Coordinates and pad order are untouched. */
@@ -382,7 +525,18 @@ function canonicalArtwork(raw: ParsedKicadFootprint): {
   const graphics: PreviewGraphic[] = [];
   const labels: PreviewLabel[] = [];
   const warnings: PreviewWarning[] = [];
-  for (const source of raw.graphics) {
+  for (const drawing of raw.graphics) {
+    // The package skips the curved edges of a polygon.
+    const source =
+      drawing.type === "poly"
+        ? {
+            ...drawing,
+            data: {
+              ...drawing.data,
+              pts: rawPolyPoints(drawing.data).map((p) => ["xy", p.x, p.y]),
+            },
+          }
+        : drawing;
     const single = buildFootprintPreviewFromParsed({
       ...raw,
       pads: [],
@@ -417,15 +571,23 @@ function padName(pad: KicadRawPad, index: number): string {
   return pad.number.trim() || `#${index + 1}`;
 }
 
+/** `message` once with all the names, or nothing when there are none. */
+function nameList(
+  names: readonly string[],
+  message: (list: string) => string,
+): string[] {
+  if (names.length === 0) return [];
+  const shown = names.slice(0, 8).join(", ");
+  const rest = names.length > 8 ? ` and ${names.length - 8} more` : "";
+  return [message(`${shown}${rest}`)];
+}
+
 function listWarning(
   code: string,
   names: readonly string[],
   message: (list: string) => string,
 ): PreviewWarning[] {
-  if (names.length === 0) return [];
-  const shown = names.slice(0, 8).join(", ");
-  const rest = names.length > 8 ? ` and ${names.length - 8} more` : "";
-  return [{ code, message: message(`${shown}${rest}`) }];
+  return nameList(names, message).map((text) => ({ code, message: text }));
 }
 
 function kicadIntakeFrame(): FootprintFrameProvenance {
@@ -448,37 +610,63 @@ export interface CanonicalKicadFootprint {
 export function canonicalKicadFootprint(
   parsed: ParsedKicadFootprint,
 ): CanonicalKicadFootprint {
-  const sources = readPadSources(parsed);
+  const source = readFootprintSource(parsed);
+  const sources = source?.pads ?? null;
   const raw = withDrillSlots(parsed, sources);
   const pads: CanonicalFootprintPad[] = [];
   const pasteApertures: FootprintPasteAperture[] = [];
   const named = {
     noHole: [] as string[],
-    extraCopper: [] as string[],
+    lostCopper: [] as string[],
+    stencilShape: [] as string[],
     chamfer: [] as string[],
+    clearance: [] as string[],
     maskMargin: [] as string[],
     pasteMargin: [] as string[],
+    zoneConnection: [] as string[],
+    unusedLayers: [] as string[],
     maskOnly: [] as string[],
+    wideOpening: [] as string[],
+    holePaste: [] as string[],
     circle: [] as string[],
   };
+  // Stored footprints are converted in spite of the blocker, so the loss of
+  // copper stays on record: the manufacturing export refuses on this code.
+  const degraded: PreviewWarning[] = [];
   raw.pads.forEach((pad, index) => {
-    const source = sources?.[index] ?? NO_PAD_SOURCE;
+    const padSource = sources?.[index] ?? NO_PAD_SOURCE;
     const name = padName(pad, index);
     const through = pad.type === "thru_hole" || pad.type === "np_thru_hole";
     if (through && !(pad.drillDiameter !== undefined && pad.drillDiameter > 0))
       named.noHole.push(name);
-    if (source.extraCopper) named.extraCopper.push(name);
-    if (source.chamfered) named.chamfer.push(name);
-    if (source.maskMargin) named.maskMargin.push(name);
-    if (source.pasteMargin) named.pasteMargin.push(name);
+    if (padSource.leavesAnchor) {
+      const isCopper = pad.layers.some((l) => l.endsWith(".Cu"));
+      (isCopper ? named.lostCopper : named.stencilShape).push(name);
+      if (isCopper) {
+        degraded.push({
+          code: "footprint_pad_shape_degraded",
+          message: `Pad ${name} shape '${pad.shape}' rendered as ${padShape(pad, padSource)}`,
+        });
+      }
+    }
+    if (padSource.chamfered) named.chamfer.push(name);
+    if (padSource.clearance) named.clearance.push(name);
+    if (padSource.maskMargin) named.maskMargin.push(name);
+    if (padSource.pasteMargin) named.pasteMargin.push(name);
+    if (padSource.zoneConnection) named.zoneConnection.push(name);
+    if (padSource.removesUnusedLayers) named.unusedLayers.push(name);
     if (pad.shape === "circle" && pad.size.height !== pad.size.width)
       named.circle.push(name);
-    const converted = canonicalPad(pad, index, source);
+    const reaches = (kind: string) => pad.layers.some((l) => l.endsWith(`.${kind}`));
+    if (through && reaches("Paste")) named.holePaste.push(name);
+    const converted = canonicalPad(pad, index, padSource);
     if (converted) {
       pads.push(converted);
+      if (!reaches("Cu") && reaches("Mask") && converted.widthMm < pad.size.width)
+        named.wideOpening.push(name);
       return;
     }
-    const paste = pasteAperturesOf(pad, source);
+    const paste = pasteAperturesOf(pad, padSource);
     if (paste.length > 0) pasteApertures.push(...paste);
     else named.maskOnly.push(name);
   });
@@ -492,10 +680,16 @@ export function canonicalKicadFootprint(
     warnings: [
       ...raw.warnings,
       ...artwork.warnings,
+      ...degraded,
       ...listWarning(
         "footprint_pad_chamfer_unsupported",
         named.chamfer,
         (l) => `Chamfered corners are imported as rounded corners (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_pad_clearance_unsupported",
+        named.clearance,
+        (l) => `The pad's own clearance is not imported (pad ${l})`,
       ),
       ...listWarning(
         "footprint_pad_mask_margin_unsupported",
@@ -508,10 +702,58 @@ export function canonicalKicadFootprint(
         (l) => `The pad's own solder paste margin is not imported (pad ${l})`,
       ),
       ...listWarning(
+        "footprint_pad_zone_connection_unsupported",
+        named.zoneConnection,
+        (l) => `The pad's own way to join a copper area (solid, thermal or none) is not imported (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_pad_unused_layers_kept",
+        named.unusedLayers,
+        (l) => `KiCad leaves out this pad's copper ring on layers where nothing joins it; here every layer has it (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_drawing_unsupported",
+        [...new Set(source?.unreadDrawings)],
+        (l) => `Curves and text boxes are not imported (${l})`,
+      ),
+      ...listWarning(
         "footprint_mask_opening_unsupported",
         named.maskOnly,
         (l) => `A mask opening without copper is not imported (pad ${l})`,
       ),
+      ...listWarning(
+        "footprint_hole_mask_opening_unsupported",
+        named.wideOpening,
+        (l) => `The mask opens only over the hole, not around it as in KiCad (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_hole_paste_unsupported",
+        named.holePaste,
+        (l) => `Solder paste over a hole is not imported (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_opening_drawing_unsupported",
+        [...new Set(source?.openingDrawings)],
+        (l) => `Openings drawn in the solder mask or the stencil are not imported; a pad that has no other opening stays covered (${l})`,
+      ),
+      ...listWarning(
+        "footprint_stencil_shape_simplified",
+        named.stencilShape,
+        (l) => `A custom stencil opening is imported as a plain shape (pad ${l})`,
+      ),
+      ...listWarning(
+        "footprint_copper_text_unsupported",
+        [...new Set(source?.copperTexts)],
+        (l) => `Text on a copper layer is not imported (${l})`,
+      ),
+      ...(source?.keepout
+        ? [
+            {
+              code: "footprint_keepout_unsupported",
+              message: "The footprint's own keep-out area is not imported, draw it on the board",
+            },
+          ]
+        : []),
       ...listWarning(
         "footprint_pad_circle_size_normalized",
         named.circle,
@@ -528,9 +770,13 @@ export function canonicalKicadFootprint(
     },
     raw,
     blockers: [
-      ...listWarning("", named.noHole, (l) => `pad ${l} is a through-hole pad without a drill size`),
-      ...listWarning("", named.extraCopper, (l) => `pad ${l} has a custom copper shape`),
-    ].map((w) => w.message),
+      ...(source === null && raw.pads.length > 0
+        ? ["the details of its pads can't be read"]
+        : []),
+      ...nameList(named.noHole, (l) => `pad ${l} is a through-hole pad without a drill size, so its hole would be missing`),
+      ...nameList(named.lostCopper, (l) => `pad ${l} has a custom copper shape, and the part outside its basic shape would be lost`),
+      ...nameList([...new Set(source?.copperDrawings)], (l) => `it has drawings on a copper layer (${l}), and that copper would be lost`),
+    ],
   };
 }
 
@@ -556,8 +802,11 @@ export function canonicalizeImportBundle(
   bundle: ParsedImportBundle,
 ): ParsedImportBundle & { footprintBlockers: Record<string, string[]> } {
   const footprintBlockers: Record<string, string[]> = {};
-  if (installedKicadTransformVersion() !== null)
+  if (installedKicadTransformVersion() !== null) {
+    for (const [id, parsed] of Object.entries(bundle.raw.footprintById))
+      footprintBlockers[id] = canonicalKicadFootprint(parsed).blockers;
     return { ...bundle, footprintBlockers };
+  }
   const footprintById: Record<string, ParsedKicadFootprint> = {};
   const footprintByName: Record<string, ParsedKicadFootprint> = {};
   const replaced = new Map<string, PreviewWarning[]>();

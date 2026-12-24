@@ -21,7 +21,7 @@ import { ImportValidationError } from "./import-validation-error";
 import { flattenDerivedSymbols } from "./kicad-derived-symbols";
 import { canonicalizeImportBundle } from "./kicad-footprint-canonical";
 import type { InspectKicadRequest, InspectKicadResponse } from "./types";
-import { validateSymbolPins } from "./validate-symbol";
+import { type SymbolPinRules, validateSymbolPins } from "./validate-symbol";
 
 export { ImportValidationError };
 
@@ -95,10 +95,11 @@ export function parseImportBundle(
 export function validateImportedSymbol(
   bundle: ParsedImportBundle,
   symbol: NormalizedImportedSymbol,
+  options?: SymbolPinRules,
 ): void {
   const blocker = bundle.symbolBlockers[symbol.id];
   if (blocker) throw new ImportValidationError(blocker);
-  validateSymbolPins(symbol.name, symbol.pins);
+  validateSymbolPins(symbol.name, symbol.pins, options);
 }
 
 export function buildInspectResponse(

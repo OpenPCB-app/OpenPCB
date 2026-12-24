@@ -72,6 +72,8 @@ export function readInstancePaths(
       path: getStringValue(path, 1) ?? "",
       reference: getStringValue(findNode(path, "reference") ?? [], 1),
       unit: getNumberValue(findNode(path, "unit") ?? [], 1),
+      value: getStringValue(findNode(path, "value") ?? [], 1),
+      footprint: getStringValue(findNode(path, "footprint") ?? [], 1),
       page: getStringValue(findNode(path, "page") ?? [], 1),
     }))
     .filter((row) => row.path !== "");

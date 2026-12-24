@@ -7,7 +7,7 @@
 
 import { rejectKicadFootprints } from "./unqualified-import";
 import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
-import { buildSymbolRenderModel } from "../../../../shared/rendering/symbol-preview-builder";
+import { drawnSymbolModel } from "../../../../shared/rendering/drawn-symbol-model";
 import type {
   FootprintRenderSource,
   SymbolRenderSource,
@@ -30,6 +30,7 @@ import {
 } from "./validate-pads";
 import { buildIdentityPinMapJson } from "./pinmap";
 import { buildAuthoredFootprintRecord, hashString } from "./footprint-record";
+import { findReusableFootprint } from "./reusable-footprint";
 import {
   PLACEHOLDER_FOOTPRINT_NAME,
   ensurePlaceholderFootprint,
@@ -46,13 +47,29 @@ export interface CommitDrawnRequest {
     source: SymbolRenderSource;
     referencePrefix: string;
   };
-  footprintMode: "import" | "generated" | "drawn" | "none";
+  footprintMode: "import" | "generated" | "drawn" | "existing" | "none";
   // For import mode
   footprintFiles?: { fileName: string; content: string }[];
   footprintSelection?: { footprintId: string };
   generatedFootprint?: GeneratedFootprintInput;
   drawnFootprint?: FootprintPayload;
-  component: { name: string; description: string; tags?: string[] };
+  /** Existing mode: a footprint of the library, which the new component shares. */
+  existingFootprintId?: string;
+  component: {
+    name: string;
+    description: string;
+    tags?: string[];
+    manufacturer?: string;
+    manufacturerPartNumber?: string;
+    datasheetUrl?: string;
+  };
+}
+
+export interface CommitDrawnOptions {
+  /** Id for the component, so that a caller can recognise its own retry. */
+  componentId?: string;
+  /** Do every check, store nothing. */
+  dryRun?: boolean;
 }
 
 function requireNonEmpty(value: string, field: string): string {
@@ -72,6 +89,7 @@ function dedupeTags(values: readonly string[]): string[] {
 export function commitDrawnImport(
   ctx: CoreBackendModuleContext,
   input: CommitDrawnRequest,
+  options: CommitDrawnOptions = {},
 ): CommitKicadResponse {
   if (input.footprintMode === "import") {
     rejectKicadFootprints("kicad_mod", [
@@ -98,15 +116,13 @@ export function commitDrawnImport(
   const symbolSource = input.drawnSymbol.source;
   validateSymbolPins(symbolSource.name, symbolSource.pins ?? []);
 
-  const symbolModel = buildSymbolRenderModel(symbolSource, {
-    preserveOrigin: true,
-  });
+  const symbolModel = drawnSymbolModel(symbolSource);
   const symbolHash = hashString(JSON.stringify(symbolSource));
   const now = new Date().toISOString();
 
   const symbolId = crypto.randomUUID();
   let footprintId: string = crypto.randomUUID();
-  const componentId = crypto.randomUUID();
+  const componentId = options.componentId ?? crypto.randomUUID();
 
   const symbolDataJson = JSON.stringify({
     provenance: {
@@ -139,6 +155,7 @@ export function commitDrawnImport(
 
   // Resolve footprint
   let footprintDataJson: string | null = null;
+  let existingFootprintId: string | null = null;
   let footprintName: string;
   let tags: string[];
   let pinMapJson: string | null = null;
@@ -202,6 +219,13 @@ export function commitDrawnImport(
       normalized: selectedFp,
       raw: rawFp,
     });
+  } else if (input.footprintMode === "existing") {
+    const existing = findReusableFootprint(ctx, input.existingFootprintId ?? "");
+    validateSymbolPinsCoverFootprintPads(symbolSource, existing.preview);
+    pinMapJson = buildIdentityPinMapJson(symbolSource, existing.preview);
+    existingFootprintId = existing.id;
+    footprintName = existing.name;
+    tags = dedupeTags([...userTags, "drawn-symbol"]);
   } else {
     // No footprint — link the shared placeholder row (created in the tx below).
     footprintName = PLACEHOLDER_FOOTPRINT_NAME;
@@ -212,6 +236,9 @@ export function commitDrawnImport(
       "virtual",
     ]);
   }
+
+  const response = { componentId, componentName, reused: false };
+  if (options.dryRun) return response;
 
   const db = getDb(ctx);
 
@@ -229,7 +256,9 @@ export function commitDrawnImport(
       })
       .run();
 
-    if (footprintDataJson === null) {
+    if (existingFootprintId !== null) {
+      footprintId = existingFootprintId;
+    } else if (footprintDataJson === null) {
       footprintId = ensurePlaceholderFootprint(ctx, now, txDb);
     } else {
       txDb
@@ -258,6 +287,10 @@ export function commitDrawnImport(
         tagsJson: JSON.stringify(tags),
         createdAt: now,
         sourceId: "user.local",
+        manufacturer: input.component.manufacturer?.trim() || null,
+        manufacturerPartNumber:
+          input.component.manufacturerPartNumber?.trim() || null,
+        datasheetUrl: input.component.datasheetUrl?.trim() || null,
       })
       .run();
 
@@ -274,9 +307,5 @@ export function commitDrawnImport(
       .run();
   });
 
-  return {
-    componentId,
-    componentName,
-    reused: false,
-  };
+  return response;
 }

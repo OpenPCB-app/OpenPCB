@@ -1,30 +1,57 @@
-import type { LibrarySymbolPlacementSnapshot } from "../../../sdks/library";
+import type {
+  LibrarySymbolPlacementSnapshot,
+  LibraryUnitPlacement,
+  LibraryUnitPositions,
+} from "../../../sdks/library";
 import type { SymbolRenderModel } from "../../../shared/rendering";
 import { buildSymbolPreviewFromParsed } from "./import/build-preview-models";
 
 type ParsedSymbol = Parameters<typeof buildSymbolPreviewFromParsed>[0];
 type ParsedSymbolPin = ParsedSymbol["pins"][number];
 type SnapshotPin = LibrarySymbolPlacementSnapshot["pins"][number];
+type SymbolLabel = SymbolRenderModel["labels"][number];
+type Point = { readonly x: number; readonly y: number };
 
 /** Units move in steps of the KiCad pin pitch, so every pin stays on grid. */
 const UNIT_STEP_MM = 2.54;
 /** Free space between two units: room for labels and for wires between them. */
 const UNIT_GAP_MM = 7.62;
 
-function translateGraphic(
+/** The box of two moved corners, which a quarter turn swaps. */
+function moveBox(
+  move: (point: Point) => Point,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+) {
+  const [a, b] = [move({ x: minX, y: minY }), move({ x: maxX, y: maxY })];
+  return {
+    minX: Math.min(a.x, b.x),
+    minY: Math.min(a.y, b.y),
+    maxX: Math.max(a.x, b.x),
+    maxY: Math.max(a.y, b.y),
+  };
+}
+
+function moveGraphic(
   graphic: SymbolRenderModel["graphics"][number],
-  dx: number,
-  dy: number,
+  move: (point: Point) => Point,
 ): SymbolRenderModel["graphics"][number] {
-  const move = (point: { x: number; y: number }) => ({
-    x: point.x + dx,
-    y: point.y + dy,
-  });
   switch (graphic.kind) {
     case "line":
       return { ...graphic, a: move(graphic.a), b: move(graphic.b) };
-    case "rect":
-      return { ...graphic, x: graphic.x + dx, y: graphic.y + dy };
+    case "rect": {
+      const { x, y, width, height } = graphic;
+      const box = moveBox(move, x, y, x + width, y + height);
+      return {
+        ...graphic,
+        x: box.minX,
+        y: box.minY,
+        width: box.maxX - box.minX,
+        height: box.maxY - box.minY,
+      };
+    }
     case "circle":
       return { ...graphic, center: move(graphic.center) };
     case "arc3":
@@ -55,28 +82,74 @@ export function translateSymbolModel(
   dx: number,
   dy: number,
 ): SymbolRenderModel {
+  return moveSymbolModel(model, {
+    positionMm: { x: dx, y: dy },
+    rotationDeg: 0,
+    mirrored: false,
+  });
+}
+
+type Pose = Omit<LibraryUnitPlacement, "unit">;
+
+/** Mirrored first, then turned, then moved: how a placed part is drawn. */
+function movePoint(point: Point, pose: Pose): Point {
+  const x = pose.mirrored ? -point.x : point.x;
+  const { y } = point;
+  const [turnedX, turnedY] = (
+    { 0: [x, y], 90: [-y, x], 180: [-x, -y], 270: [y, -x] } as const
+  )[pose.rotationDeg];
+  return { x: turnedX + pose.positionMm.x, y: turnedY + pose.positionMm.y };
+}
+
+function moveSymbolModel(
+  model: SymbolRenderModel,
+  pose: Pose,
+): SymbolRenderModel {
+  const move = (point: Point) => movePoint(point, pose);
+  const { bounds } = model;
   return {
     ...model,
-    graphics: model.graphics.map((graphic) =>
-      translateGraphic(graphic, dx, dy),
-    ),
+    graphics: model.graphics.map((graphic) => moveGraphic(graphic, move)),
     pins: model.pins.map((pin) => ({
       ...pin,
-      anchor: { x: pin.anchor.x + dx, y: pin.anchor.y + dy },
-      bodyEnd: { x: pin.bodyEnd.x + dx, y: pin.bodyEnd.y + dy },
+      anchor: move(pin.anchor),
+      bodyEnd: move(pin.bodyEnd),
+      rotationDeg: moveAngle(pin.rotationDeg, pose),
     })),
-    labels: model.labels.map((label) => ({
-      ...label,
-      at: { x: label.at.x + dx, y: label.at.y + dy },
-    })),
-    bounds: model.bounds
-      ? {
-          minX: model.bounds.minX + dx,
-          minY: model.bounds.minY + dy,
-          maxX: model.bounds.maxX + dx,
-          maxY: model.bounds.maxY + dy,
-        }
-      : null,
+    labels: model.labels.map((label) => moveLabel(label, pose)),
+    bounds:
+      bounds &&
+      moveBox(move, bounds.minX, bounds.minY, bounds.maxX, bounds.maxY),
+  };
+}
+
+function moveAngle(deg: number, { mirrored, rotationDeg }: Pose): number {
+  return ((mirrored ? 180 - deg : deg) + rotationDeg + 360) % 360;
+}
+
+const OTHER_SIDE = {
+  left: "right",
+  center: "center",
+  right: "left",
+  top: "bottom",
+  middle: "middle",
+  bottom: "top",
+  "top-baseline": "bottom-baseline",
+  "bottom-baseline": "top-baseline",
+} as const;
+
+/** The letters stay readable, so a text that would stand on its head is anchored on its other side. */
+function moveLabel(label: SymbolLabel, pose: Pose): SymbolLabel {
+  const deg = moveAngle(label.rotationDeg, pose);
+  const turned = deg >= 180;
+  return {
+    ...label,
+    at: movePoint(label.at, pose),
+    rotationDeg: turned ? deg - 180 : deg,
+    anchorX: turned ? OTHER_SIDE[label.anchorX] : label.anchorX,
+    // A mirrored text has its top on the other side of its reading direction.
+    anchorY:
+      turned !== pose.mirrored ? OTHER_SIDE[label.anchorY] : label.anchorY,
   };
 }
 
@@ -175,7 +248,7 @@ function drawUnit(
 }
 
 /**
- * Lay the units of a multi-unit symbol out side by side.
+ * Lay the units of a multi-unit symbol out side by side, or at given positions.
  *
  * Every unit is drawn around the same origin in a library symbol, because KiCad
  * places units one by one. Placed as one part their pins would coincide, and
@@ -184,11 +257,14 @@ function drawUnit(
  * centred on the origin so the part still turns and mirrors about its middle.
  *
  * `align` corrects a drawing whose origin differs from that of the pins.
+ *
+ * With `positions` the units go where an imported schematic has them.
  */
 export function layOutSymbolUnits(
   symbol: LibrarySymbolPlacementSnapshot,
   raw: unknown,
   align: (model: SymbolRenderModel) => SymbolRenderModel,
+  positions: LibraryUnitPositions = "side-by-side",
 ): LibrarySymbolPlacementSnapshot {
   const units = [
     ...new Set(symbol.pins.map((pin) => pin.unit).filter((unit) => unit > 0)),
@@ -197,8 +273,18 @@ export function layOutSymbolUnits(
   if (units.length < 2 || !parsed) return symbol;
 
   // Pins shared by all units exist once, with the first unit.
-  const unitOf = (pin: { unit: number }) =>
-    pin.unit > 0 ? pin.unit : units[0]!;
+  const first = positions === "side-by-side" ? units[0]! : positions[0]!.unit;
+  const unitOf = (pin: { unit: number }) => (pin.unit > 0 ? pin.unit : first);
+  if (positions !== "side-by-side") {
+    return joinUnits(
+      symbol,
+      positions.map((pose) => ({
+        pose,
+        model: align(drawUnit(parsed, pose.unit, (pin) => unitOf(pin) === pose.unit)),
+      })),
+      unitOf,
+    );
+  }
   const steps = (mm: number, round: (value: number) => number) =>
     round(mm / UNIT_STEP_MM) * UNIT_STEP_MM;
 
@@ -215,27 +301,43 @@ export function layOutSymbolUnits(
     return { unit, model, dx };
   });
   const centre = steps(right / 2, Math.round);
-  const dxByUnit = new Map(
-    placed.map(({ unit, dx }) => [unit, dx - centre] as const),
+  return joinUnits(
+    symbol,
+    placed.map(({ unit, model, dx }) => ({
+      pose: {
+        unit,
+        positionMm: { x: dx - centre, y: 0 },
+        rotationDeg: 0,
+        mirrored: false,
+      },
+      model,
+    })),
+    unitOf,
   );
-  const models = placed.map(({ unit, model }) =>
-    translateSymbolModel(model, dxByUnit.get(unit)!, 0),
-  );
+}
+
+/** One symbol from the drawings of its units, each moved to its place. */
+function joinUnits(
+  symbol: LibrarySymbolPlacementSnapshot,
+  units: ReadonlyArray<{ pose: LibraryUnitPlacement; model: SymbolRenderModel }>,
+  unitOf: (pin: { unit: number }) => number,
+): LibrarySymbolPlacementSnapshot {
+  const poseByUnit = new Map(units.map(({ pose }) => [pose.unit, pose]));
+  const models = units.map(({ pose, model }) => moveSymbolModel(model, pose));
   const bounds = models.flatMap((model) =>
     model.bounds ? [model.bounds] : [],
   );
 
   return {
     ...symbol,
-    pins: symbol.pins.map(
-      (pin): SnapshotPin => ({
-        ...pin,
-        localPositionMm: {
-          x: pin.localPositionMm.x + dxByUnit.get(unitOf(pin))!,
-          y: pin.localPositionMm.y,
-        },
-      }),
-    ),
+    pins: symbol.pins.flatMap((pin): SnapshotPin[] => {
+      const unit = unitOf(pin);
+      const pose = poseByUnit.get(unit);
+      if (!pose) return [];
+      return [
+        { ...pin, unit, localPositionMm: movePoint(pin.localPositionMm, pose) },
+      ];
+    }),
     preview: {
       ...symbol.preview,
       graphics: models.flatMap((model) => model.graphics),

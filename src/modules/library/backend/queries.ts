@@ -17,7 +17,7 @@ import type {
   LibraryFootprintModelDescriptor,
   LibraryFootprintPlacementSnapshot,
   LibraryAddComponentFootprintInput,
-  LibraryDefaultFootprintRef,
+  LibraryFootprintRef,
   LibraryListTagsOptions,
   LibraryMountType,
   LibraryPreviewWarning,
@@ -29,6 +29,7 @@ import type {
   LibrarySymbolPlacementSnapshot,
   LibrarySymbolDetail,
   LibraryTagStat,
+  LibraryPlacementOptions,
   LibraryUnitPositions,
   LibraryUpdateComponentInput,
 } from "../../../sdks/library";
@@ -61,6 +62,9 @@ import {
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { parseSexpr, type SExpr } from "@openpcb/kicad-parsers";
 import { PLACEHOLDER_FOOTPRINT_ID } from "./builtins/placeholder-footprint";
+import { assertDatasheetUrl, createComponent } from "./import/create-component";
+import { editComponent } from "./import/edit-component";
+import { searchFootprints } from "./import/reusable-footprint";
 import { buildAuthoredFootprintRecord } from "./import/footprint-record";
 import {
   resolveGeneratedFootprint,
@@ -356,11 +360,12 @@ function parseSymbolPlacementSnapshot(
     pins,
     preview: alignPreviewToPinSnapshot(previewRaw, pins),
   };
-  return unitPositions === "library"
-    ? snapshot
-    : layOutSymbolUnits(snapshot, data.raw, (model) =>
-        alignPreviewToPinSnapshot(model, pins),
-      );
+  return layOutSymbolUnits(
+    snapshot,
+    data.raw,
+    (model) => alignPreviewToPinSnapshot(model, pins),
+    unitPositions,
+  );
 }
 
 /**
@@ -997,24 +1002,6 @@ async function loadComponentFootprintVariants(
   return variants;
 }
 
-async function loadDefaultFootprintPinMap(
-  ctx: CoreBackendModuleContext,
-  componentRow: ComponentRow,
-): Promise<LibraryPinMapEntry[] | null> {
-  const db = getDb(ctx);
-  const row = await db
-    .select({ pinMapJson: componentFootprints.pinMapJson })
-    .from(componentFootprints)
-    .where(
-      and(
-        eq(componentFootprints.componentId, componentRow.id),
-        eq(componentFootprints.footprintId, componentRow.footprintId),
-      ),
-    )
-    .get();
-  return parsePinMapJson(row?.pinMapJson ?? null);
-}
-
 // Component symbolId/footprintId store canonical IDs from the package.
 export async function getComponentDetail(
   ctx: CoreBackendModuleContext,
@@ -1058,7 +1045,7 @@ export async function getComponentDetail(
 export async function resolveComponentForPlacement(
   ctx: CoreBackendModuleContext,
   componentId: string,
-  unitPositions: LibraryUnitPositions = "side-by-side",
+  options: LibraryPlacementOptions = {},
 ): Promise<LibraryComponentPlacementDetail | null> {
   const db = getDb(ctx);
   const componentRow = await db
@@ -1067,6 +1054,7 @@ export async function resolveComponentForPlacement(
     .where(eq(components.id, componentId))
     .get();
   if (!componentRow) return null;
+  const footprintId = options.footprintId ?? componentRow.footprintId;
 
   const symbolRow = await db
     .select()
@@ -1076,7 +1064,7 @@ export async function resolveComponentForPlacement(
   const footprintRow = await db
     .select()
     .from(footprints)
-    .where(eq(footprints.id, componentRow.footprintId))
+    .where(eq(footprints.id, footprintId))
     .get();
   if (!symbolRow || !footprintRow) {
     return null;
@@ -1093,16 +1081,25 @@ export async function resolveComponentForPlacement(
     componentRow,
   );
 
-  const pinMap = await loadDefaultFootprintPinMap(ctx, componentRow);
+  const variant = footprintVariants.find((v) => v.footprintId === footprintId);
+  if (!variant && footprintId !== componentRow.footprintId) return null;
 
   return {
     component: mapComponent(componentRow),
-    symbol: parseSymbolPlacementSnapshot(symbolRow, unitPositions),
-    footprint: parseFootprintPlacementSnapshot(
-      footprintRow,
-      footprintModelRow,
-      pinMap,
+    symbol: parseSymbolPlacementSnapshot(
+      symbolRow,
+      options.unitPositions ?? "side-by-side",
     ),
+    footprint: {
+      ...parseFootprintPlacementSnapshot(
+        footprintRow,
+        footprintModelRow,
+        variant?.pinMap ?? null,
+      ),
+      ...(footprintId === componentRow.footprintId
+        ? {}
+        : { overridesDefault: true as const }),
+    },
     footprintVariants,
     resolvedAt: new Date().toISOString(),
   };
@@ -1723,13 +1720,18 @@ export function deleteComponents(
   return summary;
 }
 
-const SYSTEM_TAGS = new Set([
+const PLACEHOLDER_FOOTPRINT_TAG = "placeholder-footprint";
+
+const SYSTEM_TAGS: ReadonlySet<string> = new Set([
   "builtin",
   "system",
   "core",
   "drawn-footprint",
-  "placeholder-footprint",
+  PLACEHOLDER_FOOTPRINT_TAG,
 ]);
+
+/** Such a tag says how a component came about; it is not the user's to give or to take away. */
+export const isSystemTag = (tag: string): boolean => SYSTEM_TAGS.has(normalizeTag(tag));
 
 function normalizeTag(value: string): string {
   return value.trim().toLowerCase();
@@ -1851,13 +1853,21 @@ export async function computeFacets(
   };
 }
 
-export async function updateComponent(
+const SOURCING_FIELDS = [
+  "manufacturer",
+  "manufacturerPartNumber",
+  "lcscPartNumber",
+  "supplier",
+  "datasheetUrl",
+] as const;
+
+export function updateComponent(
   ctx: CoreBackendModuleContext,
   componentId: string,
   patch: LibraryUpdateComponentInput,
-): Promise<LibraryComponent | null> {
+): LibraryComponent | null {
   const db = getDb(ctx);
-  const existing = await db
+  const existing = db
     .select()
     .from(components)
     .where(eq(components.id, componentId))
@@ -1887,13 +1897,17 @@ export async function updateComponent(
     if (patch.description.length > 2000) {
       throw new ValidationError("description must be 2000 characters or fewer");
     }
-    updates.description = patch.description;
+    updates.description = patch.description.trim();
   }
   if (patch.tags !== undefined) {
     if (!Array.isArray(patch.tags)) {
       throw new ValidationError("tags must be an array of strings");
     }
     updates.tagsJson = JSON.stringify(normalizeTagList(patch.tags));
+  }
+  assertDatasheetUrl(patch.datasheetUrl);
+  for (const field of SOURCING_FIELDS) {
+    if (patch[field] !== undefined) updates[field] = patch[field]?.trim() || null;
   }
 
   let defaultFootprint: FootprintRow | null = null;
@@ -1905,7 +1919,7 @@ export async function updateComponent(
     ) {
       throw new ValidationError("defaultFootprintId must be a non-empty string");
     }
-    defaultFootprint = await db
+    defaultFootprint = db
       .select()
       .from(footprints)
       .where(eq(footprints.id, patch.defaultFootprintId))
@@ -1925,7 +1939,7 @@ export async function updateComponent(
         );
       }
     }
-    symbolRow = await db
+    symbolRow = db
       .select()
       .from(symbols)
       .where(eq(symbols.id, existing.symbolId))
@@ -1954,7 +1968,7 @@ export async function updateComponent(
     }
   });
 
-  const refreshed = await db
+  const refreshed = db
     .select()
     .from(components)
     .where(eq(components.id, componentId))
@@ -1997,7 +2011,8 @@ function assertSymbolPinsCoveredByFootprint(
     name: asString(normalizedSymbol?.name) ?? symbolRow.name,
     pins,
   };
-  validateFootprintPads(footprintLike);
+  // A stored footprint can have locating holes, which carry no number.
+  validateFootprintPads(footprintLike, { allowUnnumberedPads: true });
   validateSymbolPinsCoverFootprintPads(symbolLike, footprintLike);
 }
 
@@ -2052,9 +2067,20 @@ function linkFootprintAsDefault(
       })
       .run();
   }
+  const component = txDb
+    .select({ tagsJson: components.tagsJson })
+    .from(components)
+    .where(eq(components.id, componentId))
+    .get();
+  const tags = parseJsonStringArray(component?.tagsJson ?? "[]");
   txDb
     .update(components)
-    .set({ footprintId: footprintRow.id })
+    .set({
+      footprintId: footprintRow.id,
+      ...(footprintRow.id !== PLACEHOLDER_FOOTPRINT_ID && {
+        tagsJson: JSON.stringify(tags.filter((tag) => tag !== PLACEHOLDER_FOOTPRINT_TAG)),
+      }),
+    })
     .where(eq(components.id, componentId))
     .run();
 }
@@ -2171,13 +2197,13 @@ function assertAuthoredFootprintSource(
  * as a variant, and (default true) make it the component default — one
  * transaction. Returns null when the component does not exist.
  */
-export async function addComponentFootprint(
+export function addComponentFootprint(
   ctx: CoreBackendModuleContext,
   componentId: string,
   input: LibraryAddComponentFootprintInput,
-): Promise<{ footprintId: string } | null> {
+): { footprintId: string } | null {
   const db = getDb(ctx);
-  const existing = await db
+  const existing = db
     .select()
     .from(components)
     .where(eq(components.id, componentId))
@@ -2204,7 +2230,7 @@ export async function addComponentFootprint(
   const authored = resolved
     ? { source: resolved.source, metadata: resolved.metadata }
     : input.source;
-  const symbolRow = await db
+  const symbolRow = db
     .select()
     .from(symbols)
     .where(eq(symbols.id, existing.symbolId))
@@ -2261,24 +2287,77 @@ export async function addComponentFootprint(
       linkFootprintAsDefault(txDb, componentId, inserted, symbolRow, variantLabel);
       return;
     }
-    const rows = txDb
-      .select()
-      .from(componentFootprints)
-      .where(eq(componentFootprints.componentId, componentId))
-      .all();
-    txDb
-      .insert(componentFootprints)
-      .values({
-        componentId,
-        footprintId,
-        isDefault: 0,
-        variantLabel,
-        sortOrder: rows.reduce((max, row) => Math.max(max, row.sortOrder), -1) + 1,
-        pinMapJson: record.pinMapJson,
-      })
-      .run();
+    insertFootprintVariant(txDb, componentId, footprintId, variantLabel, record.pinMapJson);
   });
   return { footprintId };
+}
+
+function insertFootprintVariant(
+  txDb: ReturnType<typeof getDb>,
+  componentId: string,
+  footprintId: string,
+  variantLabel: string,
+  pinMapJson: string | null,
+): void {
+  const rows = txDb
+    .select()
+    .from(componentFootprints)
+    .where(eq(componentFootprints.componentId, componentId))
+    .all();
+  txDb
+    .insert(componentFootprints)
+    .values({
+      componentId,
+      footprintId,
+      isDefault: 0,
+      variantLabel,
+      sortOrder: rows.reduce((max, row) => Math.max(max, row.sortOrder), -1) + 1,
+      pinMapJson,
+    })
+    .run();
+}
+
+/** Lets a component use a footprint of the library beside its default. */
+export function linkComponentFootprint(
+  ctx: CoreBackendModuleContext,
+  componentId: string,
+  footprintId: string,
+): void {
+  const db = getDb(ctx);
+  const component = db.select().from(components).where(eq(components.id, componentId)).get();
+  const footprint = db.select().from(footprints).where(eq(footprints.id, footprintId)).get();
+  const symbol = component && db.select().from(symbols).where(eq(symbols.id, component.symbolId)).get();
+  if (!footprint || !symbol) throw new ValidationError("The component or the footprint does not exist.");
+  assertSymbolPinsCoveredByFootprint(symbol, footprint);
+  const linked = db
+    .select()
+    .from(componentFootprints)
+    .where(and(eq(componentFootprints.componentId, componentId), eq(componentFootprints.footprintId, footprintId)))
+    .get();
+  if (!linked) insertFootprintVariant(db, componentId, footprintId, footprint.name, identityPinMapFor(symbol, footprint));
+}
+
+const FOOTPRINT_REF_COLUMNS = {
+  sourceHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.sourceHash')`,
+  derivationHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.derivationHash')`,
+  frameOrigin: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.frame.origin')`,
+};
+
+function mapFootprintRef(row: {
+  footprintId: string;
+  sourceHash: string | null;
+  derivationHash: string | null;
+  frameOrigin: string | null;
+}): LibraryFootprintRef {
+  return {
+    footprintId: row.footprintId,
+    sourceHash: typeof row.sourceHash === "string" ? row.sourceHash : null,
+    derivationHash:
+      typeof row.derivationHash === "string" ? row.derivationHash : null,
+    ...(row.frameOrigin === "kicad-converted"
+      ? { frameClass: "kicad-converted" as const }
+      : {}),
+  };
 }
 
 /**
@@ -2289,35 +2368,38 @@ export async function addComponentFootprint(
 export async function getDefaultFootprintRefs(
   ctx: CoreBackendModuleContext,
   componentIds: readonly string[],
-): Promise<Record<string, LibraryDefaultFootprintRef>> {
+): Promise<Record<string, LibraryFootprintRef>> {
   const ids = [...new Set(componentIds)];
   if (ids.length === 0) return {};
-  const db = getDb(ctx);
-  const rows = db
+  const rows = getDb(ctx)
     .select({
       componentId: components.id,
       footprintId: components.footprintId,
-      sourceHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.sourceHash')`,
-      derivationHash: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.derivationHash')`,
-      frameOrigin: sql<string | null>`json_extract(${footprints.dataJson}, '$.provenance.frame.origin')`,
+      ...FOOTPRINT_REF_COLUMNS,
     })
     .from(components)
     .leftJoin(footprints, eq(footprints.id, components.footprintId))
     .where(inArray(components.id, ids))
     .all();
-  const out: Record<string, LibraryDefaultFootprintRef> = {};
-  for (const row of rows) {
-    out[row.componentId] = {
-      footprintId: row.footprintId,
-      sourceHash: typeof row.sourceHash === "string" ? row.sourceHash : null,
-      derivationHash:
-        typeof row.derivationHash === "string" ? row.derivationHash : null,
-      ...(row.frameOrigin === "kicad-converted"
-        ? { frameClass: "kicad-converted" as const }
-        : {}),
-    };
-  }
-  return out;
+  return Object.fromEntries(
+    rows.map((row) => [row.componentId, mapFootprintRef(row)]),
+  );
+}
+
+async function getFootprintRefs(
+  ctx: CoreBackendModuleContext,
+  footprintIds: readonly string[],
+): Promise<Record<string, LibraryFootprintRef>> {
+  const ids = [...new Set(footprintIds)];
+  if (ids.length === 0) return {};
+  const rows = getDb(ctx)
+    .select({ footprintId: footprints.id, ...FOOTPRINT_REF_COLUMNS })
+    .from(footprints)
+    .where(inArray(footprints.id, ids))
+    .all();
+  return Object.fromEntries(
+    rows.map((row) => [row.footprintId, mapFootprintRef(row)]),
+  );
 }
 
 export interface LibrarySourceSummary {
@@ -2451,15 +2533,21 @@ export function buildSdk(ctx: CoreBackendModuleContext): LibrarySDK {
     getFootprint: (footprintId) => getFootprint(ctx, footprintId),
     getComponentDetail: (componentId) => getComponentDetail(ctx, componentId),
     searchComponents: (params) => searchComponents(ctx, params),
-    resolveComponentForPlacement: (componentId, unitPositions) =>
-      resolveComponentForPlacement(ctx, componentId, unitPositions),
+    resolveComponentForPlacement: (componentId, options) =>
+      resolveComponentForPlacement(ctx, componentId, options),
     listTags: (options) => listTags(ctx, options),
-    updateComponent: (componentId, patch) =>
+    updateComponent: async (componentId, patch) =>
       updateComponent(ctx, componentId, patch),
-    addComponentFootprint: (componentId, input) =>
+    createComponent: async (input, options) =>
+      createComponent(ctx, input, options),
+    editComponent: async (componentId, input, options) =>
+      editComponent(ctx, componentId, input, options),
+    searchFootprints: async (params) => searchFootprints(ctx, params),
+    addComponentFootprint: async (componentId, input) =>
       addComponentFootprint(ctx, componentId, input),
     getDefaultFootprintRefs: (componentIds) =>
       getDefaultFootprintRefs(ctx, componentIds),
+    getFootprintRefs: (footprintIds) => getFootprintRefs(ctx, footprintIds),
     getFootprintQualifications: async (footprintIds) =>
       getFootprintQualifications(getDb(ctx), footprintIds),
     classifyPlacedFootprints: async (items) =>

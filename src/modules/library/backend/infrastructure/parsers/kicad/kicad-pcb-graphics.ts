@@ -57,7 +57,10 @@ export interface ParsedKicadPcbGraphic {
   points: KicadPointMm[];
   text: ParsedKicadPcbTextStyle | null;
   uuid: string | null;
-  /** Footprint `property` name (`Reference`, `Value`, …) for property text. */
+  /**
+   * Footprint `property` name (`Reference`, `Value`, …) of property text, and
+   * of the `fp_text reference` / `fp_text value` that older files write for it.
+   */
   propertyName?: string;
 }
 
@@ -68,6 +71,11 @@ const SHAPE_KINDS: Readonly<Record<string, ParsedKicadPcbGraphicKind>> = {
   arc: "arc",
   poly: "poly",
   text: "text",
+};
+
+const FIELD_OF_FP_TEXT: Readonly<Record<string, string>> = {
+  reference: "Reference",
+  value: "Value",
 };
 
 /** Every top-level `gr_line|rect|circle|arc|poly|text`, in file order. */
@@ -117,7 +125,7 @@ function parseGraphic(
     token,
     layer: getStringValue(findNode(node, "layer") ?? [], 1) ?? "",
     strokeWidthMm: readStrokeWidth(node),
-    fill: readFill(node),
+    fill: readFill(node, kind),
     points,
     text: null,
     uuid: readUuid(node),
@@ -127,7 +135,13 @@ function parseGraphic(
   const valueIndex = token === "fp_text" ? 2 : 1;
   const value = getStringValue(node, valueIndex);
   if (value === null) return null;
-  return { ...base, text: readTextStyle(node, value, valueIndex) };
+  const field =
+    token === "fp_text" ? FIELD_OF_FP_TEXT[getStringValue(node, 1) ?? ""] : undefined;
+  return {
+    ...base,
+    text: readTextStyle(node, value, valueIndex),
+    ...(field ? { propertyName: field } : {}),
+  };
 }
 
 function parsePropertyText(node: SExpr[]): ParsedKicadPcbGraphic | null {
@@ -210,10 +224,15 @@ function readStrokeWidth(node: SExpr[]): number | null {
   return width ? getNumberValue(width, 1) : null;
 }
 
-/** `(fill solid|yes|true)` → filled; `none`/`no`/absent → outline only. */
-function readFill(node: SExpr[]): boolean {
+/**
+ * `(fill solid|yes|true)` → filled; `none`/`no` → outline only. Older files have
+ * no such field: polygons were always filled there, and a rectangle or circle
+ * was when its line had no width (KiCad 9 `parsePCB_SHAPE`).
+ */
+function readFill(node: SExpr[], kind: ParsedKicadPcbGraphicKind): boolean {
   const fill = findNode(node, "fill");
-  if (!fill) return false;
+  if (!fill)
+    return kind === "poly" || ((kind === "rect" || kind === "circle") && readStrokeWidth(node) === 0);
   const value = getStringValue(fill, 1);
   return value === "solid" || value === "yes" || value === "true";
 }
