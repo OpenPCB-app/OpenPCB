@@ -197,7 +197,10 @@ class LegRouter {
     const wide = profiles.map((profile, index) => ({
       ...profile,
       index,
+      // The centre line must reserve the full pair envelope on every layer.
+      // Individual conductor widths would let an earlier leg block a later exit.
       widthMm: reachMm,
+      widthsMm: new Map<PcbCopperLayerId, number>(),
       viaDiameterMm: viaMm.diameter,
       viaDrillMm: viaMm.drill,
     }));
