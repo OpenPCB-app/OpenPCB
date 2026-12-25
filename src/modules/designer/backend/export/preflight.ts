@@ -31,6 +31,10 @@ export function runExportPreflight(
 ): string[] {
   const warnings: string[] = [];
 
+  if (pcb.placements.length === 0) {
+    warnings.push("Board has no placed parts. Verify the layout before ordering. Free pads and drawings can still produce artwork.");
+  }
+
   // Preflight has no severity tier (every item is a string); the "Error:"
   // prefix marks this one as blocking — such parts export with no copper/drill.
   const unresolved = collectUnresolvedFootprints(pcb.placements);

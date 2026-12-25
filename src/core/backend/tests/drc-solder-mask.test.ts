@@ -180,6 +180,21 @@ describe("the dam matrix (§4)", () => {
     expect(codes(report)).not.toContain("MASK_BRIDGE");
   });
 
+  test("an unplated drill keeps its footprint mask override after copper removal", () => {
+    const p = part("R1", [
+      { ...pad("1", { x: 0, y: 0 }, 1, 1, { shape: "circle", plated: false, drillDiameterMm: 1.2 }),
+        solderMaskExpansionMm: 0.1 },
+      pad("2", { x: 1.3, y: 0 }, 1, 1),
+    ]);
+    const ctx = buildDrcContext(projection({ placements: [p], padNets: { "R1|2": "nb" }, board: withBridgeRule() }));
+    // Inspect the exact flash before the dam check bounds its arc by chords.
+    for (const face of ["top", "bottom"] as const) {
+      const relief = ctx.maskIndex(face).openings.find((opening) => !opening.copper)!;
+      expect(relief.shape).toEqual({ kind: "circle", diameterMm: 1.4 });
+    }
+    expect(checkSolderMask(ctx).some((row) => row.code === "MASK_SLIVER")).toBe(true);
+  });
+
   test("two OVERLAPPING different-net openings report with measured 0", () => {
     const report = maskReport(
       { placements: [pairPart(-0.05)], padNets: DIFF_NETS },

@@ -11,8 +11,16 @@ import type { PadCopperShape } from "../../../pcb-geometry/pad-annular";
 import { padCopperShape, placementPads } from "../../../pcb-geometry/pad-geometry";
 import type { MaskFace } from "./mask-artwork";
 
+/** Local KiCad overrides. The paste ratio adds a fraction of each full
+ * pad dimension per side, independently of the absolute margin. */
+export interface OpeningMargins {
+  readonly solderMaskExpansionMm?: number;
+  readonly solderPasteExpansionMm?: number;
+  readonly solderPasteRatio?: number;
+}
+
 /** A stencil window with no copper of its own (thermal-pad segmentation). */
-export interface FootprintPasteAperture {
+export interface FootprintPasteAperture extends OpeningMargins {
   readonly shape: "circle" | "rect" | "oval" | "roundrect";
   readonly centerMm: PcbPointMm;
   readonly widthMm: number;
@@ -33,11 +41,12 @@ export function padOpeningKey(face: MaskFace, padKey: string): string {
   return `${face}|${padKey}`;
 }
 
-/** `padOpeningKey`s of footprint pads that list their layers, but not this one. */
-export function closedPadOpenings(
+/** Key by pad occurrence, since several lands may share a number. */
+export function padOpenings(
   placements: readonly PcbPlacedPart[],
   opening: "Mask" | "Paste",
-): ReadonlySet<string> {
+) {
+  const margins = new Map<string, OpeningMargins>();
   const closed = new Set<string>();
   for (const placement of placements) {
     const occurrenceByNumber = new Map<string, number>();
@@ -45,21 +54,24 @@ export function closedPadOpenings(
       const occurrence = occurrenceByNumber.get(pad.number) ?? 0;
       occurrenceByNumber.set(pad.number, occurrence + 1);
       const layers = (pad as { layers?: readonly string[] }).layers;
-      if (!layers || layers.includes(`*.${opening}`)) continue;
       const key = padItemKey(placement.id, pad.number, occurrence);
+      const local = pad as OpeningMargins;
+      if (local.solderMaskExpansionMm != null || local.solderPasteExpansionMm != null || local.solderPasteRatio != null)
+        margins.set(key, local);
+      if (!layers || layers.includes(`*.${opening}`)) continue;
       for (const face of FACES)
         if (!layers.includes(`${sideOn(placement, face)}.${opening}`))
           closed.add(padOpeningKey(face, key));
     }
   }
-  return closed;
+  return { closed, margins };
 }
 
 /** The stencil windows of one placement on one face, in world coordinates. */
 export function placementPasteWindows(
   placement: PcbPlacedPart,
   face: MaskFace,
-): PadCopperShape[] {
+): (PadCopperShape & OpeningMargins)[] {
   const preview = placement.footprint.preview as {
     pasteApertures?: readonly FootprintPasteAperture[];
   } | null;
@@ -67,6 +79,6 @@ export function placementPasteWindows(
   return (preview?.pasteApertures ?? [])
     .filter((aperture) => aperture.layer === layer)
     .map(({ layer: _layer, ...aperture }) =>
-      padCopperShape(placement, { id: "", number: "", ...aperture }),
+      ({ ...aperture, ...padCopperShape(placement, { id: "", number: "", ...aperture }) }),
     );
 }

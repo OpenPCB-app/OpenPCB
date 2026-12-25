@@ -50,8 +50,6 @@ export interface BoardOnlyFootprint {
 
 /** Free pads carry these distances themselves, so they are not lost. */
 const KEPT_BY_FREE_PADS = new Set([
-  "footprint_pad_mask_margin_unsupported",
-  "footprint_pad_paste_margin_unsupported",
   "footprint_hole_mask_opening_unsupported",
 ]);
 
@@ -96,9 +94,6 @@ export function takeFootprintApart(
     copperLayersForCount(parsePcbLayerCount(copperLayerCount)),
   );
   const padNodes = findNodes(libraryNode, "pad").filter((pad) => findNode(pad, "at"));
-  const margin = (padNode: SExpr[], tag: string): number | null =>
-    readNumberToken(padNode, tag) ?? readNumberToken(libraryNode, tag);
-
   for (const pad of preview.pads) {
     // The converter keeps the pad's place in the file at the end of its id.
     const index = Number(pad.id.slice(pad.id.lastIndexOf(":") + 1));
@@ -130,6 +125,8 @@ export function takeFootprintApart(
       continue;
     }
     const padNode = padNodes[index] ?? [];
+    if (pad.solderPasteRatio && opens("Paste"))
+      out.losses.push(`The paste ratio of free pad ${name} cannot be represented`);
     // KiCad opens the mask up to the edge of a pad without copper, whatever its margin is.
     const openingMm =
       bare && opens("Mask") && !pad.layers?.some((l) => l.endsWith(".Cu"))
@@ -152,8 +149,8 @@ export function takeFootprintApart(
       solderMaskExpansionMm:
         openingMm !== null
           ? (openingMm - pad.widthMm) / 2
-          : margin(padNode, "solder_mask_margin"),
-      solderPasteExpansionMm: margin(padNode, "solder_paste_margin"),
+          : pad.solderMaskExpansionMm ?? null,
+      solderPasteExpansionMm: pad.solderPasteExpansionMm ?? null,
       lockedAt: null,
     });
     const net = fp.pads[index]?.netName;

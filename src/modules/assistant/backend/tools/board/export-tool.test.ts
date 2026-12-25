@@ -43,6 +43,16 @@ describe("designer_save_manufacturing_files", () => {
     expect((await client.domain.designer.getDesignHead(designId))!.revision).toBe(Number(data.design_revision));
   });
 
+  test("warns before ordering a board without parts", async () => {
+    const { client } = await capacitorBoard();
+    try {
+      const created = await client.call("designer_create_design", { name: "Empty" });
+      await client.call("designer_use_design", { designId: created.data.designId });
+      const { data } = await client.call("designer_save_manufacturing_files", {});
+      expect(data.warnings).toContainEqual(expect.stringContaining("no placed parts"));
+    } finally { await client.close(); }
+  });
+
   test("saves nothing where the export is locked", async () => {
     const { client } = await capacitorBoard();
     process.env.OPENPCB_FEATURE_DESIGNER_OUTPUTQUARANTINE = "on";

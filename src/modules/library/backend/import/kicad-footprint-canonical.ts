@@ -36,7 +36,7 @@ import {
   CANONICAL_FOOTPRINT_FRAME,
   expectedCentreV1,
 } from "../../../../shared/pcb-geometry/footprint-frame";
-import type { FootprintPasteAperture } from "../../../../shared/rendering/pcb/artwork/pad-openings";
+import type { FootprintPasteAperture, OpeningMargins } from "../../../../shared/rendering/pcb/artwork/pad-openings";
 import { rawPolyPoints } from "../../../../shared/pcb-geometry/raw-graphics";
 import {
   readLayerNames,
@@ -63,7 +63,7 @@ export interface KicadRawFootprint extends Omit<ParsedKicadFootprint, "pads"> {
 }
 
 /** A preview pad with the drill and layer fields the pinned type lacks. */
-export interface CanonicalFootprintPad extends FootprintRenderSourcePad {
+export interface CanonicalFootprintPad extends FootprintRenderSourcePad, OpeningMargins {
   readonly drillSlotMm?: { readonly widthMm: number; readonly heightMm: number };
   readonly drillOffsetMm?: Pt;
   readonly plated?: false;
@@ -83,8 +83,9 @@ interface PadSource {
   slot?: { width: number; height: number };
   chamfered: boolean;
   clearance: boolean;
-  maskMargin: boolean;
-  pasteMargin: boolean;
+  maskMargin: number;
+  pasteMargin: number;
+  pasteRatio: number;
   /** It says itself how copper areas join it. */
   zoneConnection: boolean;
   /** It has no ring on a layer where nothing joins it. */
@@ -123,11 +124,10 @@ function nonZero(node: Node, tag: string): boolean {
 function ownDistances(node: Node) {
   return {
     clearance: nonZero(node, "clearance"),
-    maskMargin: nonZero(node, "solder_mask_margin"),
-    pasteMargin:
-      nonZero(node, "solder_paste_margin") ||
-      nonZero(node, "solder_paste_margin_ratio") ||
-      nonZero(node, "solder_paste_ratio"),
+    maskMargin: numeric(child(node, "solder_mask_margin")?.[1]) ?? 0,
+    pasteMargin: numeric(child(node, "solder_paste_margin")?.[1]) ?? 0,
+    pasteRatio: numeric(child(node, "solder_paste_margin_ratio")?.[1]) ??
+      numeric(child(node, "solder_paste_ratio")?.[1]) ?? 0,
     // `(zone_connect 0)` means no connection at all, so zero counts here.
     zoneConnection: ZONE_CONNECTION_TAGS.some((tag) => child(node, tag) !== null),
   };
@@ -268,8 +268,9 @@ function readPadSource(node: Node): PadSource {
 const NO_PAD_SOURCE: PadSource = {
   chamfered: false,
   clearance: false,
-  maskMargin: false,
-  pasteMargin: false,
+  maskMargin: 0,
+  pasteMargin: 0,
+  pasteRatio: 0,
   zoneConnection: false,
   removesUnusedLayers: false,
   leavesAnchor: false,
@@ -315,6 +316,7 @@ function readFootprintSource(raw: ParsedKicadFootprint): FootprintSource | null 
       clearance: pad.clearance || common.clearance,
       maskMargin: pad.maskMargin || common.maskMargin,
       pasteMargin: pad.pasteMargin || common.pasteMargin,
+      pasteRatio: pad.pasteRatio || common.pasteRatio,
       zoneConnection: pad.zoneConnection || common.zoneConnection,
     }));
   if (pads.length !== raw.pads.length) return null;
@@ -422,6 +424,15 @@ function padGeometry(pad: KicadRawPad, source: PadSource): PadGeometry {
   };
 }
 
+// In KiCad 7 a zero local override inherits from the next level.
+function openingMargins(source: PadSource): OpeningMargins {
+  return {
+    ...(source.maskMargin ? { solderMaskExpansionMm: source.maskMargin } : {}),
+    ...(source.pasteMargin ? { solderPasteExpansionMm: source.pasteMargin } : {}),
+    ...(source.pasteRatio ? { solderPasteRatio: source.pasteRatio } : {}),
+  };
+}
+
 function canonicalPad(
   pad: KicadRawPad,
   index: number,
@@ -461,6 +472,7 @@ function canonicalPad(
     ...(pad.type === "np_thru_hole" ? { plated: false as const } : {}),
     layer: copperLayer ?? ALL_COPPER,
     layers: [...pad.layers],
+    ...openingMargins(source),
   };
 }
 
@@ -471,7 +483,7 @@ function pasteAperturesOf(
   const geometry = padGeometry(pad, source);
   return (["F.Paste", "B.Paste"] as const)
     .filter((l) => pad.layers.includes(l) || pad.layers.includes("*.Paste"))
-    .map((layer) => ({ ...geometry, layer }));
+    .map((layer) => ({ ...geometry, layer, ...openingMargins(source) }));
 }
 
 // ── Graphics and texts ─────────────────────────────────────────────────────
@@ -621,8 +633,6 @@ export function canonicalKicadFootprint(
     stencilShape: [] as string[],
     chamfer: [] as string[],
     clearance: [] as string[],
-    maskMargin: [] as string[],
-    pasteMargin: [] as string[],
     zoneConnection: [] as string[],
     unusedLayers: [] as string[],
     maskOnly: [] as string[],
@@ -651,8 +661,6 @@ export function canonicalKicadFootprint(
     }
     if (padSource.chamfered) named.chamfer.push(name);
     if (padSource.clearance) named.clearance.push(name);
-    if (padSource.maskMargin) named.maskMargin.push(name);
-    if (padSource.pasteMargin) named.pasteMargin.push(name);
     if (padSource.zoneConnection) named.zoneConnection.push(name);
     if (padSource.removesUnusedLayers) named.unusedLayers.push(name);
     if (pad.shape === "circle" && pad.size.height !== pad.size.width)
@@ -690,16 +698,6 @@ export function canonicalKicadFootprint(
         "footprint_pad_clearance_unsupported",
         named.clearance,
         (l) => `The pad's own clearance is not imported (pad ${l})`,
-      ),
-      ...listWarning(
-        "footprint_pad_mask_margin_unsupported",
-        named.maskMargin,
-        (l) => `The pad's own solder mask margin is not imported (pad ${l})`,
-      ),
-      ...listWarning(
-        "footprint_pad_paste_margin_unsupported",
-        named.pasteMargin,
-        (l) => `The pad's own solder paste margin is not imported (pad ${l})`,
       ),
       ...listWarning(
         "footprint_pad_zone_connection_unsupported",

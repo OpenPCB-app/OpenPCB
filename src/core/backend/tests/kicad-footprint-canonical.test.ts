@@ -278,13 +278,20 @@ describe("shapes that would be made wrong", () => {
     expect(preview.warnings.map((w) => w.code)).toContain("footprint_keepout_unsupported");
   });
 
+  test("pad openings inherit local margins per field and occurrence", () => {
+    const { preview } = convert(`(solder_mask_margin 0.02) (solder_paste_margin -0.01) (solder_paste_ratio -0.1)
+      (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_mask_margin 0.03))
+      (pad "1" smd rect (at 2 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin_ratio -0.15))`);
+    expect(preview.pads[0]).toMatchObject({ solderMaskExpansionMm: 0.03, solderPasteExpansionMm: -0.01, solderPasteRatio: -0.1 });
+    expect(preview.pads[1]).toMatchObject({ solderMaskExpansionMm: 0.02, solderPasteExpansionMm: -0.01, solderPasteRatio: -0.15 });
+  });
+
   test("distances of the pad or of the whole footprint that are not imported are named", () => {
     const codes = (body: string) => convert(body).preview.warnings.map((w) => w.code);
     const own = '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (clearance 0.6))';
     expect(codes(own)).toEqual(["footprint_pad_clearance_unsupported"]);
     expect(codes(`${smd(["1", 0, 0])} (clearance 0.6) (solder_mask_margin 0.1)`)).toEqual([
       "footprint_pad_clearance_unsupported",
-      "footprint_pad_mask_margin_unsupported",
     ]);
     expect(codes(`${smd(["1", 0, 0])} (clearance 0)`)).toEqual([]);
   });

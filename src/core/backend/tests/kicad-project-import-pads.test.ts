@@ -728,6 +728,24 @@ describe("KiCad project import, synthetic board", () => {
     }
   });
 
+  test("local mask and paste margins reach the flashed apertures on both faces", async () => {
+    const { sdk } = await bootDesignerRuntime("kicad-pad-margins");
+    const text = boardText("(setup (pad_to_mask_clearance 0.1) (pad_to_paste_clearance 0.05))")
+      .replaceAll('(pad "1" smd rect', '(pad "1" smd rect (solder_mask_margin 0.03) (solder_paste_margin -0.02) (solder_paste_margin_ratio -0.1)');
+    const { pcb, result } = await importBoard(sdk, text);
+    const files = buildExportBundle(pcb, await sdk.getSchematicProjection(result.designId)).artifacts;
+    for (const [face, x] of [["top", 18], ["bottom", 58]] as const) {
+      for (const [kind, widthMm, heightMm] of [["mask", 1.06, 0.66], ["paste", 0.76, 0.44]] as const) {
+        const file = files.find((item) => item.kind === `gerber.${face}_${kind}`)!;
+        const { flashes, apertures } = parseGerber(file.text);
+        const flash = flashes.find((f) => Math.abs(f.xMm - x) < MICRON_MM)!;
+        // The pad is 1 x 0.6. Mask adds 0.03 per edge. Paste removes
+        // 0.02 plus 10% of the corresponding dimension per edge.
+        expect(apertures.get(flash.code)!.primitives).toMatchObject([{ kind: "rect", widthMm, heightMm }]);
+      }
+    }
+  });
+
   test("solder mask, stencil, board thickness and open vias follow the board setup", async () => {
     const { sdk } = await bootDesignerRuntime("kicad-pads-setup");
     const via = '(via (at 50 30) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))';

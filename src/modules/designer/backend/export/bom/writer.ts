@@ -113,7 +113,7 @@ export function buildBomCsv(
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[] = [],
 ): string {
-  const rows = buildBomRows(pcb, schematic, overrides).filter((row) => !row.dnp);
+  const rows = buildBomRows(pcb, schematic, overrides);
   const lines = [
     "Comment,Designator,Footprint,LCSC Part #,Manufacturer,MPN,Quantity,DNP,Assembly Side,Unit Price,Currency,Notes",
   ];

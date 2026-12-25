@@ -6,7 +6,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { zipSync } from "fflate";
 import type { DesignerPcbProjection, DesignerSchematicProjection } from "../../../sdks";
-import { buildBomProjection } from "../../../modules/designer/backend/export/bom/writer";
+import { buildBomCsv, buildBomProjection } from "../../../modules/designer/backend/export/bom/writer";
 import { buildPnpCsv } from "../../../modules/designer/backend/export/pnp/writer";
 import { transformPadCenterMm } from "../../../shared/pcb-geometry/pad-geometry";
 import { printedReference } from "../../../shared/rendering/pcb/reference-text";
@@ -120,6 +120,7 @@ describe("KiCad project import, what belongs to one placed part", () => {
     const { rows } = buildBomProjection(pcb, schematic);
     const refs = (dnp: boolean) => rows.filter((row) => row.dnp === dnp).map((row) => row.refdesList);
     expect({ bought: refs(false), dnp: refs(true) }).toEqual({ bought: ["R1,R4,R7,R8"], dnp: ["R2,R5"] });
+    expect(buildBomCsv(pcb, schematic)).toMatch(/"R2,R5".*yes/);
     const placed = buildPnpCsv(pcb, schematic).split("\r\n").slice(1, -1).map((line) => line.split(",")[0]);
     expect(placed).toEqual(["R1", "R3", "R6", "R7", "R8"]);
   });
