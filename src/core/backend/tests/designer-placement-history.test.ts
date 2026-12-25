@@ -219,15 +219,18 @@ describe("one placement per part", () => {
   test("stored duplicates are healed: the row on the board wins over the staged one", async () => {
     for (const ghostFirst of [true, false]) {
       const { designId, parts, laidOut } = await layout(1);
-      const staged = { ...laidOut, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
+      // Projection substitutes the part value. The row retains the library label.
+      const [stored] = storedRows(designId);
+      expect(stored!.id).toBe(laidOut.id);
+      const staged = { ...stored!, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
       if (ghostFirst) {
         getSharedSqlite().query("DELETE FROM designer_pcb_entities WHERE id = ?").run(laidOut.id);
         insertRow(designId, staged);
-        insertRow(designId, laidOut);
+        insertRow(designId, stored!);
       } else insertRow(designId, staged);
       const p = await board(designId);
       expect(p.placements).toEqual([laidOut]);
-      expect(storedRows(designId)).toEqual([laidOut]);
+      expect(storedRows(designId)).toEqual([stored]);
       expect(placementOf(p, parts[0]!)!.id).toBe(laidOut.id);
     }
   });

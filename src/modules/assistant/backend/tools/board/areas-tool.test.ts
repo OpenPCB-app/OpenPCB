@@ -32,7 +32,7 @@ describe("pcb_edit_areas", () => {
     const [top, bottom] = [zoneWith(data, "layer", "F.Cu"), zoneWith(data, "layer", "B.Cu")];
     expect(top).toMatchObject({ layer: "F.Cu", region: "whole board", pad_connection: "thermal", thermal_gap_mm: 0.3, thermal_spoke_mm: 0.4, outline_mm2: 1500, islands: 1, clearance_used_mm: 0.5, min_width_used_mm: 0.2,
       connects: { pads: 4, pad_names: ["C1.2", "C2.2", "C3.2", "C4.2"], vias: 0, tracks: 0 } });
-    // 50 x 30 mm less 0.5 mm at every edge: 49 x 29 = 1421 mm², less the rounded corners and a hair of rounding inwards.
+    // 49 x 29 before the clearance guard and minimum-width pass.
     expect(bottom.filled_mm2).toBeGreaterThan(1418);
     expect(bottom.filled_mm2).toBeLessThan(1421);
     expect(top.filled_mm2).toBeLessThan(bottom.filled_mm2);
@@ -51,7 +51,10 @@ describe("pcb_edit_areas", () => {
   });
 
   test("polygons, cutouts, keepouts and settings; measured areas match the drawing", async () => {
-    // B.Cu is empty, so the fill is the drawing less the 0.4 mm rounding of its corners: 4 x (1 - pi/4) x 0.4² = 0.137 mm².
+    // The grid inset costs one step along both perimeters. Only minimum
+    // width rounds the four outside corners (w/2 minus 1 µm, pour contract §7).
+    const radius = 0.3 / 2 - 0.001;
+    const filled = 10 ** 2 - 2 ** 2 - (40 + 8) * 0.0001 - (4 - Math.PI) * radius ** 2;
     const { data } = await edit({ skip_drc: true,
       zones: [{ net: "GND", layers: ["B.Cu"], area: area(10, 10, 0, 0), cutouts: [[[2, 2], [4, 2], [4, 4], [2, 4]]], name: "Pocket", clearance_mm: 0.8, min_width_mm: 0.3, priority: 2, island_removal: "never" },
         { net: "VIN", layers: ["F.Cu"], points: [[-20, -5], [-10, -5], [-10, 5], [-20, 5]] }],
@@ -59,7 +62,7 @@ describe("pcb_edit_areas", () => {
     const [pocket, vin] = [zoneWith(data, "name", "Pocket"), zoneWith(data, "net", "VIN")];
     expect(data.created.zones.toSorted()).toEqual([pocket.id, vin.id].toSorted());
     expect(pocket).toMatchObject({ name: "Pocket", outline_mm2: 96, clearance_mm: 0.8, clearance_used_mm: 0.8, min_width_used_mm: 0.3, priority: 2, island_removal: "never" });
-    expect(Math.abs(pocket.filled_mm2 - (96 - 0.137))).toBeLessThan(0.05);
+    expect(Math.abs(pocket.filled_mm2 - filled)).toBeLessThan(0.01);
     expect(vin.connects.pad_names).toEqual(["C1.1"]);
     expect(data.nets).toContainEqual({ net: "VIN", not_reached: { pads: 3, outside_outline: ["C2.1", "C3.1", "C4.1"] } });
     expect(data.nets).toContainEqual({ net: "GND", not_reached: { pads: 4, on_other_layers: ["C1.2", "C2.2", "C3.2", "C4.2"] } });

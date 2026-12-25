@@ -57,7 +57,7 @@ beforeAll(async () => {
   if (response.status !== 200) throw new Error(await response.text());
   const { data } = (await response.json()) as { data: { bundle: GerberExportResult } };
   for (const { kind, text } of data.bundle.artifacts) files.ours.set(kind, text);
-}, 60_000);
+});
 
 /** The shift from KiCad's frame to ours, from the lower left corner of a set. */
 function shiftOf(ours: readonly Point[], kicad: readonly Point[]): Point {

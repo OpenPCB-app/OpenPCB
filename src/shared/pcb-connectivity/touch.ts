@@ -288,7 +288,7 @@ function pourTouch(
   b: PourCopperItem,
   eps: number,
 ): boolean {
-  if (a.pourIndex === b.pourIndex) return false;
+  if (a.pourIndex === b.pourIndex || !boundsOverlap(a.bounds, b.bounds, eps)) return false;
   // Where no edges meet, one point of `b` tells whether all of it lies in `a`.
   const start = b.rings[0]?.[0];
   if (start && indexedIsland(a.rings).contains(start)) return true;

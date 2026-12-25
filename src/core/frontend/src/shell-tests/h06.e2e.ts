@@ -171,7 +171,6 @@ test("PCB focused exact action runs once; consumed, IME, repeat and wrong modifi
     { ctrlKey: true },
     { metaKey: true },
     { altKey: true },
-    { shiftKey: true },
   ])
     await inject(page, "r", options);
   await root.evaluate((element) => {
@@ -183,13 +182,19 @@ test("PCB focused exact action runs once; consumed, IME, repeat and wrong modifi
   await inject(page, "r");
   expect(state.commands).toEqual([]);
   expect(hash(state.model)).toBe(before);
+  // The display mode is saved by a debounced view command. Wait for it
+  // before counting rotation commands, irrespective of how fast the GPU is.
   expect(await cycleDisplayMode(page)).toBe("dim");
-  expect(state.commands).toEqual([]);
-  expect(hash(state.model)).toBe(before);
+  await expect.poll(() => state.commands.map((c) => c.type)).toEqual(["pcb_set_view_state"]);
+  expect(hash({ ...state.model, revision: state.model.revision - 1 })).toBe(before);
+  state.commands.length = 0;
   await page.keyboard.press("r");
   await expect.poll(() => state.commands.length).toBe(1);
   expect(state.commands[0]?.type).toBe("pcb_rotate_placement");
   expect(state.model.placements[0]?.rotationDeg).toBe(90);
+  await page.keyboard.press("Shift+r");
+  await expect.poll(() => state.commands.length).toBe(2);
+  expect(state.commands[1]).toMatchObject({ type: "pcb_rotate_placement", rotationDeg: 0 });
 });
 
 test("open modal blocks leaked canvas focus; focus loss cancels tool before module remount", async ({
@@ -232,8 +237,14 @@ test("schematic typing stays inert; focused select-all/delete dispatches once", 
   await inject(page, "a", { ctrlKey: true });
   await inject(page, "a", { metaKey: true });
   await page.keyboard.press("r");
+  await expect.poll(() => state.commands.length).toBe(1);
   await page.keyboard.press("Shift+r");
-  expect(state.commands).toEqual([]);
+  await expect.poll(() => state.commands.length).toBe(2);
+  expect(state.commands).toMatchObject([
+    { type: "rotate_primitive", rotationDeg: 90 },
+    { type: "rotate_primitive", rotationDeg: 270 },
+  ]);
+  state.commands.length = 0;
   const before = hash(state.model);
   await page.getByLabel("Assistant draft").focus();
   for (const key of commandsToBlock) await inject(page, key);
@@ -417,7 +428,7 @@ test("leaving owned route menu or changing editor discards stale callbacks witho
   );
 });
 
-test("schematic primitive menu retains rotation actions without unsupported R hints", async ({
+test("schematic primitive menu shows both rotation shortcuts", async ({
   page,
 }) => {
   const state = await boot(page);
@@ -439,16 +450,16 @@ test("schematic primitive menu retains rotation actions without unsupported R hi
     position: { x: box!.width / 2, y: box!.height / 2 },
   });
   const rotate = page.getByRole("menuitem", {
-    name: "Rotate 90° clockwise",
+    name: /^Rotate 90° clockwise/,
     exact: true,
   });
-  await expect(rotate).toHaveText("Rotate 90° clockwise");
+  await expect(rotate).toHaveText("Rotate 90° clockwiseShift+R");
   await expect(
     page.getByRole("menuitem", {
-      name: "Rotate 90° counter-clockwise",
+      name: /^Rotate 90° counter-clockwise/,
       exact: true,
     }),
-  ).toHaveText("Rotate 90° counter-clockwise");
+  ).toHaveText("Rotate 90° counter-clockwiseR");
   await rotate.click();
   await expect.poll(() => state.commands.length).toBe(1);
   expect(state.commands[0]?.type).toBe("rotate_primitive");

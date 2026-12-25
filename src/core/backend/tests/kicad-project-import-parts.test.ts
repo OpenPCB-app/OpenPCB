@@ -81,7 +81,7 @@ beforeAll(async () => {
   const { designId } = await sdk.commitKicadProject({ archiveFileName: "parts.zip", archiveBytes: projectZip() });
   pcb = (await sdk.getPcbProjection(designId))!;
   schematic = (await sdk.getSchematicProjection(designId))!;
-}, 60_000);
+});
 
 /** Centre on the board and height of the printed name; null when none is printed. */
 function printed(ref: string): { x: number; y: number; heightMm: number } | null {

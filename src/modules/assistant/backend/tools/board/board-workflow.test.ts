@@ -29,7 +29,7 @@ describe("from an empty design to a finished board over MCP", () => {
     const pack = await readOpclibFromPath(join(folder, readdirSync(folder).find((name) => name.endsWith(".opclib"))!));
     await importOpclib({ ...client.domain.ctx, moduleId: "library", db: createModuleDb("library") }, pack, { installOrigin: "bundled" });
     designId = (await client.domain.designer.createDesign({ name: "Blinker" })).id;
-  }, 60_000);
+  });
   afterAll(() => client.close());
 
   test("schematic, placement and routing end without an open connection or a DRC error", async () => {

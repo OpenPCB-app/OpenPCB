@@ -4,8 +4,10 @@ import {
   beforeEach,
   describe,
   expect,
+  spyOn,
   test,
 } from "bun:test";
+import * as routing from "../../../shared/pcb-routing/autoroute/autoroute-worker-client";
 import type {
   RouteFailure,
   RouteProposal,
@@ -346,10 +348,20 @@ describe("POST /designs/:designId/pcb/route-proposal", () => {
 
   test("a client that leaves stops the run", async () => {
     const leave = new AbortController();
-    const answer = ask({}, { signal: leave.signal });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    leave.abort();
-    expect((await answer).status).toBe(499);
+    // Abort after submission, even when the worker finishes in under 50 ms.
+    const run = routing.runAutorouteOnWorker;
+    const submitted = spyOn(routing, "runAutorouteOnWorker").mockImplementationOnce((input, opts) => {
+      const result = run(input, opts);
+      leave.abort();
+      expect(opts?.signal?.aborted).toBe(true);
+      return result;
+    });
+    try {
+      expect((await ask({}, { signal: leave.signal })).status).toBe(499);
+      expect(submitted).toHaveBeenCalledTimes(1);
+    } finally {
+      submitted.mockRestore();
+    }
     expect((await propose()).routed).toBe(5);
   });
 

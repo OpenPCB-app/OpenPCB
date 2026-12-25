@@ -78,12 +78,14 @@ describe("layout review: numbers worked out by hand", () => {
     expect(split.findings[0]!.longest_gap_mm).toBeCloseTo(6, 3);
     expect(split.lookedAt).toEqual({ nets_with_tracks: 1, tracks: 1, zones: 2 });
 
-    // One zone, cut from edge to edge by a 0.2 mm track. A zone keeps 0.5 mm (the default pour clearance) and 0.0101 mm for its own rounding on straight sides.
+    // One zone, cut from edge to edge by a 0.2 mm track. The halo includes
+    // two arc tolerances and one output grid step (pour contract §3).
+    const halo = 0.5 + 2 * 0.002 + 0.0001;
     const halves = { traces: [track, trace("t2", "sig2", [[2, -16], [2, 16]], { layer: "B.Cu" })], zones: [zone("whole", "B.Cu", "gnd", [-25, -15, 25, 15])] };
     const cut = await run(make({ ...halves, vias: [via("v1", { netId: "gnd", center: { x: -20, y: 10 } }), via("v2", { netId: "gnd", center: { x: 20, y: 10 } })] }), "reference_planes");
     const [gap] = cut.of("track_over_gap_in_plane");
     expect(gap).toMatchObject({ net: "SIG", at_mm: [2, 0], cause: "cut by SIG2" });
-    expect(gap!.longest_gap_mm).toBeCloseTo(0.2 + 2 * 0.5101, 3);
+    expect(gap!.longest_gap_mm).toBeCloseTo(0.2 + 2 * halo, 3);
     expect(cut.of("zone_in_pieces")).toMatchObject([{ net: "GND", layer: "B.Cu", zone_id: "whole", pieces: 2, joined: "no: 2 separate parts", other_tracks_on_layer: ["SIG2 32 mm"] }]);
     // Without the vias both pieces are dead copper, which is not the same as a ground net in two parts.
     const [dead] = (await run(make(halves), "reference_planes")).of("zone_in_pieces");
@@ -96,8 +98,12 @@ describe("layout review: numbers worked out by hand", () => {
     const near = board({ outline: OUTLINE, designRules: { ...rules, clearance: { ...rules.clearance, copperToBoardEdgeMm: 0.2 } } });
     const hole = await run(make({ board: near, traces: [track], vias: [via("v1", { netId: "sig2", center: { x: 0, y: 0.6 } })], zones: [zone("whole", "B.Cu", "gnd", [-25, -15, 25, 15])] }), "reference_planes");
     expect(hole.findings).toEqual([]);
-    // The hole has a radius of 0.4 + 0.5101 mm and lies 0.6 mm beside the track: a chord of 1.369 mm, plus up to 0.005 mm because the fill draws arcs as polygons.
-    expect(hole.checks.reference_planes!.how).toMatch(/Left out: .* 1\.3[67]\d* mm in all/);
+    // The track cuts the clearance disc 0.6 mm from its centre. Bound
+    // the chord between the ideal circle and its circumscribed polygon.
+    const chord = (r: number) => 2 * Math.sqrt(r ** 2 - 0.6 ** 2);
+    const length = Number(hole.checks.reference_planes!.how.match(/Left out: .* ([\d.]+) mm in all/)?.[1]);
+    expect(length).toBeGreaterThanOrEqual(chord(0.4 + halo) - 0.0001);
+    expect(length).toBeLessThanOrEqual(chord(0.4 + halo + 0.002) + 0.0001);
   });
 
   test("reference planes: a slot narrower than the track still cuts the plane", async () => {

@@ -1,7 +1,6 @@
 # Release notes for the next version
 
-Draft for the maintainer, to be copied into `.github/RELEASE_TEMPLATE.md`. Everything here is on `master` and not yet
-released. Notes for features behind a development flag are marked.
+Draft for the maintainer, to be copied into `.github/RELEASE_TEMPLATE.md`. These changes are pending release. Notes for features behind a development flag are marked.
 
 ## Check your existing designs
 
@@ -64,6 +63,13 @@ These changes can make an existing design look different or report new findings.
 - Ground pins that sit close together keep their thermal spokes. Before, the gap around one pin could cut off the next.
 - Copper without a net keeps the clearance of the default net class.
 - "Remove islands: always" no longer empties a copper zone that nothing touches yet, such as a plane before its first via.
+
+### Cloud routing snapshots
+
+- Rebuild cached pour snapshots before comparing routes across versions. The island ID hashes the
+  normalized rings. With the new fill, the reference board with a free hole has 20 outer vertices
+  and 69 hole vertices, previously 48 and 46. Its ID changes from `pour-05b59122ec5b86e9` to
+  `pour-8b7127475fd8539b`. The hash algorithm and snapshot format stay the same.
 
 ## Library, import and manufacturing files
 
