@@ -367,6 +367,12 @@ test.describe.serial(`Electron desktop ${buildKind} smoke`, () => {
         data?: { designs?: Array<{ id: string; name: string }> };
       };
       expect(createdPayload.data?.designs?.length ?? 0).toBeGreaterThan(0);
+
+      // Real Chromium can preconnect to the local backend and never send a
+      // request. Those idle sockets must not strand quit or the next launch.
+      await app.evaluate(({ session }, url) => {
+        session.defaultSession.preconnect({ url, numSockets: 5 });
+      }, backendPayload.url);
     } finally {
       await finishSmokeCapture(app, page, testInfo, "initial");
       await testInfo.attach("electron-smoke-initial-run.json", {

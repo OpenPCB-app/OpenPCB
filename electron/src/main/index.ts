@@ -37,7 +37,7 @@ import { registerLocalApiIpc } from "./local-api-ipc.js";
 import { registerMcpSetupIpc } from "./mcp-setup-ipc.js";
 import { claudeCodeSetup, mcpSetupConfig } from "./mcp-setup.js";
 import { getProviderCredentials } from "./credential-runtime.js";
-import { createGracefulQuitHandler } from "./graceful-quit.js";
+import { createGracefulQuitHandler, settleShutdownSteps } from "./graceful-quit.js";
 
 initLogger();
 initCrashReporter();
@@ -432,7 +432,12 @@ app.on("window-all-closed", () => {
 // will-quit fires only after every window approved its unload, so a cancelled close keeps
 // the backend alive; the graceful handler defers the final quit until shutdown settles.
 app.on("will-quit", createGracefulQuitHandler({
-  stop: stopBackendServer,
+  stop: () => settleShutdownSteps([
+    // Chromium can leave speculative loopback sockets open without sending
+    // any HTTP headers. Release them before waiting for the listener to drain.
+    () => app.isReady() ? session.defaultSession.closeAllConnections() : undefined,
+    stopBackendServer,
+  ]),
   quit: () => app.quit(),
   reportFailure: () => log.error("Backend shutdown failed after cleanup attempts."),
 }));
