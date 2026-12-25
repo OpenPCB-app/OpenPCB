@@ -220,13 +220,13 @@ describe("one placement per part", () => {
     for (const ghostFirst of [true, false]) {
       const { designId, parts, laidOut } = await layout(1);
       // Projection substitutes the part value. The row retains the library label.
-      const [stored] = storedRows(designId);
-      expect(stored!.id).toBe(laidOut.id);
-      const staged = { ...stored!, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
+      const stored = storedRows(designId)[0]!;
+      expect(stored.id).toBe(laidOut.id);
+      const staged = { ...stored, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
       if (ghostFirst) {
         getSharedSqlite().query("DELETE FROM designer_pcb_entities WHERE id = ?").run(laidOut.id);
         insertRow(designId, staged);
-        insertRow(designId, stored!);
+        insertRow(designId, stored);
       } else insertRow(designId, staged);
       const p = await board(designId);
       expect(p.placements).toEqual([laidOut]);

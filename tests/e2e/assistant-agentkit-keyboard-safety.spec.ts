@@ -116,7 +116,7 @@ test("shortcut letters in production text/select/dialog surfaces never mutate th
   await dispatch(page, { type: "place_gnd_port", positionNm: { x: 0, y: 0 } });
 
   await test.step("Assistant composer", async () => {
-    await page.getByTitle(/^Open the assistant \((?:⌘I|Ctrl\+I)\)$/).click();
+    await page.getByRole("tab", { name: "Assistant", exact: true }).click();
     const composer = page.getByPlaceholder("Ask about this design…");
     await expect(composer).toBeEnabled();
     await typeShortcuts(h, composer);
