@@ -9,7 +9,7 @@ import { PcbCanvas } from "./pcb/PcbCanvas";
 import { SchematicCanvas } from "./components/SchematicCanvas";
 import type { DesignerWorkspaceActions } from "./hooks/useDesignerWorkspace";
 
-const schematic: DesignerSchematicProjection = {
+const initialSchematic: DesignerSchematicProjection = {
   designId: "keyboard-fixture",
   revision: 1,
   parts: [],
@@ -30,19 +30,6 @@ async function dispatch(
   });
   return response.json() as Promise<DesignerDispatchResult>;
 }
-const actions = {
-  dispatchCommand: dispatch,
-  dispatchCommandsBatch: async (commands: DesignerCommand[]) => {
-    for (const command of commands) await dispatch(command);
-  },
-  setSelectedPartId: () => {},
-  setSelectedPartIds: () => {},
-  setSelectedLabelId: () => {},
-  setSelectedWireId: () => {},
-  setSelectedPinId: () => {},
-  setWireSourcePinId: () => {},
-  setError: () => {},
-} as unknown as DesignerWorkspaceActions;
 const request = { placementIds: ["placement"], nonce: 1 };
 
 export function KeyboardSafetyFixture() {
@@ -53,6 +40,39 @@ export function KeyboardSafetyFixture() {
   const [overlay, setOverlay] = useState(false);
   const [hint, setHint] = useState("");
   const [schematicZoom, setSchematicZoom] = useState(0);
+  const [schematic, setSchematic] = useState(initialSchematic);
+  const [actions] = useState(() => {
+    // Once a rotation is acknowledged the canvas reads the projection again.
+    // Keep it in sync even when the next key arrives after the request settles.
+    async function apply(command: DesignerCommand) {
+      const result = await dispatch(command);
+      if (result.ok && command.type === "rotate_primitive") {
+        setSchematic((current) => ({
+          ...current,
+          revision: result.revision,
+          primitives: current.primitives.map((primitive) =>
+            primitive.id === command.primitiveId
+              ? { ...primitive, rotationDeg: command.rotationDeg }
+              : primitive,
+          ),
+        }));
+      }
+      return result;
+    }
+    return {
+      dispatchCommand: apply,
+      dispatchCommandsBatch: async (commands: DesignerCommand[]) => {
+        for (const command of commands) await apply(command);
+      },
+      setSelectedPartId: () => {},
+      setSelectedPartIds: () => {},
+      setSelectedLabelId: () => {},
+      setSelectedWireId: () => {},
+      setSelectedPinId: () => {},
+      setWireSourcePinId: () => {},
+      setError: () => {},
+    } as unknown as DesignerWorkspaceActions;
+  });
   return (
     <div>
       <button
@@ -85,6 +105,9 @@ export function KeyboardSafetyFixture() {
       </div>
       <output aria-label="Tool hint">{hint}</output>
       <output aria-label="Schematic zoom">{schematicZoom}</output>
+      <output aria-label="Ground rotation">
+        {schematic.primitives[0]?.rotationDeg}
+      </output>
       <div ref={setParameters} data-testid="route-parameter-portal" />
       {overlay ? (
         <div role="dialog" aria-modal="true">

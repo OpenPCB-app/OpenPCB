@@ -236,13 +236,15 @@ test("schematic typing stays inert; focused select-all/delete dispatches once", 
   await root.focus();
   await inject(page, "a", { ctrlKey: true });
   await inject(page, "a", { metaKey: true });
+  const rotation = page.getByLabel("Ground rotation");
   await page.keyboard.press("r");
-  await expect.poll(() => state.commands.length).toBe(1);
+  await expect(rotation).toHaveText("90");
+  expect(state.commands).toHaveLength(1);
   await page.keyboard.press("Shift+r");
-  await expect.poll(() => state.commands.length).toBe(2);
+  await expect(rotation).toHaveText("0");
   expect(state.commands).toMatchObject([
-    { type: "rotate_primitive", rotationDeg: 90 },
-    { type: "rotate_primitive", rotationDeg: 270 },
+    { type: "rotate_primitive", primitiveId: "ground", rotationDeg: 90 },
+    { type: "rotate_primitive", primitiveId: "ground", rotationDeg: 0 },
   ]);
   state.commands.length = 0;
   const before = hash(state.model);
@@ -461,6 +463,8 @@ test("schematic primitive menu shows both rotation shortcuts", async ({
     }),
   ).toHaveText("Rotate 90° counter-clockwiseR");
   await rotate.click();
-  await expect.poll(() => state.commands.length).toBe(1);
-  expect(state.commands[0]?.type).toBe("rotate_primitive");
+  await expect(page.getByLabel("Ground rotation")).toHaveText("270");
+  expect(state.commands).toMatchObject([
+    { type: "rotate_primitive", primitiveId: "ground", rotationDeg: 270 },
+  ]);
 });
