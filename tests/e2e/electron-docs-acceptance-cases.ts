@@ -153,6 +153,8 @@ export function registerNativeDocsAcceptanceTests(
       timeout: 250,
     });
     await expect(undo).toBeEnabled({ timeout: 250 });
+    // TipTap returns focus from the toolbar on the next animation frame.
+    await expect(editor(current)).toBeFocused();
     await current.page.keyboard.press(lineStart);
     await expect(bold).toHaveAttribute("aria-pressed", "false", {
       timeout: 250,
