@@ -4,6 +4,7 @@
  */
 import {
   GLYPH_ADVANCE,
+  hasGlyph,
   GLYPH_CAP_HEIGHT,
   textToStrokes,
 } from "../pcb/artwork/stroke-font";
@@ -36,7 +37,10 @@ function overbars(source: string): {
 } {
   const bars: Array<[number, number]> = [];
   let text = "";
-  let rest = source;
+  // Keep unsupported labels distinguishable in offline review pictures.
+  // Expand before measuring so bars and alignment still follow the ink.
+  let rest = Array.from(source.normalize("NFC"), (ch) => hasGlyph(ch) || ch === "~" || ch === "{" || ch === "}"
+    ? ch : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`).join("");
   for (let m; (m = /~\{([^{}]*)\}/.exec(rest)); ) {
     text += rest.slice(0, m.index);
     if (m[1]!.length > 0) bars.push([text.length, text.length + m[1]!.length]);

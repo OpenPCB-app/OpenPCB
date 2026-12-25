@@ -32,7 +32,7 @@ import {
   followLabels,
   labelAttachments,
 } from "../../../../shared/schematic-routing/label-anchors";
-import { portBoxNm } from "../../../../shared/schematic-routing/port-extent";
+import { overlappingItems, portBoxNm } from "../../../../shared/schematic-routing/port-extent";
 import { findPortPlace, LONGEST_LEAD_NM, portSymbolFor, type PortSymbol } from "../../../../shared/schematic-routing/port-place";
 import { SCHEMATIC_GRID_NM, snapPointNm } from "../../../../shared/domain/editor-grid";
 import { CircuitChangeRefusal, netPartitionChanged } from "../net-merge-guard";
@@ -425,15 +425,16 @@ function portHomes(
 
 /**
  * The drawing with every stray port back beside its pin. A port keeps its place
- * while it is within reach of the pin; one that was left behind, or dragged off,
+ * while it is clear and within reach of the pin; one that was left behind, or dragged off,
  * would pull a wire across the sheet and make its part take up all that room.
  */
 function withoutStrayPorts(projection: DesignerSchematicProjection): DesignerSchematicProjection {
   const pinAt = pinPositions(projection);
   const homes = portHomes(projection, pinAt);
+  const covered = new Set(overlappingItems(projection).flat());
   const strays = homes.filter(([port, pinId]) => {
     const pin = pinAt.get(pinId)!;
-    return Math.abs(port.positionNm.x - pin.x) + Math.abs(port.positionNm.y - pin.y) > LONGEST_LEAD_NM;
+    return covered.has(port.id) || Math.abs(port.positionNm.x - pin.x) + Math.abs(port.positionNm.y - pin.y) > LONGEST_LEAD_NM;
   });
   if (strays.length === 0) return projection;
   const strayIds = new Set(strays.map(([port]) => port.id));

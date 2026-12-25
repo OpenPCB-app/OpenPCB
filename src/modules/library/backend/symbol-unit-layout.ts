@@ -204,9 +204,18 @@ function drawUnit(
   unit: number,
   ownsPin: (pin: { unit: number }) => boolean,
 ): SymbolRenderModel {
+  // KiCad conversion 0 is shared. Project intake normalises a selected
+  // alternate to 1. Never paint the De Morgan body over the default one.
   const shapes = symbol.bodyGraphics.filter(
-    (graphic) => graphic.unit === unit || graphic.unit === 0,
+    (graphic) => (graphic.unit === unit || graphic.unit === 0) && (graphic.convert ?? 0) <= 1,
   );
+  // The historical bundled 74HC00 inherited both 74LS00 drawings without
+  // conversion tags. Only repair this exact legacy sequence. The first arc
+  // and polyline form the NAND body, the output pin carries the inversion.
+  if (symbol.name === "74HC00" && unit <= 4 && shapes.every((g) => g.convert === undefined) &&
+      shapes.map((g) => g.node[0]).join(" ") === "arc polyline arc polyline polyline arc arc polyline") {
+    shapes.splice(2);
+  }
   const visiblePins = symbol.pins.filter((pin) => ownsPin(pin) && !pin.hidden);
   if (shapes.length === 0 && visiblePins.length > 0) {
     shapes.push({ unit, convert: 0, node: boxAroundPins(visiblePins) });

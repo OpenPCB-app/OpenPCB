@@ -104,6 +104,8 @@ describe("placing a multi-unit part", () => {
     const design = await sdk.createDesign({ name: "gates" });
     const part = await place(design.id, "74HC00");
 
+    // One curved front per NAND gate, no second (De Morgan) outline.
+    expect(part.symbol.preview.graphics.filter((g) => g.kind === "arc3")).toHaveLength(4);
     expect(tips(part).size).toBe(14);
     expect(nets(await read(design.id), part)).toHaveLength(14);
     expectDrawingToMatchPins(part);

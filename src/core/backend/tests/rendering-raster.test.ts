@@ -162,6 +162,20 @@ describe("raster canvas coverage", () => {
 });
 
 describe("raster text", () => {
+  test("umlauts and sharp s keep their glyphs and missing letters remain identifiable", () => {
+    const ink = (text: string) => {
+      const canvas = new RasterCanvas(210, 40, 0);
+      drawRasterText(canvas, text, 105, 20, { sizePx: 20, color: WHITE });
+      return canvas.pixels;
+    };
+    expect(ink("ö")).not.toEqual(ink("o"));
+    expect(ink("ö")).toEqual(ink("o\u0308"));
+    expect(ink("ß")).not.toEqual(ink("ö"));
+    expect(rasterTextWidth("ßö", 20)).toBe(rasterTextWidth("ab", 20));
+    expect(ink("电")).toEqual(ink("U+7535"));
+    expect(ink("电")).not.toEqual(ink("源"));
+  });
+
   test("ink stays inside the box the width function promises", () => {
     for (const vertical of [false, true]) {
       const canvas = new RasterCanvas(200, 200, 0);

@@ -124,6 +124,14 @@ describe("board picture geometry", () => {
     expect(bottomX).toBeLessThan(bottom.widthPx / 2);
   });
 
+  test("the legend distinguishes two pours on one layer by net", () => {
+    const board = planeBoard();
+    board.zones.push(polygonZoneRow("power", "F.Cu", "vcc", box(-5, -9, 15, 6), { priority: 1 }));
+    const planes = draw("two-planes", board, bare).legend.filter((entry) => entry.label.startsWith("F.Cu zone"));
+    expect(planes.map((entry) => entry.label)).toEqual(["F.Cu zone GND", "F.Cu zone +5V"]);
+    expect(planes[0]!.color).not.toBe(planes[1]!.color);
+  });
+
   test("a zone is tinted and its holes stay empty", () => {
     const image = draw("zone", planeBoard(), bare);
     const zone = image.colorAt(-15, -8);

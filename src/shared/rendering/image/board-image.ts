@@ -148,7 +148,10 @@ function copperColor(layer: PcbCopperLayerId): Rgb {
   const fixed = COPPER_COLORS[layer];
   if (fixed !== undefined) return fixed;
   // Golden-angle steps keep neighbouring inner layers far apart in hue.
-  const hue = (Number(/\d+/.exec(layer)?.[0] ?? 0) * 137.508) % 360;
+  return hueColor(Number(/\d+/.exec(layer)?.[0] ?? 0) * 137.508);
+}
+
+function hueColor(hue: number): Rgb {
   let color = 0;
   for (const [offset, shift] of [
     [0, 16],
@@ -473,6 +476,23 @@ export function drawBoardImage(
       );
     }
   }
+  // Composite once per net so same-net overlaps never darken. Stable
+  // ordering keeps the legend and the fill in agreement across highlights.
+  const planeGroups = new Map(copper.map((layer) => {
+    const onLayer = pours.filter(({ zone }) => zone.layer === layer);
+    const groups = new Map<string | null, typeof onLayer>();
+    for (const pour of onLayer) {
+      const key = pour.zone.netId ?? null;
+      const group = groups.get(key) ?? [];
+      group.push(pour);
+      groups.set(key, group);
+    }
+    const planes = [...groups.keys()].sort().map((netId, index) => ({
+      netId, pours: groups.get(netId)!,
+      color: index === 0 ? copperColor(layer) : hueColor(137.508 * index),
+    }));
+    return [layer, planes] as const;
+  }));
   const zoneLayers = new Set(pours.map((pour) => pour.zone.layer)).size;
   const zoneAlpha = ZONE_ALPHA * Math.min(1, 2 / Math.max(1, zoneLayers));
   const ratsnest = options.ratsnest === false ? [] : projection.ratsnest;
@@ -489,16 +509,10 @@ export function drawBoardImage(
   };
   for (const layer of [...farToNear].reverse()) {
     legendAdd(layer, copperColor(layer));
-    const zones = pours.filter((pour) => pour.zone.layer === layer);
-    if (zones.length > 0) {
-      const nets = new Set(
-        zones.map(
-          ({ zone }) => projection.netNames[zone.netId ?? ""] ?? "no net",
-        ),
-      );
+    for (const { netId, color } of planeGroups.get(layer) ?? []) {
       legendAdd(
-        `${layer} zone ${nets.size > 3 ? `(${nets.size} nets)` : [...nets].join(", ")}`,
-        mixColor(SUBSTRATE, copperColor(layer), zoneAlpha),
+        `${layer} zone ${projection.netNames[netId ?? ""] ?? "no net"}`,
+        mixColor(SUBSTRATE, color, zoneAlpha),
       );
     }
     const pad = records.pads.find(
@@ -575,15 +589,16 @@ export function drawBoardImage(
   // or not another layer's plane covers it.
   for (const layer of farToNear) {
     for (const lit of passes) {
-      for (const { zone, result } of pours) {
-        if (zone.layer !== layer || isLit(zone.netId) !== lit) continue;
-        for (const island of result.islands) {
-          for (const ring of island.rings) plot.addRing(ring);
+      for (const plane of planeGroups.get(layer) ?? []) {
+        if (isLit(plane.netId) !== lit) continue;
+        for (const { result } of plane.pours) {
+          for (const island of result.islands) {
+            for (const ring of island.rings) plot.addRing(ring);
+          }
+          canvas.unite("evenodd");
         }
-        // Zones of one net pour over each other.
-        canvas.unite("evenodd");
+        canvas.fillUnion(shade(plane.color, lit), zoneAlpha);
       }
-      canvas.fillUnion(shade(copperColor(layer), lit), zoneAlpha);
     }
   }
   for (const lit of passes) {
