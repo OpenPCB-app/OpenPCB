@@ -12,7 +12,7 @@ import {
   type NativeProfile,
   type NativeSession,
 } from "./electron-native-helpers";
-import { expectCanvasGeometry } from "./support/offline-canvas";
+import { canvasFillsArea, expectCanvasGeometry } from "./support/offline-canvas";
 
 /*
  * OPENPCB-53 (H05) native cold-offline: a fresh profile whose session denies
@@ -137,20 +137,7 @@ test.describe("Native cold-offline EDA text", () => {
   async function readyCanvas(area: Locator): Promise<Locator> {
     const canvas = area.locator("canvas").first();
     // A newly mounted HTML canvas is visible at 300x150 before R3F measures its container.
-    await expect
-      .poll(async () => {
-        const [actual, expected] = await Promise.all([
-          canvas.boundingBox(),
-          area.boundingBox(),
-        ]);
-        return (
-          !!actual &&
-          !!expected &&
-          Math.abs(actual.width - expected.width) < 2 &&
-          Math.abs(actual.height - expected.height) < 2
-        );
-      })
-      .toBe(true);
+    await expect.poll(() => canvasFillsArea(area)).toBe(true);
     await session.page.evaluate(
       () =>
         new Promise<void>((resolve) =>
