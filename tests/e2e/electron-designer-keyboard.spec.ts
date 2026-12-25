@@ -79,7 +79,7 @@ test.describe("Native schematic history shortcuts", () => {
   async function focusCanvas() {
     await session.page.getByLabel("Schematic canvas", { exact: true }).focus();
   }
-  test("Cmd+Z and Redo restore geometry while text fields and active placement keep their own keys", async () => {
+  test("Undo and Redo restore geometry while text fields and active placement keep their own keys", async () => {
     const requests: string[] = [];
     session.page.on("request", (request) => {
       if (
@@ -92,21 +92,21 @@ test.describe("Native schematic history shortcuts", () => {
     await expect(
       session.page.getByRole("button", { name: "Undo", exact: true }),
     ).toBeEnabled();
-    await session.page.keyboard.press("Meta+z");
+    await session.page.keyboard.press("ControlOrMeta+z");
     await expect
       .poll(async () => (await projection()).primitives.length)
       .toBe(0);
     await expect(
       session.page.getByRole("button", { name: "Redo", exact: true }),
     ).toBeEnabled();
-    await session.page.keyboard.press("Meta+Shift+z");
+    await session.page.keyboard.press("ControlOrMeta+Shift+z");
     await expect
       .poll(async () => (await projection()).primitives.length)
       .toBe(1);
     await expect(
       session.page.getByRole("button", { name: "Undo", exact: true }),
     ).toBeEnabled();
-    await session.page.keyboard.press("Meta+z");
+    await session.page.keyboard.press("ControlOrMeta+z");
     await expect
       .poll(async () => (await projection()).primitives.length)
       .toBe(0);
@@ -124,7 +124,7 @@ test.describe("Native schematic history shortcuts", () => {
       exact: true,
     });
     await filter.fill("temporary query");
-    await filter.press("Meta+z");
+    await filter.press("ControlOrMeta+z");
     expect((await projection()).revision).toBe(5);
     expect(requests).toHaveLength(4);
     await filter.fill("");
@@ -133,14 +133,14 @@ test.describe("Native schematic history shortcuts", () => {
     await expect(
       session.page.getByRole("button", { name: "Undo", exact: true }),
     ).toBeEnabled();
-    await session.page.keyboard.press("Meta+z");
+    await session.page.keyboard.press("ControlOrMeta+z");
     expect((await projection()).revision).toBe(5);
     expect(requests).toHaveLength(4);
     await session.page.keyboard.press("Escape");
     await expect(
       session.page.getByRole("button", { name: "Undo", exact: true }),
     ).toBeEnabled();
-    await session.page.keyboard.press("Meta+z");
+    await session.page.keyboard.press("ControlOrMeta+z");
     await expect
       .poll(async () => (await projection()).primitives.length)
       .toBe(0);

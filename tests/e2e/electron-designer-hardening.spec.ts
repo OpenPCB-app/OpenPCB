@@ -429,7 +429,11 @@ test.describe("Native Designer command ordering", () => {
     await undo.click();
     try {
       await arrived;
-      await expect(undo).toBeDisabled();
+      // Each press queues one step. The pending request must stay the only
+      // one sent, and a conflict must prevent the next step from running.
+      await expect(undo).toBeEnabled();
+      await undo.click();
+      expect(requests).toHaveLength(1);
       const response = await fetch(
         `${session.backend}/api/modules/designer/designs/${designId}/commands`,
         {
