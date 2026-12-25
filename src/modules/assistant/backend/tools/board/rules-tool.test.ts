@@ -150,7 +150,8 @@ describe("pcb_set_rules", () => {
     // Both values together are fine.
     expect((await setRules({ minimums: { track_width_mm: 0.15 }, classes: [{ name: "Power", track_width_mm: 0.15 }] })).data.status).toBe("applied");
     const idle = await setRules({ classes: [{ name: "GND", clearance_mm: 0.15 }] });
-    expect(idle.data.rules_without_effect).toEqual(["class GND clearance_mm 0.15: the board clearances ask for 0.25 mm or more, and the larger one counts. Lower those to go closer."]);
+    expect(idle.data.weakened_checks).toBeUndefined();
+    expect(idle.data.rules_without_effect).toEqual(["class GND clearance_mm 0.15: the board clearances ask for 0.25 mm or more, and the larger one counts. To relax the board clearance for this class, use a scoped clearance rule. The board floor still applies."]);
     // The board floor is 0.1 mm, which is also what the preset makes.
     const floored = await setRules({ clearances: { via_to_via_mm: 0.05 } });
     expect(floored.data.rules_without_effect).toEqual(["clearances.via_to_via_mm 0.05: minimums.clearance_floor_mm is 0.1 mm, and nothing goes below it."]);

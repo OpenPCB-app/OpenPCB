@@ -1,3 +1,4 @@
+import { widthOn } from "./rules";
 import { directionOf, turnBetween } from "./grid";
 import {
   ALL_EXITS,
@@ -330,14 +331,14 @@ function isClear(
         vias: other.vias,
       };
       if (router.conflictPoint(mine, copper)) return false;
-    } else if (crowdsOwn(segments, theirs, profile.widthMm * NM, atEnd)) {
+    } else if (crowdsOwn(segments, theirs, widthOn(profile, router.grid.layers[layer]!) * NM, atEnd)) {
       return false;
     }
   }
   return !crowdsOwn(
     segments,
     router.boardTracks(task.net),
-    profile.widthMm * NM,
+    widthOn(profile, router.grid.layers[layer]!) * NM,
     atEnd,
   );
 }

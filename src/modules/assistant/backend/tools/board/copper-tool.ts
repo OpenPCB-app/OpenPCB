@@ -3,6 +3,7 @@ import type { AiTool } from "agentkit/core";
 import type { DesignerBatchableCommand, DesignerPcbCommitRouteCommand, DesignerPcbMoveCopperCommand, DesignerPcbProjection, DesignerPcbUpdateTraceCommand, DesignerPcbUpdateViaCommand, PcbCopperLayerId, PcbTrace, PcbVia } from "../../../../../sdks/designer";
 import { projectPointToSegment } from "../../../../../shared/pcb-geometry/segment-predicates";
 import { boardTool, readBoard, runBoardEdit, withProblems, type BoardToolDeps } from "./board-edit";
+import { presetOf } from "./rule-checks";
 import { fitTo45 } from "./track-path";
 import { changedCopper } from "./changed-items";
 import { clearNames } from "./printed-names";
@@ -39,7 +40,7 @@ export function copperTool(deps: BoardToolDeps): AiTool {
       vias: { type: "array", maxItems: 1000, items: { type: "object", required: ["net", "x_mm", "y_mm"], additionalProperties: false, properties: {
         net: { type: "string" }, x_mm: { type: "number" }, y_mm: { type: "number" },
         diameter_mm: { type: "number", exclusiveMinimum: 0 }, drill_mm: { type: "number", exclusiveMinimum: 0 },
-        from_layer: { type: "string" }, to_layer: { type: "string" }, type: { type: "string", enum: ["through", "blind", "buried", "micro"], description: "Default through." } } } },
+        from_layer: { type: "string" }, to_layer: { type: "string" }, type: { type: "string", enum: ["through", "blind", "buried", "micro"], description: "Only through vias can be exported." } } } },
       change_tracks: { type: "array", items: { type: "object", required: ["id"], additionalProperties: false, properties: {
         id: { type: "string" }, net: NEW_NET, width_mm: { type: "number", exclusiveMinimum: 0 }, layer: { type: "string" }, points: { type: "array", minItems: 2, items: POINT } } } },
       change_vias: { type: "array", items: { type: "object", required: ["id"], additionalProperties: false, properties: {
@@ -165,6 +166,15 @@ function newTrace(board: BoardModel, track: NewTrack, index: number): DesignerPc
 
 function newVia(board: BoardModel, via: NewVia): DesignerPcbCommitRouteCommand["vias"][number] {
   const netId = board.netId(via.net);
+  const preset = presetOf(board.pcb.board);
+  if (via.type && via.type !== "through") {
+    const limit = preset && !preset.viaTypes.has(via.type) ? `${preset.name} does not offer ${via.type} vias. ` : "";
+    throw new BoardInputError(`${limit}OpenPCB exports through drills only. Use a through via from F.Cu to B.Cu.`);
+  }
+  if ((via.from_layer && board.layer(via.from_layer) !== "F.Cu") ||
+      (via.to_layer && board.layer(via.to_layer) !== "B.Cu")) {
+    throw new BoardInputError("A through via must run from F.Cu to B.Cu.");
+  }
   return { centerMm: { x: via.x_mm, y: via.y_mm }, netId, netClassId: board.netClass(netId).id,
     ...(via.diameter_mm === undefined ? {} : { diameterMmOverride: via.diameter_mm }), ...(via.drill_mm === undefined ? {} : { drillMmOverride: via.drill_mm }),
     ...(via.from_layer ? { fromLayer: board.layer(via.from_layer) } : {}), ...(via.to_layer ? { toLayer: board.layer(via.to_layer) } : {}),

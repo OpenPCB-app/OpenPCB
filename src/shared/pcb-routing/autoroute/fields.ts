@@ -2,7 +2,7 @@ import { regionContainsPoint } from "../../pcb-geometry/board-region";
 import type { LegalityContext } from "../../drc/drc-context";
 import type { RouteGrid } from "./grid";
 import type { ObstacleIndex } from "./obstacles";
-import type { RouteProfile } from "./rules";
+import { widthOn, type RouteProfile } from "./rules";
 import { NM, rasterShape } from "./shape";
 
 /** Owner value of a node nobody may use. */
@@ -44,6 +44,8 @@ export function buildFields(
     const maskReach = index.reach("mask", profile.index);
     const trackReach = index.reach("track", profile.index);
     const viaReach = index.reach("via", profile.index);
+    // Every nonzero track or mask reach includes half the indexed width.
+    const spare = grid.layers.map((layer) => (profile.widthMm - widthOn(profile, layer)) * NM / 2);
     index.obstacles.forEach((o, i) => {
       const owner = o.passNetId === null ? BLOCKED : netIndex(o.passNetId);
       for (const [field, reach] of [
@@ -54,7 +56,7 @@ export function buildFields(
         for (let l = 0; l < grid.layers.length; l += 1) {
           if ((o.layerMask & gridBits[l]!) === 0) continue;
           const base = l * grid.cells;
-          rasterShape(grid, o.shape, reach, (from, to) =>
+          rasterShape(grid, o.shape, reach - spare[l]!, (from, to) =>
             claim(field, base + from, base + to, owner),
           );
         }

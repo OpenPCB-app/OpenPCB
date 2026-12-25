@@ -170,7 +170,7 @@ export function checkSignalIntegrity(ctx: DrcContext): DrcViolationDraft[] {
       if (path.kind !== "undefined") continue;
       if (path.reason === "open" || path.reason === "terminals") continue;
       out.push(
-        undefinedRow(ctx, dp, anchor, netId, path.reason, pCopper, nCopper),
+        undefinedRow(ctx, dp, anchor, netId, path.reason, pCopper, nCopper, path.locationMm),
       );
     }
 
@@ -366,6 +366,7 @@ function undefinedRow(
   reason: string,
   pCopper: ReturnType<typeof pathCopper>,
   nCopper: ReturnType<typeof pathCopper>,
+  locationMm?: PcbPointMm,
 ): DrcViolationDraft {
   const netName = ctx.netNames[netId] ?? netId;
   return {
@@ -375,7 +376,7 @@ function undefinedRow(
       `${undefinedReasonText(reason)}; the pair's length skew cannot be judged`,
     anchors: [anchor, { kind: "net", netId }],
     ...locationOf(
-      firstPointOf(netId === dp.pNetId ? pCopper : nCopper) ??
+      locationMm ?? firstPointOf(netId === dp.pNetId ? pCopper : nCopper) ??
         canonicalFirstPoint(dp, pCopper, nCopper),
     ),
   };

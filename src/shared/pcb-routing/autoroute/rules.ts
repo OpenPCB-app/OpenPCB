@@ -33,7 +33,10 @@ export interface RouteProfile {
   /** Any net of the profile; the resolver answers alike for all of them. */
   netId: string;
   netClassId: string;
+  /** Upper bound for spatial indexing. Use widthOn for actual copper. */
   widthMm: number;
+  widthsMm: ReadonlyMap<PcbCopperLayerId, number>;
+  minimumsMm: ReadonlyMap<PcbCopperLayerId, number>;
   /** What no track may be thinner than, a neck at a pad included. */
   leastWidthMm: number;
   /** What the net's current asks for on each layer, if a current is given. */
@@ -41,6 +44,10 @@ export interface RouteProfile {
   viaDiameterMm: number;
   viaDrillMm: number;
   edgeMm: number;
+}
+
+export function widthOn(profile: RouteProfile, layer: PcbCopperLayerId): number {
+  return profile.widthsMm.get(layer) ?? profile.widthMm;
 }
 
 const isOuter = (layer: PcbCopperLayerId): boolean =>
@@ -79,7 +86,7 @@ export class RuleBook {
     const netRules = this.ctx.board.drcRules?.filter((rule) =>
       rule.scopes.some((s) => s.kind === "net" && s.netIds.includes(netId)),
     );
-    const key = JSON.stringify([sizes, netRules?.map((r) => r.id) ?? []]);
+    const key = JSON.stringify([sizes, [...sizes.widthsMm], [...sizes.minimumsMm], netRules?.map((r) => r.id) ?? []]);
     let profile = this.byKey.get(key);
     if (!profile) {
       profile = { index: this.profiles.length, netId, ...sizes };
@@ -119,14 +126,10 @@ export class RuleBook {
       return mm;
     };
 
-    const leastWidthMm = Math.max(
-      ...this.layers.map((layer) =>
-        Math.max(
-          fabPresetOn(layer, ctx.board)?.minTraceWidthMm ?? 0,
-          scalar("trackWidth", [layer]),
-        ),
-      ),
-    );
+    const floors = this.layers.map((layer) => Math.max(
+      fabPresetOn(layer, ctx.board)?.minTraceWidthMm ?? 0,
+      scalar("trackWidth", [layer]),
+    ));
     const currentWidthsMm = new Map<PcbCopperLayerId, number>();
     const electrical = ctx.designRules.electrical;
     const currentA = cls?.currentA ?? 0;
@@ -192,7 +195,17 @@ export class RuleBook {
       ["class", cls?.traceWidthMm ?? 0, "NETCLASS_TRACE_WIDTH"],
       ["current", currentWidthMm, "TRACE_CURRENT_WIDTH"],
     ];
-    const widthMm = size(request.widthMm, leastWidthMm, "width", widths);
+    // An override is for every allowed layer and must satisfy every hard
+    // floor. With no override, choose both full width and neck floor locally.
+    const widthMm = size(request.widthMm, Math.max(...floors), "width", widths);
+    const widthsMm = new Map<PcbCopperLayerId, number>();
+    const minimumsMm = new Map<PcbCopperLayerId, number>();
+    this.layers.forEach((layer, i) => {
+      const current = currentWidthsMm.get(layer) ?? 0;
+      const minimum = floorOf(floors[i]!, [widths[0]!, ["current", current, "TRACE_CURRENT_WIDTH"]]);
+      minimumsMm.set(layer, minimum);
+      widthsMm.set(layer, request.widthMm ?? Math.max(minimum, cls?.traceWidthMm ?? 0, current));
+    });
     const viaDrillMm = size(request.viaDrillMm, leastDrillMm, "via-drill", [
       ["class", cls?.viaDrillMm ?? 0, "NETCLASS_VIA_DRILL"],
     ]);
@@ -211,7 +224,9 @@ export class RuleBook {
     return {
       netClassId,
       widthMm,
-      leastWidthMm: floorOf(leastWidthMm, widths),
+      widthsMm,
+      minimumsMm,
+      leastWidthMm: Math.min(...minimumsMm.values()),
       currentWidthsMm,
       viaDrillMm,
       viaDiameterMm:

@@ -35,7 +35,7 @@ export function tuneTool(deps: BoardToolDeps): AiTool {
     description: "Make routed tracks longer with meanders until they have the length they need: one net to a target, all nets of a length group to its target or its longest net, or the shorter net of a differential pair to the longer one. " +
       "Lengths are those of the design rule check: along the tracks between the edges of pads and vias, plus the board thickness for each through via. " +
       "The meanders go on straight pieces with free space beside them, as large as fits; nets within the tolerance stay as they are. Where the two nets of a pair run side by side it only adds small teeth on the outer side, so the pair stays coupled, and says so. " +
-      "If there is not enough room, nothing is stored and the result gives the length each net could reach. It cannot make a net shorter: route that one again. " +
+      "For a group, saves members that fit in one edit and reports the others unchanged. A net or pair that cannot fit is left unchanged. It cannot make a net shorter: route that one again. " +
       "Set pairs and groups with pcb_set_rules; route the nets fully first (pcb_route, pcb_route_pair).",
     properties: {
       net: { type: "string", description: "One net; needs target_mm." },
@@ -43,7 +43,7 @@ export function tuneTool(deps: BoardToolDeps): AiTool {
       group: { type: "string", description: "Name of a length group." },
       target_mm: { type: "number", exclusiveMinimum: 0, description: "Length to reach. For a group it replaces the group's own target." },
       tolerance_mm: { type: "number", minimum: 0, description: `Nets this close to the target stay as they are. Default: the tolerance of the group or the largest length difference of the pair; ${NET_TOLERANCE_MM} for a net.` },
-      amplitude_mm: { type: "number", exclusiveMinimum: 0, description: `Farthest a meander reaches from the track. Default ${AMPLITUDE_MM}. More gives more length.` },
+      amplitude_mm: { type: "number", exclusiveMinimum: 0, description: `Farthest a meander reaches from the track. Default ${AMPLITUDE_MM}.` },
       spacing_mm: { type: "number", exclusiveMinimum: 0, description: `Between two neighbouring legs, centre to centre. Default ${SPACING_MM}, or the least that the width and the clearance allow if that is more.` },
       area: { ...AREA_SCHEMA, description: "Only bend tracks inside this rectangle." },
     },
@@ -53,23 +53,23 @@ export function tuneTool(deps: BoardToolDeps): AiTool {
       const job = jobOf(board, wanted);
       const { traces, rows, short } = tune(board, job, wanted);
       const facts = { ...job.facts, target_mm: mm(job.targetMm), tolerance_mm: job.toleranceMm };
-      if (short.length) {
-        return refusal(context, "no_room", `Nothing was changed. ${short.map((row) => `${row.net} has ${row.before_mm} mm and can reach ${row.reachable_mm} mm at most, the target is ${mm(job.targetMm)} mm.`).join(" ")} ` +
-          "Make room beside its tracks, allow a larger amplitude_mm or a smaller spacing_mm" + (args.area ? ", or give a larger area." : ", or route the net with a longer way."),
+      const blocked = short.map((row) => `${row.net} has ${row.before_mm} mm and could reach ${row.reachable_mm} mm in this search. Target ${mm(job.targetMm)} mm. ${row.blocked_by}`);
+      if (short.length && (!job.facts.group || !traces.length)) {
+        return refusal(context, "no_room", `Nothing was changed. ${[...blocked, ...job.problems].join(" ")}`,
           { status: "refused", design_revision: board.pcb.revision, tuning: { ...facts, nets: rows } });
       }
-      const missed: string[] = [];
+      const missed: string[] = [...blocked];
       const longer = rows.filter((row) => row.bends).length;
       const outcome = await runBoardEdit(deps, context, designer, input, { toolName: "pcb_tune_length", before: board,
         commands: traces.length ? [{ type: "pcb_move_copper", traces: traces.map(({ id, pointsNm }) => ({ traceId: id, pointsNm })), vias: [] }] : [],
-        summary: [[longer, `made longer to ${mm(job.targetMm)} mm`], [rows.length - longer, `within ${job.toleranceMm} mm of ${mm(job.targetMm)} mm already`]].flatMap(([amount, what]) => amount ? [`${count(Number(amount), "net")} ${what}`] : []).join(", ") + ".",
+        summary: [[longer, `made longer to ${mm(job.targetMm)} mm`], [short.length, "left unchanged outside tolerance"], [rows.length - longer - short.length, `within ${job.toleranceMm} mm of ${mm(job.targetMm)} mm already`]].flatMap(([amount, what]) => amount ? [`${count(Number(amount), "net")} ${what}`] : []).join(", ") + ".",
         describe: (after) => {
           const review = measuredBoard(after);
           if (job.facts.pair === undefined) missed.push(...unequalPairs(review, rows.filter((row) => row.bends).map((row) => row.net)));
           return { tuning: { ...facts, nets: rows.map((row) => {
             const path = review.netPath(board.netId(row.net));
             const afterMm = path.kind === "defined" ? path.lengthMm : null;
-            if (afterMm === null || Math.abs(afterMm - job.targetMm) > job.toleranceMm + 1e-6) missed.push(`${row.net} measures ${afterMm === null ? "no single length" : `${mm(afterMm)} mm`} now, outside ${mm(job.targetMm)} +/- ${job.toleranceMm} mm.`);
+            if (!row.blocked_by && (afterMm === null || Math.abs(afterMm - job.targetMm) > job.toleranceMm + 1e-6)) missed.push(`${row.net} measures ${afterMm === null ? "no single length" : `${mm(afterMm)} mm`} now, outside ${mm(job.targetMm)} +/- ${job.toleranceMm} mm.`);
             return { ...row, after_mm: afterMm === null ? null : mm(afterMm) };
           }) } };
         } });
@@ -151,7 +151,7 @@ function jobOf(board: BoardModel, args: TuneArgs): Job {
   return { facts: { group: group.name }, netIds: netIds.filter((id) => lengths.has(id)), lengths, targetMm: target.targetMm, toleranceMm: args.tolerance_mm ?? group.toleranceMm, problems: [...missing, ...branchNote()] };
 }
 
-interface Row { net: string; before_mm: number; reachable_mm?: number; bends?: number; layers?: PcbCopperLayerId[]; on_coupled_stretch?: string }
+interface Row { net: string; before_mm: number; reachable_mm?: number; blocked_by?: string; bends?: number; layers?: PcbCopperLayerId[]; on_coupled_stretch?: string }
 
 function tune(board: BoardModel, job: Job, args: TuneArgs): { traces: PcbTrace[]; rows: Row[]; short: Row[] } {
   const area = areaBox(args.area);
@@ -166,10 +166,20 @@ function tune(board: BoardModel, job: Job, args: TuneArgs): { traces: PcbTrace[]
     rows.push(row);
     const extraMm = job.targetMm - lengthMm;
     if (Math.abs(extraMm) <= job.toleranceMm) continue;
-    if (extraMm < 0) throw new BoardInputError(`${row.net} is ${mm(lengthMm)} mm long, ${mm(-extraMm)} mm more than the target of ${mm(job.targetMm)} mm. Meanders only add length: route it on a shorter way, or raise the target.`);
-    const found = bendsFor(new BoardModel(pcb, board.courtyards), netId, extraMm, job.toleranceMm, args, area, pairs.find((item) => item.pNetId === netId || item.nNetId === netId) ?? null);
+    let found: ReturnType<typeof bendsFor>;
+    try {
+      if (extraMm < 0) throw new BoardInputError(`${row.net} is ${mm(lengthMm)} mm long, ${mm(-extraMm)} mm more than the target of ${mm(job.targetMm)} mm. Meanders only add length: route it on a shorter way, or raise the target.`);
+      found = bendsFor(new BoardModel(pcb, board.courtyards), netId, extraMm, job.toleranceMm, args, area, pairs.find((item) => item.pNetId === netId || item.nNetId === netId) ?? null);
+    } catch (error) {
+      if (!job.facts.group || !(error instanceof BoardInputError)) throw error;
+      row.blocked_by = error.message;
+      row.reachable_mm = row.before_mm;
+      short.push(row);
+      continue;
+    }
     if (Math.abs(found.gainMm - extraMm) > Math.max(job.toleranceMm, 0.001)) {
       row.reachable_mm = mm(lengthMm + found.gainMm);
+      row.blocked_by = found.reason;
       short.push(row);
       continue;
     }
@@ -204,11 +214,11 @@ function runsOf(pcb: DesignerPcbProjection, path: Extract<NetPath, { kind: "defi
   return runs.sort((a, b) => b.toNm - b.fromNm - (a.toNm - a.fromNm));
 }
 
-function bendsFor(board: BoardModel, netId: string, extraMm: number, toleranceMm: number, args: TuneArgs, area: Box | null, pair: ResolvedDiffPair | null): { bends: Bend[]; gainMm: number; beside: string | null } {
+function bendsFor(board: BoardModel, netId: string, extraMm: number, toleranceMm: number, args: TuneArgs, area: Box | null, pair: ResolvedDiffPair | null): { bends: Bend[]; gainMm: number; beside: string | null; reason: string } {
   const { pcb } = board;
   const review = measuredBoard(board);
   const path = review.netPath(netId);
-  if (path.kind !== "defined") return { bends: [], gainMm: 0, beside: null };
+  if (path.kind !== "defined") return { bends: [], gainMm: 0, beside: null, reason: whyNoLength(path) };
   const rooms = new Map<number, CopperRoom>();
   const widthOf = new Map(pcb.traces.map((trace) => [trace.id, trace.widthMm]));
   const roomFor = (traceId: string) => {
@@ -235,19 +245,28 @@ function bendsFor(board: BoardModel, netId: string, extraMm: number, toleranceMm
     }
     return least;
   };
+  const limits = new Set<string>();
+  const blocked = (reason: string) => {
+    limits.add(reason);
+    return false;
+  };
   const fits = (coupled: boolean) => (run: TuneRun, points: readonly PointNm[]) => {
     const base = [points[0]!, points.at(-1)!];
-    if (area && points.some(({ x, y }) => x < area.minX * NM_PER_MM || x > area.maxX * NM_PER_MM || y < area.minY * NM_PER_MM || y > area.maxY * NM_PER_MM)) return false;
+    if (area && points.some(({ x, y }) => x < area.minX * NM_PER_MM || x > area.maxX * NM_PER_MM || y < area.minY * NM_PER_MM || y > area.maxY * NM_PER_MM)) return blocked("the requested area boundary");
     const room = roomFor(run.traceId);
     const isOther = (obstacle: Obstacle) => !liesOn(obstacle, run);
     // A branch, a via or a pad on the piece that goes away would lose its track.
-    if (room.trackBlocker(run.layer, base[0]!, base[1]!, (obstacle) => obstacle.passNetId === netId && isOther(obstacle))) return false;
-    if (points.slice(1).some((point, index) => room.trackBlocker(run.layer, points[index]!, point, isOther))) return false;
+    if (room.trackBlocker(run.layer, base[0]!, base[1]!, (obstacle) => obstacle.passNetId === netId && isOther(obstacle))) return blocked(`a connection on the original track on ${run.layer}`);
+    for (let i = 1; i < points.length; i++) {
+      const hit = room.trackBlocker(run.layer, points[i - 1]!, points[i]!, isOther);
+      if (hit) return blocked(`${hit.kind}${hit.netId ? " of " + board.netName(hit.netId) : ""} on ${run.layer}`);
+    }
     if (!partner.length) return true;
     const besideMm = toPartner(run, base);
     const bentMm = toPartner(run, points);
     // On the side of the partner a tooth would close the gap.
-    return besideMm > windowMm ? !coupled && bentMm > windowMm : coupled && bentMm > besideMm - 1e-6;
+    return (besideMm > windowMm ? !coupled && bentMm > windowMm : coupled && bentMm > besideMm - 1e-6)
+      || blocked(`coupling with ${board.netName(partnerId)}`);
   };
 
   const runs = runsOf(pcb, path);
@@ -274,7 +293,11 @@ function bendsFor(board: BoardModel, netId: string, extraMm: number, toleranceMm
   add("u", false, amplitudeMm, 2 * pieceMm);
   add("tooth", false, amplitudeMm, pieceMm / Math.SQRT2);
   if (gap?.kind === "gap") add("tooth", true, Math.min(amplitudeMm, windowMm - gap.mm), pieceMm / Math.SQRT2);
-  return { bends, gainMm: gainNm / NM_PER_MM, beside: beside ? board.netName(partnerId) : null };
+  if (amplitudeMm < pieceMm / Math.SQRT2) limits.add("amplitude below the minimum tooth height");
+  const reason = limits.size
+    ? `Bends rejected by ${[...limits].slice(0, 4).join(", ")}. Choose another straight stretch or reroute.`
+    : "No remaining straight stretch fits a bend of the required size. Reroute with a longer straight stretch.";
+  return { reason, bends, gainMm: gainNm / NM_PER_MM, beside: beside ? board.netName(partnerId) : null };
 }
 
 /** Whether an obstacle is the copper of this straight piece itself. */

@@ -5,6 +5,7 @@ import type { RouteGrid } from "./grid";
 import { conflictsOf } from "./negotiate";
 import { nodePoint } from "./net-terminals";
 import { POCKET_MM2, type Router, type RouteTask } from "./router";
+import { widthOn } from "./rules";
 import { NM, pointShapeDistance } from "./shape";
 import type {
   AutorouteBlocker,
@@ -227,7 +228,7 @@ function exitOf(
     const p = nodePoint(grid, node);
     if (Math.hypot(p.x - from.x, p.y - from.y) > radius) {
       return {
-        widthMm: profile.widthMm,
+        widthMm: widthOn(profile, grid.layers[Math.floor(node / grid.cells)]!),
         clearanceMm: way.clearance / NM,
         widestMm: Math.max(0, Math.floor((way.half * 2) / 1000) / 1000),
       };

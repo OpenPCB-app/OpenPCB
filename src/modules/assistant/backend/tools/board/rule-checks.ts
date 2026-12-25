@@ -138,16 +138,30 @@ export function contradictions(model: BoardModel): Finding[] {
   ];
 }
 
-/** Limits that an edit made smaller. The track width and via size of a class are what the router draws, not limits. */
+/** Smallest implicit pair limit, before either net class raises it (contract 05 §4). */
+export function minimumPairClearance(rules: PcbDesignRules): number {
+  const byKind = boardClearanceByPairKind(rules);
+  const pairs = ALL_PAIR_KINDS.filter((kind) => !POUR_KINDS.has(kind));
+  return Math.max(rules.minimums.clearanceMm ?? 0, Math.min(...pairs.map((kind) => byKind[kind])));
+}
+
 function loweredValues(before: PcbBoardSettings, after: PcbBoardSettings): Array<{ what: string; was: number; is: number }> {
-  const limits = ({ designRules, netClasses }: PcbBoardSettings, nameOf: (item: PcbNetClass) => string) =>
-    ({ ...ruleValues(designRules), ...Object.fromEntries(netClasses.map((item) => [`class ${nameOf(item)} clearance_mm`, item.clearanceMm])) }) as Record<string, number | null>;
-  const names = new Map(after.netClasses.map((item) => [item.id, item.name]));
-  const [old, now] = [limits(before, (item) => names.get(item.id) ?? item.name), limits(after, (item) => item.name)];
-  return Object.entries(old).flatMap(([what, was]) => {
+  const now = ruleValues(after.designRules);
+  const lowered = Object.entries(ruleValues(before.designRules)).flatMap(([what, was]) => {
     const is = now[what];
-    return was !== null && typeof is === "number" && below(is, was) ? [{ what, was, is }] : [];
+    return typeof was === "number" && typeof is === "number" && below(is, was) ? [{ what, was, is }] : [];
   });
+  const oldClasses = new Map(before.netClasses.map((item) => [item.id, item]));
+  const oldFloor = minimumPairClearance(before.designRules);
+  const newFloor = minimumPairClearance(after.designRules);
+  for (const item of after.netClasses) {
+    const prior = oldClasses.get(item.id);
+    if (!prior || !below(item.clearanceMm, prior.clearanceMm)) continue;
+    const was = Math.max(oldFloor, prior.clearanceMm);
+    const is = Math.max(newFloor, item.clearanceMm);
+    if (below(is, was)) lowered.push({ what: `class ${item.name} effective clearance_mm`, was, is });
+  }
+  return lowered;
 }
 
 const effectiveSeverity = (board: PcbBoardSettings, code: DrcRuleCode): DrcSeverity | "ignore" => board.drcSeverityOverrides?.[code] ?? DEFAULT_SEVERITY_BY_CODE[code];

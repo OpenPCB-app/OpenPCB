@@ -34,7 +34,7 @@ import {
   type TrackRun,
 } from "./route-shape";
 import type { NewCopper, Router, RouterCosts } from "./router";
-import { acceptedCodes, RuleBook } from "./rules";
+import { acceptedCodes, RuleBook, widthOn } from "./rules";
 import { NM } from "./shape";
 import type {
   AutorouteHooks,
@@ -424,7 +424,7 @@ export class RouteRun {
         positionMm: pad.center,
         widthMm,
         lengthMm: traceLengthMm(trace),
-        fullWidthMm: profile.widthMm,
+        fullWidthMm: widthOn(profile, trace.layer),
         ...(widthMm < currentWidthMm ? { currentWidthMm } : {}),
       };
       return { trace, record };
@@ -435,7 +435,7 @@ export class RouteRun {
       needs: [],
       necks: necks.map((n) => n.record),
       traces: [
-        ...shape.runs.map((run) => toTrace(run, profile.widthMm)),
+        ...shape.runs.map((run) => toTrace(run, widthOn(profile, router.grid.layers[run.layer]!))),
         ...necks.map((n) => n.trace),
       ],
       vias: shape.vias.map((p) => ({
@@ -526,7 +526,7 @@ export class RouteRun {
       if (layer < 0) continue;
       const copper = {
         netId,
-        profile: { ...profile, widthMm: item.widthMm },
+        profile: { ...profile, widthMm: item.widthMm, widthsMm: new Map([[item.layer, item.widthMm]]) },
         segments: item.pointsMm.slice(1).map((p, i) => ({
           layer,
           ax: item.pointsMm[i]!.x * NM,

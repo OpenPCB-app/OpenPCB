@@ -61,6 +61,24 @@ const addFootprint = async (componentId: string, name: string, imperial: string 
 const REGULATOR: PinSpec[] = [["1", "IN", "power_in"], ["2", "GND", "power_in"], ["3", "EN", "input"], ["4", "NC", "no_connect"], ["5", "OUT", "power_out"]];
 const SOT23_5: PadSpec[] = [["1", -1.1, 0.95], ["2", -1.1, 0], ["3", -1.1, -0.95], ["4", 1.1, -0.95], ["5", 1.1, 0.95]];
 
+test("refusing a short does not arrange the sheet", async () => {
+  const before = await schematic();
+  const result = await client.call("designer_propose_schematic_wires", {
+    title: "Short", summary: "Short", wires: [{ source: "C1.1", target: "C2.2" }],
+  });
+  expect(result.data.status).not.toBe("ok");
+  expect(await schematic()).toEqual(before);
+});
+
+test("rejects fractional nanometres before any update", async () => {
+  const before = await schematic();
+  const result = await client.call("designer_propose_schematic_updates", {
+    title: "Move", summary: "Move", partUpdates: [{ ref: "C1", value: "10u" }, { ref: "C2", positionNm: { x: 25.4, y: 0 } }],
+  });
+  expect(JSON.stringify(result)).toContain("25400000");
+  expect(await schematic()).toEqual(before);
+});
+
 describe("designer_undo", () => {
   test("takes back several agent steps, redoes them, and says what each one was", async () => {
     const start = await board();

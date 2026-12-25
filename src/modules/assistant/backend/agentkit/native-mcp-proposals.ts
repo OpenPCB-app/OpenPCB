@@ -1,3 +1,7 @@
+import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
+import { MODULE_SDK_TOKENS, type DesignerSDK } from "../../../../sdks";
+import { checkBoard, violationRow } from "../tools/board/board-checks";
+import { BoardModel } from "../tools/board/board-model";
 import type { AiTool, AiToolExecutionContext } from "agentkit/core";
 import type { AiToolDefinition, AiToolResult } from "agentkit/contracts";
 import type { AssistantStore, ProposalRecord, ProposalService } from "agentkit/host";
@@ -17,7 +21,7 @@ const OPEN = ["pending", "approved", "applying"] as const;
  */
 export type ProposalWaits = Map<string, { over: boolean }>;
 
-interface ProposalToolOptions { store: AssistantStore; proposals: ProposalService; actors: NativeMcpActors; contextResolver: ContextResolver; waits: ProposalWaits }
+interface ProposalToolOptions { context: CoreBackendModuleContext; store: AssistantStore; proposals: ProposalService; actors: NativeMcpActors; contextResolver: ContextResolver; waits: ProposalWaits }
 
 /** How an agent learns what became of an edit that waits for the user. It sees only what its own session proposed. */
 export function proposalTools(options: ProposalToolOptions, actorScope: string): AiTool[] {
@@ -101,6 +105,21 @@ export function proposalTools(options: ProposalToolOptions, actorScope: string):
   ];
 }
 
+/** Report current, revision-matched findings rather than attributing earlier
+ * problems to the deletion. Reading a receipt must still work after closing a design. */
+async function afterDeletion(options: ProposalToolOptions, designId: string) {
+  const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+  if (!designer) return null;
+  const pcb = await designer.getPcbProjection(designId);
+  if (!pcb) return null;
+  const report = await checkBoard(designer, designId, pcb.revision);
+  if (!report || report.revision !== pcb.revision) return null;
+  const board = new BoardModel(pcb, {});
+  const rows = report.violations.filter(({ code }) =>
+    code === "TRACK_DANGLING" || code === "NET_ORPHANED_COPPER" || code === "UNCONNECTED_NET");
+  return { design_revision: pcb.revision, total: rows.length, findings: rows.slice(0, MAX_LISTED).map((row) => violationRow(board, row)) };
+}
+
 /** `settled`: nothing the user can still do in OpenPCB would change it. */
 async function describe(options: ProposalToolOptions, proposal: ProposalRecord): Promise<Record<string, unknown> & { settled: boolean; message: string }> {
   const outcome = proposal.operationId ? await options.store.proposals.getOutcome(proposal.operationId) : null;
@@ -111,6 +130,8 @@ async function describe(options: ProposalToolOptions, proposal: ProposalRecord):
   const abandoned = proposal.status === "approved" && proposal.decision?.actor !== "user";
   const obstacle = undecided && proposal.revisionAtCreate !== undefined && designId
     ? await obstacleTo(options, designId, proposal.revisionAtCreate) : null;
+  const deletion = proposal.kind === "designer_schematic_deletions" && proposal.status === "applied" && designId;
+  const current = deletion ? await afterDeletion(options, deletion).catch(() => null) : null;
   const partial = proposal.status === "applied" && outcome?.status === "partial";
   return {
     settled: abandoned || obstacle !== null || !(OPEN as readonly string[]).includes(proposal.status),
@@ -119,6 +140,7 @@ async function describe(options: ProposalToolOptions, proposal: ProposalRecord):
     ...(proposal.decision ? { decidedBy: proposal.decision.actor } : {}), ...(reason ? { reason } : {}),
     ...(outcome ? { ...modelDomainOutcome(outcome), appliedCount: outcome.appliedOps, failedCount: outcome.failedOps.length,
       failures: outcome.failedOps.map((item) => item.error) } : {}),
+    ...(deletion ? { current_connectivity: current ?? { unavailable: true, next: "Run designer_run_drc." } } : {}),
     ...(obstacle ? { outdated: true as const } : {}),
     message: reason?.startsWith(WITHDRAWN) ? "Withdrawn. The design was not changed." : obstacle ?? (abandoned ? MESSAGES.failed : partial ? PARTIAL : MESSAGES[proposal.status]),
   };

@@ -2,14 +2,14 @@ import type { AiJsonSchemaObject } from "agentkit/contracts";
 import type { AiTool } from "agentkit/core";
 import type { DesignerPcbSetDesignRulesCommand, DrcPairKind, DrcRuleCode, DrcRuleConstraint, DrcRuleScope, DrcSeverity, PcbBoardSettings, PcbDiffPair,
   PcbDrcRule, PcbLengthMatchGroup, PcbNetClass } from "../../../../../sdks/designer";
-import { ALL_PAIR_KINDS, boardClearanceByPairKind, POUR_KINDS, SCALAR_RULE_KINDS } from "../../../../../shared/drc/rule-compile";
+import { ALL_PAIR_KINDS, SCALAR_RULE_KINDS } from "../../../../../shared/drc/rule-compile";
 import { createRuleResolver } from "../../../../../shared/drc/rule-resolver";
 import { DEFAULT_SEVERITY_BY_CODE, NON_OVERRIDABLE } from "../../../../../shared/drc/severity";
 import { below } from "../../../../../shared/pcb-geometry/tolerance";
 import { boardTool, readBoard, runBoardEdit, type BoardToolDeps } from "./board-edit";
 import { areaBox, BoardInputError, BoardModel, suggest } from "./board-model";
 import { AREA_SCHEMA } from "./copper-tool";
-import { changedValues, CLEARANCE_FIELDS, contradictions, MINIMUM_FIELDS, newFindings, ruleValues, weakenedChecks, withRules, type Change } from "./rule-checks";
+import { changedValues, CLEARANCE_FIELDS, contradictions, MINIMUM_FIELDS, minimumPairClearance, newFindings, ruleValues, weakenedChecks, withRules, type Change } from "./rule-checks";
 
 type Fields = Record<string, unknown>;
 type Named = { id: string; name: string };
@@ -392,8 +392,7 @@ const FLOORED = new Set([...COPPER_CLEARANCES, "zone_to_copper_mm"].map((name) =
 
 function rulesWithoutEffect(before: BoardModel, after: BoardModel): string[] {
   const { board, netNames } = after.pcb;
-  const clearances = boardClearanceByPairKind(board.designRules);
-  const least = Math.min(...ALL_PAIR_KINDS.filter((kind) => !POUR_KINDS.has(kind)).map((kind) => clearances[kind]));
+  const least = minimumPairClearance(board.designRules);
   const floor = board.designRules.minimums.clearanceMm ?? 0;
   const wasStored = ruleValues(before.pcb.board.designRules);
   const resolver = createRuleResolver(board, netNames, { validCopperLayers: after.layers, knownNetIds: new Set(Object.keys(netNames)) });
@@ -401,7 +400,7 @@ function rulesWithoutEffect(before: BoardModel, after: BoardModel): string[] {
     ...Object.entries(ruleValues(board.designRules)).filter(([name, value]) => FLOORED.has(name) && typeof value === "number" && below(value, floor) && wasStored[name] !== value)
       .map(([name, value]) => `${name} ${value}: minimums.clearance_floor_mm is ${floor} mm, and nothing goes below it.`),
     ...board.netClasses.filter((item) => below(item.clearanceMm, least) && before.pcb.board.netClasses.find((old) => old.id === item.id)?.clearanceMm !== item.clearanceMm)
-      .map((item) => `class ${item.name} clearance_mm ${item.clearanceMm}: the board clearances ask for ${least} mm or more, and the larger one counts. Lower those to go closer.`),
+      .map((item) => `class ${item.name} clearance_mm ${item.clearanceMm}: the board clearances ask for ${least} mm or more, and the larger one counts. To relax the board clearance for this class, use a scoped clearance rule. The board floor still applies.`),
     ...resolver.problems.map((problem) => `scoped rule ${problem.ruleName}: ${problem.detail}`),
     ...resolver.electricalProblems.map((problem) => `${problem.ruleName}: ${problem.detail}`),
   ];

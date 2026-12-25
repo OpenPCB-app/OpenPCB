@@ -297,6 +297,30 @@ function pinComponentRoots(
   return roots;
 }
 
+/** Find a witness on a cycle between terminals. A cycle hanging off
+ * a single junction is irrelevant. Never use this walk to measure length. */
+function loopLocation(graph: NetGraph, adj: readonly Arc[][], bridges: ReadonlySet<number>, start: number, end: number) {
+  const parent = new Map<number, number>([[start, -1]]);
+  const queue = [start];
+  for (const node of queue) {
+    if (node === end) break;
+    for (const { to, edge } of adj[node]!) {
+      if (parent.has(to)) continue;
+      parent.set(to, edge);
+      queue.push(to);
+    }
+  }
+  for (let node = end; node !== start;) {
+    const index = parent.get(node)!;
+    const edge = graph.edges[index]!;
+    if (edge.kind === "copper" && !bridges.has(index)) {
+      return subPolyline(graph.traces.get(edge.traceKey)!.arc, edge.s0, edge.s1)[0];
+    }
+    node = edge.u === node ? edge.v : edge.u;
+  }
+  return undefined;
+}
+
 function netPathFor(
   items: readonly CopperItem[],
   junctions: readonly Junction[],
@@ -333,8 +357,10 @@ function netPathFor(
   );
   const bridgeComp = componentsOf(graph.nodeCount, bridgeAdj);
   const bridgeRoot = bridgeComp[terminalNodes[0]!]!;
-  if (!terminalNodes.every((node) => bridgeComp[node] === bridgeRoot)) {
-    return UNDEFINED("loop");
+  const separated = terminalNodes.find((node) => bridgeComp[node] !== bridgeRoot);
+  if (separated !== undefined) {
+    const locationMm = loopLocation(graph, adj, bridges, terminalNodes[0]!, separated);
+    return { kind: "undefined", reason: "loop", ...(locationMm ? { locationMm } : {}) };
   }
 
   const alive = new Set<number>();

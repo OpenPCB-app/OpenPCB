@@ -18,6 +18,21 @@ afterEach(() => client.close());
 const board = async () => (await client.domain.designer.getPcbProjection(designId))!;
 
 describe("pcb_route", () => {
+  test("current sizes each layer separately and an increase is reported", async () => {
+    await client.call("pcb_set_board", { layer_count: 4, copper_weight_oz: 1 });
+    expect((await board()).board.layerCount).toBe(4);
+    await client.call("pcb_set_rules", { classes: [{ name: "Power", current_a: 1, track_width_mm: 0.4, nets: ["VIN"] }] });
+    // IPC-2221: 1 A, 10 C and 1 oz need 0.30038 mm outside, 0.78141 mm inside.
+    const outer = await client.call("pcb_route", { nets: ["VIN"] });
+    expect(outer.data.routing).toMatchObject({ routed: 1, width_changes: [] });
+    expect(new Set((await board()).traces.map((trace) => trace.widthMm))).toEqual(new Set([0.4]));
+    await client.call("pcb_set_rules", { classes: [{ name: "Power", current_a: 1.5 }] });
+    const wider = await client.call("pcb_route", { nets: ["VIN"], may_remove: ["VIN"] });
+    // At 1.5 A the outer width is 0.52547, rounded up to the next µm.
+    expect(wider.data.routing.width_changes).toContainEqual(expect.objectContaining({ net: "VIN", layer: "F.Cu", width_mm: 0.526, class_width_mm: 0.4 }));
+    expect(wider.data.summary).toContain("0.526 mm");
+  });
+
   test("routes everything that is open in one undo step and adds no finding", async () => {
     const { revision } = await board();
     const tried = await client.call("pcb_route", { dry_run: true });

@@ -205,6 +205,8 @@ describe("canonical AgentKit MCP embedded over real OpenPCB domain", () => {
     await proposals.approve({ proposalId, actor: "user", decidedBy: "desktop" });
     const outcome = await proposals.apply({ proposalId, operationId: `native:${proposalId}`, authorize: (item) => actors.canApprove(item) });
     expect(outcome).toMatchObject({ status: "applied", appliedOps: 1 });
+    const receipt = await call(session, "assistant_get_proposal", { proposalId });
+    expect(receipt.data.current_connectivity).toMatchObject({ design_revision: 3, total: 0, findings: [] });
     expect((await snapshot()).parts).toHaveLength(1);
     expect(await proposals.apply({ proposalId, operationId: `native:${proposalId}` })).toEqual(outcome);
     expect((await snapshot()).revision).toBe(3);

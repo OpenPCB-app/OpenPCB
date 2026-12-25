@@ -78,6 +78,20 @@ describe("pcb_tune_length", () => {
     expect(await errors()).toEqual([]);
   });
 
+  test("tunes only group members with room and names the limiting boundary", async () => {
+    await call("pcb_route", { nets: ["CLK", "DAT"], layers: ["F.Cu"] });
+    await call("pcb_set_rules", { length_groups: [{ name: "BUS", nets: ["CLK", "DAT"], tolerance_mm: 0.05 }] });
+    const before = await tracks("DAT");
+    const y = (await padAt("C3.1")).y;
+    const area = { x1_mm: -14, y1_mm: y - 0.9, x2_mm: 0, y2_mm: y + 0.9 };
+    const { data } = await tune({ group: "BUS", target_mm: 32, area });
+    expect(data.status).toBe("applied");
+    expect(data.tuning.nets).toContainEqual(expect.objectContaining({ net: "CLK", after_mm: 32 }));
+    expect(data.tuning.nets).toContainEqual(expect.objectContaining({ net: "DAT", blocked_by: expect.stringContaining("area boundary") }));
+    expect(await tracks("DAT")).toEqual(before);
+    expect(await errors()).toEqual([]);
+  });
+
   test("a pair: teeth on the outer side where the nets are coupled, and it says so", async () => {
     await pairSideBySide();
     const { data } = await tune({ pair: "D" });
@@ -99,7 +113,7 @@ describe("pcb_tune_length", () => {
     const { traces } = await fixture.board();
     const far = await tune({ net: "CLK", target_mm: 2000 });
     expect(far.data).toMatchObject({ ok: false, errorCode: "no_room" });
-    expect(far.data.errorMessage).toMatch(/CLK has 29\.\d+ mm and can reach \d+(\.\d+)? mm at most, the target is 2000 mm\. Make room/);
+    expect(far.data.errorMessage).toMatch(/CLK has 29\.\d+ mm and could reach \d+(\.\d+)? mm in this search\. Target 2000 mm\. (Bends rejected|No remaining)/);
     // A bend is as large as fits, however large the amplitude that is allowed.
     const reach = async (amplitude_mm: number) => Number(/reach ([\d.]+) mm/.exec((await tune({ net: "CLK", target_mm: 2000, amplitude_mm })).data.errorMessage)![1]);
     expect(await reach(2000)).toBeGreaterThan(2 * await reach(2));

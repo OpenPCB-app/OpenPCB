@@ -12,7 +12,7 @@ import {
 } from "./net-terminals";
 import type { ObstacleIndex } from "./obstacles";
 import { necksOf, type PadNeck } from "./pad-necks";
-import type { RouteProfile, RuleBook } from "./rules";
+import { widthOn, type RouteProfile, type RuleBook } from "./rules";
 import { PathSearch, type SearchCosts, type SearchInput } from "./search";
 import {
   cornerReach,
@@ -277,7 +277,7 @@ export class Router {
             necksOf({
               ctx: this.board.ctx,
               grid,
-              profile,
+              profile: { ...profile, widthMm: widthOn(profile, copperLayer) },
               netId,
               pad,
               group: g,
@@ -305,10 +305,12 @@ export class Router {
   ): number {
     const fits = (widthMm: number): boolean =>
       this.pathIsClear(profile, netId, layer, points, offMasks, widthMm);
-    let low = Math.ceil(profile.leastWidthMm * 100 - 1e-6);
-    let high = Math.ceil(profile.widthMm * 100 - 1e-6);
+    const copperLayer = this.grid.layers[layer]!;
+    const full = widthOn(profile, copperLayer);
+    let low = Math.ceil((profile.minimumsMm.get(copperLayer) ?? profile.leastWidthMm) * 100 - 1e-6);
+    let high = Math.ceil(full * 100 - 1e-6);
     if (low >= high || !fits(low / 100)) return 0;
-    if (fits(profile.widthMm)) return profile.widthMm;
+    if (fits(full)) return full;
     while (high - low > 1) {
       const middle = (low + high) >> 1;
       if (fits(middle / 100)) low = middle;
@@ -408,7 +410,7 @@ export class Router {
     layer: number,
     points: ReadonlyArray<{ x: number; y: number }>,
     offMasks = false,
-    widthMm = profile.widthMm,
+    widthMm = widthOn(profile, this.grid.layers[layer]!),
   ): boolean {
     const spare = ((profile.widthMm - widthMm) / 2) * NM;
     const bit = 1 << this.board.layers.indexOf(this.grid.layers[layer]!);
@@ -553,7 +555,7 @@ export class Router {
       (reach - 0.4) * (reach - 0.4);
     const layers = this.grid.layers;
     const spot = (s: RouteSegment) => ({ x: s.ax, y: s.ay, layer: s.layer });
-    const width = (s: RouteSegment, p: RouteProfile) => s.widthMm ?? p.widthMm;
+    const width = (s: RouteSegment, p: RouteProfile) => s.widthMm ?? widthOn(p, layers[s.layer]!);
     for (const s of a.segments) {
       for (const t of b.segments) {
         if (s.layer !== t.layer) continue;
@@ -677,7 +679,7 @@ export class Router {
         );
         capsule(
           s,
-          (((s.widthMm ?? own.widthMm) + other.widthMm) / 2) * NM + clearance,
+          (((s.widthMm ?? widthOn(own, grid.layers[s.layer]!)) + widthOn(other, grid.layers[s.layer]!)) / 2) * NM + clearance,
           this.collect(this.trackSeen, s.layer * grid.cells, size),
         );
       }
@@ -692,7 +694,7 @@ export class Router {
           );
           capsule(
             v,
-            ((own.viaDiameterMm + other.widthMm) / 2) * NM + clearance,
+            ((own.viaDiameterMm + widthOn(other, grid.layers[l]!)) / 2) * NM + clearance,
             this.collect(this.trackSeen, l * grid.cells, size),
           );
         }
@@ -711,7 +713,7 @@ export class Router {
         );
         capsule(
           s,
-          (((s.widthMm ?? own.widthMm) + other.viaDiameterMm) / 2) * NM +
+          (((s.widthMm ?? widthOn(own, grid.layers[s.layer]!)) + other.viaDiameterMm) / 2) * NM +
             clearance,
           visit,
         );

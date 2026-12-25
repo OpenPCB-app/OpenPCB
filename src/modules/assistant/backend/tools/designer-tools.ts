@@ -2964,6 +2964,15 @@ export function makeDesignerProposeSchematicUpdatesTool(
         );
         if (dedup) return dedup;
       }
+      for (const { positionNm } of [
+        ...(input.partUpdates ?? []),
+        ...(input.labelUpdates ?? []),
+        ...(input.primitiveUpdates ?? []),
+      ]) {
+        if (positionNm && (!Number.isSafeInteger(positionNm.x) || !Number.isSafeInteger(positionNm.y))) {
+          return failedTool("positionNm requires integer nanometres. For 25.4 mm use 25400000.", execCtx.limits);
+        }
+      }
       const proposalId = crypto.randomUUID();
       const warnings: string[] = [...idempotencyWarnings];
       const operations: SchematicProposalEnvelope["operations"] = [];
@@ -3696,6 +3705,14 @@ export async function applySchematicProposalOperations(input: {
 
   for (const operation of input.envelope.operations) {
     const revisionBefore = baseRevision;
+    // Arrange only after a successful edit. A rejected connection must leave
+    // positions, wire paths and undo history alone.
+    if (operation.payload.type === "auto_arrange_schematic" &&
+        input.envelope.toolName !== "designer_arrange_schematic" &&
+        !operations.some((op) => op.status === "applied" && !op.error)) {
+      stoppedAtOperationId = operation.id;
+      break;
+    }
     const result = await dispatch(operation.payload);
     if (result.ok !== true) {
       operations.push({

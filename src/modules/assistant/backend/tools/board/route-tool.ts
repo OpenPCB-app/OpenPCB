@@ -70,7 +70,7 @@ export function routeTool(deps: BoardToolDeps): AiTool {
       if (result.refusals.length) throw new BoardInputError(result.refusals.map(({ message, netId }) => withNames(board, netId, message.replace(/^Waypoint (\d+)/, "through[$1]"))).join(" "));
       const drcBefore = wanted.may_remove?.length && !args.skip_drc && checksAreQuick(board.pcb.designId) ? await checkBoard(designer, board.pcb.designId, board.pcb.revision) : null;
       const cleared = withoutDeadCopper(board, wanted, result, drcBefore);
-      const routing = describeRouting(board, result);
+      const routing = describeRouting(board, result, wanted.width_mm);
       const { routed, not_routed, already_connected: already } = routing;
       const kept = result.connections.filter(isKept);
       const incomplete = [
@@ -80,7 +80,9 @@ export function routeTool(deps: BoardToolDeps): AiTool {
       if ((not_routed || kept.length) && (!routed || wanted.all_or_nothing)) {
         return refusal(context, "not_routed", `Nothing was changed: ${incomplete}`, { status: "refused", design_revision: board.pcb.revision, routing });
       }
-      const extra = [...worthKnowing(board, wanted, result), ...otherNets(board, wanted, result)];
+      const extra = [
+        ...routing.width_changes.slice(0, 5).map((w) => `${w.net} on ${w.layer} uses ${w.width_mm} mm instead of the class width ${w.class_width_mm} mm (${w.reason}).`),
+        ...worthKnowing(board, wanted, result), ...otherNets(board, wanted, result)];
       const names = clearNames(board, cleared.after, new Set(result.vias.map((via) => via.id)));
       const affected = new Set([...result.connections.map((item) => item.netId), ...cleared.netIds]);
       const outcome = await runBoardEdit(deps, context, designer, input, { toolName: "pcb_route", before: board, commands: [...commandsFor(board, result, cleared.dead), ...names.commands],
@@ -217,7 +219,17 @@ function worthKnowing(board: BoardModel, { layers }: RouteArgs, { connections, n
   ];
 }
 
-function describeRouting(board: BoardModel, { connections, necks, statistics, traces, warnings }: AutorouteResult) {
+function describeRouting(board: BoardModel, { connections, necks, statistics, traces, warnings }: AutorouteResult, override?: number) {
+  const neckIds = new Set(necks.map((neck) => neck.traceId));
+  const changes = new Map<string, { net: string; layer: string; width_mm: number; class_width_mm: number; reason: string }>();
+  for (const trace of traces) {
+    const cls = board.netClass(trace.netId);
+    if (!trace.netId || trace.widthMm === cls.traceWidthMm || neckIds.has(trace.id)) continue;
+    changes.set(JSON.stringify([trace.netId, trace.layer, trace.widthMm]), {
+      net: board.netName(trace.netId)!, layer: trace.layer, width_mm: trace.widthMm, class_width_mm: cls.traceWidthMm,
+      reason: override !== undefined ? "requested width" : cls.currentA ? "layer minimum including IPC-2221 current sizing" : "layer minimum",
+    });
+  }
   const tracks = new Map(traces.map((trace) => [trace.id, trace]));
   const made = connections.filter((item) => item.status === "routed");
   const failed = connections.filter((item) => item.status === "unrouted");
@@ -236,6 +248,7 @@ function describeRouting(board: BoardModel, { connections, necks, statistics, tr
   const reasons = [...new Set([...failedRows, ...keptRows].flatMap((item) => item.reason ?? []))];
   const crossed = made.flatMap((item) => (item.crossedPlanes ?? []).map((plane) => ({ net: board.netName(item.netId), plane: board.netName(plane.netId), layer: plane.layer, length_mm: mm(plane.lengthMm) })));
   return {
+    width_changes: [...changes.values()],
     routed: made.length, not_routed: failed.length, ...(already ? { already_connected: already } : {}),
     ...(failed.length ? { failed: failedRows.slice(0, MAX_LISTED_FAILURES) } : {}),
     ...(kept.length ? { kept_old_tracks: listed(keptRows, MAX_LISTED_FAILURES) } : {}),

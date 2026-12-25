@@ -40,6 +40,15 @@ export function connectTool(deps: BoardToolDeps): AiTool {
       if (!nets.length && !wires.length && !names.length) throw new BoardInputError("Nothing to do. Give nets, wires or disconnect.");
       const board = await readBoard(designer, args);
       const circuit = await readSchematic(designer, board.pcb.designId);
+      const swap = !wires.length && !args.arrange && names.length === 2
+        ? await portSwap(designer, board, circuit, names, nets) : null;
+      if (swap) {
+        return runBoardEdit(deps, context, designer, input, {
+          toolName: "schematic_connect", kind: "designer_schematic_edit", before: board, circuit,
+          commands: swap.commands, askedPins: new Set(swap.pins.map((pin) => circuit.pinName(pin.id))),
+          describe: (after, schematic) => ({ nets: netRows(after, schematic!, swap.pins), ...overlapReport(circuit, schematic!) }),
+        });
+      }
       const taken = names.length ? await planDisconnect(designer, board, circuit, names) : { commands: [], circuit, pins: [] };
       const plan = planConnections(taken.circuit, nets, wires);
       const commands: DesignerBatchableCommand[] = [...taken.commands, ...plan.commands];
@@ -132,6 +141,41 @@ function planConnections(circuit: SchematicModel, nets: readonly NetRequest[], w
     throw new BoardInputError(`${shown.length} problem(s): ${shown.slice(0, MAX_PROBLEMS).join(" ")}${shown.length > MAX_PROBLEMS ? ` … and ${shown.length - MAX_PROBLEMS} more.` : ""}`);
   }
   return { commands, notes, pins };
+}
+
+/** Two dedicated signal portals can exchange names without deleting any
+ * wires. Leave power, shared leads and partial disconnects to normal review. */
+async function portSwap(designer: DesignerSDK, board: BoardModel, circuit: SchematicModel, names: string[], nets: NetRequest[]) {
+  if (nets.length !== 2 || nets.some((net) => net.pins.length !== 1)) return null;
+  const pins = names.flatMap((name) => circuit.pins(name));
+  if (pins.length !== 2 || pins[0]!.id === pins[1]!.id) return null;
+  const commands: DesignerBatchableCommand[] = [];
+  const { wires, primitives, parts } = circuit.schematic;
+  const expected = new Map<string, string>();
+  for (const [i, pin] of pins.entries()) {
+    const target = circuit.net(pins[1 - i]!.id);
+    const requested = nets.find((net) => net.pins[0] === names[i]);
+    if (!target || target === circuit.net(pin.id) || requested?.net !== target) return null;
+    const leads = wires.filter((wire) => wire.sourcePinId === pin.id || wire.targetPinId === pin.id);
+    if (leads.length !== 1) return null;
+    const lead = leads[0]!;
+    const other = lead.sourcePinId === pin.id ? lead.targetPinId : lead.sourcePinId;
+    const port = primitives.find((item) => `primitive:${item.id}` === other);
+    if (port?.kind !== "net_portal" || hasOtherContact(circuit.schematic, port.id, new Set([lead.id]))) return null;
+    // Each rename on its own would join two nets. Only dispatch the
+    // atomic pair after verifying every pin in the preview below.
+    commands.push({ type: "update_primitive_text", primitiveId: port.id, text: target, confirmMerge: true });
+    expected.set(pin.id, target);
+  }
+  const preview = await designer.previewCommand(board.pcb.designId, { type: "batch_commands", commands }, DESIGNER_EDITOR_SESSIONS.schematic);
+  if (!preview.result.ok || !preview.schematic || preview.schematic.revision < circuit.schematic.revision) return null;
+  const after = new SchematicModel(preview.schematic);
+  for (const part of parts) {
+    for (const pin of part.pins) {
+      if (after.net(pin.id) !== (expected.get(pin.id) ?? circuit.net(pin.id))) return null;
+    }
+  }
+  return { pins, commands };
 }
 
 /** Takes pins off their nets. What was connected only by way of such a pin is wired together again. */

@@ -11,6 +11,19 @@ const edit = (args: Record<string, unknown>) => fixture.client.call("pcb_edit_co
 const TWO_VIAS = [{ net: "VIN", x_mm: -10, y_mm: 8 }, { net: "VIN", x_mm: 10, y_mm: 8 }];
 
 describe("pcb_edit_copper changes", () => {
+  test("unsupported depths refuse the whole batch before dry run or commit", async () => {
+    await fixture.client.call("pcb_set_board", { layer_count: 4, fabricator: "jlcpcb_4l" });
+    const start = await fixture.board();
+    for (const type of ["blind", "buried", "micro"]) {
+      for (const dry_run of [true, false]) {
+        const reply = await edit({ dry_run, skip_drc: true, vias: [TWO_VIAS[0], { ...TWO_VIAS[1], type, to_layer: "In1.Cu" }] });
+        expect(reply.data.errorMessage).toContain(`does not offer ${type} vias`);
+      }
+    }
+    expect((await edit({ vias: [{ ...TWO_VIAS[0], to_layer: "In1.Cu" }] })).isError).toBe(true);
+    expect(await fixture.board()).toEqual(start);
+  });
+
   test("a new layer, width and path of one track are judged together, not one after the other", async () => {
     const { board } = fixture;
     // The VIN track runs above a GND track on the bottom. Only its new path is free there.
