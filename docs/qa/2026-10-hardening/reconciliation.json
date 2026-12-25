@@ -7603,9 +7603,9 @@
         "name": "serializes rapid PCB edits with the acknowledged revision",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/designer/frontend/hooks/useDesignerWorkspace.test.tsx",
         "result": "passed",
-        "commit": "9c4764799eb8af0ed491ed0154efc010e7139d5c",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-command-recovery.json",
-        "evidenceSha256": "a3a789481c36f9aa2d95b5561f9905350873202e38850b7e508f7738800c1e8e"
+        "commit": "4415c75077b4db6071ebb4805c6e583cc93c7aac",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-command-recovery-4415c75077b4.json",
+        "evidenceSha256": "6f5730de8f92a4d977f5a2ea3e4cec1d1c892f4feb13ea4f451cc40e894dd8cb"
       },
       "localEvidence": null,
       "historicalEvidence": [
