@@ -83,8 +83,10 @@ bundle-routing tools graduating out of development flags once they clear manual 
 Claude Desktop, Codex) can take a design from an empty sheet to fabrication files: search the
 library, place and wire parts, set up the board, place, route, pour copper, edit silkscreen, change
 rules, run ERC and DRC, look at pictures of the result, and save the manufacturing files. Writes are
-off by default, every edit is one undo step, and deletions wait for your approval. In development:
-release builds do not have the server yet.
+off by default. Removing tracks and vias or replacing a part applies immediately with undo.
+Deleting zones, keepouts, holes, parts or schematic items needs approval. The server remains
+development-only. See the [two board trials](docs/pcb-hardening/mcp-board-trials.md) for what
+still needs engineering review before placing an order.
 
 **Drill slot authoring**, notes on the schematic sheet, part rotation in steps smaller than 90°,
 project export and import for backup and portability, and mapping

@@ -1,15 +1,15 @@
 # OpenPCB — TODO
 
-> Live tracker. Last reviewed **2026-12-24** · repo version **0.1.1-beta**.
+> Live tracker. Last reviewed **2026-12-25** · repo version **0.1.1-beta**.
 > Open work only. Completed work lives in git history, not in this file.
 > Six programs: Route tool · Compiler agent · MCP integration · Release hardening · DRC · Backlog.
 
-## Now — after the EDA hardening and agent-tool pass (2026-12-24)
+## Now — after the EDA hardening and agent-tool pass (2026-12-25)
 
-What is left needs a decision, a key or an account that only the maintainers have.
+Release decisions, external checks and remaining engineering work.
 
 - [ ] **Signed CoreLibrary artifact.** Without it the CoreLibrary job, the jobs that need the fixture, and
-      the aggregate CI gate stay red. Every job that runs code is green.
+      the aggregate CI gate stay red. The historical local fixture cannot qualify a release.
 - [ ] **Decide the release flags.** `mcp.server` is a `dev` flag, so release builds have no agent tools
       (§3). Manufacturing export and KiCad intake are still in quarantine (`CAPABILITY-QUARANTINE.md`).
 - [ ] **Run `docs/assistant/mcp-smoke-test.md`** with Claude Code and Codex on a signed-in account (§3).
@@ -26,40 +26,24 @@ What is left needs a decision, a key or an account that only the maintainers hav
       (`arcs-as-lines.ts`); only bounds are still off. `createPinLabels` puts the names of vertical pins
       outside the body. Fix both, tag, pin the tags here, and delete the wrappers.
 
-### Stopped in the middle (2026-12-24)
+### Manufacturing and DRC
 
-The work on the branch was stopped before its last checks. Do these first.
+- [ ] Resolve the [plot differences](docs/pcb-hardening/kicad-7-plot-review.md) before release. Priorities
+      include lost custom copper and holes, graphics on copper and mask, board-only paste ratios,
+      pad-level zone connections, silkscreen omissions and differences in refilled copper.
+- [ ] Decide whether to block export when a part is missing a slot and whether to import footprint keepouts.
+- [ ] Decide how to flag unconnected same-number pads, whether VEE belongs with ground and whether
+      to use IPC-2152 for wide outer tracks. Keep the existing rules until then.
 
-- [ ] **Manufacturing files against KiCad:** the code is in, but its adversarial review never ran and it has no entry in
-      `docs/release-notes-next.md`. It changed what a pour looks like: no decorative corner rounding, spokes at 45° on
-      round pads, finer arcs (0.002 mm), SMD pads flooded with `thruHoleThermal`. Imported boards take mask and paste
-      margins, board thickness and via tenting from the file, and footprints without a schematic part arrive as free
-      pads, holes and drawings.
-- [ ] **Full test run on the final state:** all backend shards, all frontend tests, Playwright, the Electron shell tests
-      and `mcp-shim*.test.ts`. The last full backend run was before the manufacturing part.
-- [ ] **Renew the QA evidence** of the 11 roots in `docs/qa/2026-10-hardening/reconciliation.json` (T-002, T-133,
-      T-360 to T-363, T-367, T-372, T-377, T-381, T-382) after the last code change, in a commit of its own.
+### Agent tools after the two board trials
 
-### Agent tools: open findings of the second trial
+See [the layouts, warnings and design assumptions](docs/pcb-hardening/mcp-board-trials.md).
 
-One agent checked the 56 MCP tools again, with 311 calls. Most findings of the first trial are fixed. These are not:
-
-- [ ] `pcb_route` laid a net of a class with 0.4 mm at 0.601 mm on an outer layer and did not say so. The width for
-      the current was taken for an inner layer. Calculate it for the layer of each track, and report a changed width.
-- [ ] `pcb_set_rules` lists a smaller class clearance under `weakened_checks` although the larger board clearance still
-      counts, and does not say that only a scoped rule helps.
-- [ ] `pcb_tune_length` advises a larger amplitude or smaller spacing even where the reach does not change. Name what
-      is in the way, and tune the nets of the group that can be tuned.
-- [ ] `pcb_edit_copper` applies blind, buried and micro vias that the fabricator does not offer; the export is refused later.
-- [ ] `designer_propose_schematic_wires` rearranges the whole sheet even when its only wire is refused.
-- [ ] `designer_propose_schematic_updates` takes nanometres; 25.4 puts a part at 0/0 and answers "ok".
-- [ ] `designer_save_manufacturing_files` saves 14 files for a design without parts and gives no warning.
-- [ ] `pcb_route` can leave a loop. `NET_LENGTH_UNDEFINED` then has no place and no next step.
-- [ ] Swapping two pins needs an approval, because `disconnect` waits even when the same call joins the pins again.
-- [ ] An approved deletion does not say which tracks hang loose or which connections are open again.
-- [ ] A part marked "do not populate" is missing from `BOM.csv` although the file has a column for it.
-- [ ] Pictures draw letters such as ö, ß and Chinese as boxes, and give two zones of one layer the same colour.
-- [ ] Automatic layout leaves ports on top of parts. 74HC00 gates are drawn with two bodies on top of each other.
+- [ ] Decide whether removing tracks or vias and replacing components should continue to apply immediately.
+- [ ] Prevent redundant copper loops in the router. A marked loop still needs repair.
+- [ ] Extend safe pin swaps beyond two dedicated signal portals. Other disconnects still require approval.
+      Deletion receipts report current connectivity, which can include findings from before the deletion.
+- [ ] Draw actual CJK glyphs in agent pictures. The fallback identifies unsupported code points.
 - [ ] No tool can: lock parts or tracks, turn a part by other than 90° steps, waive one finding, move name and value
       texts in the schematic, mirror a block with its tracks, make a keepout with exceptions, delete a design or a
       library part, import KiCad or DXF files.
@@ -72,8 +56,8 @@ One agent checked the 56 MCP tools again, with 311 calls. Most findings of the f
 - [ ] KiCad's own check forgives a clearance that is short by 0.5 µm, which its router produces. OpenPCB forgives 0.5 nm
       (05 §1), so some boards routed in KiCad show errors such as 0.1997 against 0.2 mm (StickHub: 26). Decide.
 - [ ] A project with `min_hole_clearance` 0 lets a pour run up to a hole without plating. Decide on a warning.
-- [ ] Not read: the corner smoothing of zones, regular expressions in net class patterns, a pad's own clearance and mask
-      margin. Pairs named `...P` / `...N` without a separator are no pairs here (14 §5).
+- [ ] Not read: the corner smoothing of zones, regular expressions in net class patterns, a pad's own clearance.
+      Pairs named `...P` / `...N` without a separator are no pairs here (14 §5).
 - [ ] After import a zone on several layers is one zone per layer. A layer that nothing touches keeps its copper, with a
       warning, where KiCad drops it (04 §8).
 - [ ] Three rules for names across sheets that OpenPCB does not follow (`electrical-validation.md`). The report

@@ -73,6 +73,21 @@ These changes can make an existing design look different or report new findings.
 
 ## Library, import and manufacturing files
 
+**KiCad intake and manufacturing export remain in release quarantine.** Check the import report and
+compare the plotted files with your original. The [KiCad 7 comparison](pcb-hardening/kicad-7-plot-review.md)
+found missing artwork and footprint details even on boards whose drill files matched.
+
+- Board thickness, mask and paste margins and via tenting now follow the imported project more closely.
+  Local pad and footprint settings affect mask openings and stencil sizes on both sides. Check the
+  warnings for unsupported custom pads, board graphics and free-pad paste ratios.
+- Supported footprints with no schematic component become free pads, holes and drawings. Check that
+  all mechanical features survived, especially slots and unplated holes.
+- Recheck filled copper before ordering. Round pads use diagonal thermal spokes, and the through-hole
+  thermal setting connects surface pads solidly. The fill has no extra corner rounding and uses a
+  finer 0.002 mm arc tolerance.
+- The general BOM now lists do-not-populate parts as DNP unless they are excluded from the BOM.
+  Assembly placement still omits them. Export warns when the board has no placements.
+
 - KiCad project import keeps nets, pads, rules, outline arcs and the settings "do not populate" and "exclude from BOM".
   Every imported pad is compared with the source, and a difference is reported.
 - KiCad schematics import as the same circuit. This was checked pin by pin against KiCad 7 on 87 projects. Repeated and
@@ -110,6 +125,17 @@ Claude Code, Codex and other MCP clients can now take a design from an idea to c
 
 Each call is one undo step. Deleting zones, keepouts, holes, parts and schematic items waits for your approval. Removing
 tracks and vias and replacing a part apply at once and can be undone.
+
+Routing sizes tracks for the current on each layer and reports width changes. Rule edits distinguish
+an effective reduction in clearance from one still covered by the board minimum. Length tuning can
+apply the members that fit and explain why others could not be tuned. Loop findings point to the
+copper to inspect. Unsupported via types are refused before editing.
+
+A refused wiring request leaves the sheet in place. Schematic positions in nanometres require whole
+numbers. A verified exchange of two dedicated signal portals can keep both connections without a
+deletion. After an approved schematic deletion, check the receipt for open connections and loose copper
+at the resulting revision. If the desktop connection drops during a call, inspect the result before
+trying again. The bridge avoids replaying an edit whose outcome is unknown.
 
 ## Known limits
 
