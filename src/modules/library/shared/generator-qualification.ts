@@ -19,13 +19,13 @@ import {
   type QualifiedIpcFingerprintTable,
 } from "./qualified-ipc-fingerprints.generated";
 
-/** The rendering-core export this module feature-detects (absent ≤ v0.1.3). */
+/** The rendering-core export this module feature-detects (absent through v0.1.4). */
 const MANIFEST_EXPORT = "IPC7351B_QUALIFICATION";
 
 const REMEDY = "Import a verified footprint or draw one instead.";
 
 /**
- * Why each family of the only legacy generator (rendering-core ≤ v0.1.3, no
+ * Why each family of the only legacy generator (rendering-core ≤ v0.1.4, no
  * manifest) is quarantined. The SOT and QFN strings predate H15 and are kept
  * verbatim.
  */
@@ -57,7 +57,7 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Feature-detects IPC7351B_QUALIFICATION through the namespace; null on ≤ v0.1.3 or malformed shape.
+ * Returns null if IPC7351B_QUALIFICATION is missing or malformed.
  *
  * `source` is the module namespace to inspect (tests pass a synthetic one).
  * The namespace is passed as a value so bundlers keep the whole object rather

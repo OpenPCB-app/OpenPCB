@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import renderingPackage from "../../../../node_modules/@openpcb/rendering-core/package.json";
 import { buildFootprintRenderModel } from "../../../shared/rendering/footprint-preview-builder";
 import {
   ALL_FAMILIES,
@@ -146,7 +145,9 @@ describe("padGeometryFingerprint sensitivity", () => {
   });
 });
 
-test.if(renderingPackage.version === LEGACY_IPC_GENERATOR.version)(
+// The frozen table records the 0.1.3 producer. The 0.1.4 release changes
+// preview filtering but ships the same generator. Check both pad projections.
+test(
   "the legacy deny-list reproduces from the installed legacy generator",
   () => {
     let combinations = 0;
