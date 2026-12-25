@@ -153,8 +153,9 @@ describe("pcb_edit_features", () => {
   });
 
   test("arguments that do not fit name the problem and the way out", async () => {
-    await edit({ skip_drc: true, texts: [{ text: "REV A", x_mm: 0, y_mm: 12 }] });
+    await edit({ skip_drc: true, texts: [{ text: "Größe", x_mm: 0, y_mm: 12 }] });
     const before = await fixture.board();
+    expect(before.overlayTexts[0]?.text).toBe("Größe");
     const text = before.overlayTexts[0]!.id;
     const pad = { x_mm: 0, y_mm: 8, shape: "circle", width_mm: 2 };
     const cases: Array<[Record<string, unknown>, string]> = [
@@ -164,7 +165,7 @@ describe("pcb_edit_features", () => {
       [{ pads: [{ ...pad, type: "std", drill_mm: 2 }] }, "leaves no copper"],
       [{ pads: [{ ...pad, type: "smd", drill_mm: 1 }] }, "has no drill"],
       [{ pads: [{ ...pad, type: "smd", net: "GROUND" }] }, "No net GROUND in this design. This board has: "],
-      [{ texts: [{ text: "Größe", x_mm: 0, y_mm: 0 }] }, "has no \"ö\", \"ß\""],
+      [{ texts: [{ text: "电源", x_mm: 0, y_mm: 0 }] }, "has no \"电\", \"源\""],
       [{ texts: [{ text: "A", x_mm: 0, y_mm: 0, layer: "Edge.Cuts" }] }, "Edge.Cuts is the board outline"],
       [{ texts: [{ text: "A", x_mm: 0, y_mm: 0, layer: "F.Cu" }] }, "The layers are F.SilkS, B.SilkS"],
       [{ drawings: [{ kind: "polygon", points: [[0, 0], [1, 1]] }] }, "a polygon needs three or more points"],
