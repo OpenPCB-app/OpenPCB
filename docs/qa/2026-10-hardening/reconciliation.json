@@ -5356,12 +5356,12 @@
       "regressionTest": {
         "kind": "behavioral",
         "path": "tests/e2e/electron-designer-keyboard.spec.ts",
-        "name": "Cmd+Z and Redo restore geometry while text fields and active placement keep their own keys",
-        "command": "OPENPCB_E2E_NO_WEBSERVER=1 OPENPCB_CAPTURE=1 OPENPCB_NATIVE_RENDERER_DIST=/private/tmp/openpcb-h05-consumer-E7nzVl/app/src/core/frontend/dist npx --no-install playwright test --project=electron-desktop tests/e2e/electron-designer-keyboard.spec.ts tests/e2e/electron-designer-anchors.spec.ts tests/e2e/electron-designer-hardening.spec.ts --workers=1",
+        "name": "Undo and Redo restore geometry while text fields and active placement keep their own keys",
+        "command": "OPENPCB_E2E_NO_WEBSERVER=1 OPENPCB_CAPTURE=1 OPENPCB_CAPTURE_W=1440 OPENPCB_CAPTURE_H=900 OPENPCB_NATIVE_RENDERER_DIST=/workspace/scratch/dist5 ELECTRON_OVERRIDE_DIST_PATH=/workspace/scratch/sw xvfb-run -a -s '-screen 0 1600x1080x24 -nolisten tcp' npx --no-install playwright test --project=electron-desktop --workers=1 --output=/workspace/scratch/history6-result tests/e2e/electron-designer-keyboard.spec.ts tests/e2e/electron-designer-anchors.spec.ts tests/e2e/electron-designer-hardening.spec.ts",
         "result": "passed",
-        "commit": "9ef4a8763be319a8d309caf1d42d9e9df6c05f23",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-history-shortcuts.json",
-        "evidenceSha256": "1b71fbc883f4a854d48e9b6c9bd00be9c58d72839cfe5af86b163a2310a76224"
+        "commit": "51fb786f2188edb510775018ec9fb8f83135504a",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-native-history-51fb786f2188.json",
+        "evidenceSha256": "58a8bd6dd2d5d4111ef3b11b2d814f22089358cd7692a9ddbc0574ab53e56c04"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -11123,11 +11123,11 @@
         "kind": "behavioral",
         "path": "tests/e2e/electron-designer-hardening.spec.ts",
         "name": "rapid schematic actions use successive revisions and native Undo restores geometry",
-        "command": "OPENPCB_E2E_NO_WEBSERVER=1 OPENPCB_CAPTURE=1 OPENPCB_NATIVE_RENDERER_DIST=/private/tmp/openpcb-h05-consumer-E7nzVl/app/src/core/frontend/dist npx --no-install playwright test --project=electron-desktop tests/e2e/electron-designer-anchors.spec.ts tests/e2e/electron-designer-hardening.spec.ts --workers=1",
+        "command": "OPENPCB_E2E_NO_WEBSERVER=1 OPENPCB_CAPTURE=1 OPENPCB_CAPTURE_W=1440 OPENPCB_CAPTURE_H=900 OPENPCB_NATIVE_RENDERER_DIST=/workspace/scratch/dist5 ELECTRON_OVERRIDE_DIST_PATH=/workspace/scratch/sw xvfb-run -a -s '-screen 0 1600x1080x24 -nolisten tcp' npx --no-install playwright test --project=electron-desktop --workers=1 --output=/workspace/scratch/history6-result tests/e2e/electron-designer-keyboard.spec.ts tests/e2e/electron-designer-anchors.spec.ts tests/e2e/electron-designer-hardening.spec.ts",
         "result": "passed",
-        "commit": "d25ceeca3dc966cddac79b61963f41734ea7517b",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-grid-snapping.json",
-        "evidenceSha256": "883066164dafd36b637e7ebef3a5e8171643f2824302c8f8e570dcec8d4b2c50"
+        "commit": "51fb786f2188edb510775018ec9fb8f83135504a",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/designer-native-history-51fb786f2188.json",
+        "evidenceSha256": "58a8bd6dd2d5d4111ef3b11b2d814f22089358cd7692a9ddbc0574ab53e56c04"
       },
       "localEvidence": null,
       "historicalEvidence": [
