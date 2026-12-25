@@ -9,8 +9,6 @@ import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { buildFootprintPreviewFromParsed } from "@openpcb/kicad-import";
-import { parseKicadFootprint } from "@openpcb/kicad-parsers";
 import { MODULE_SDK_TOKENS, type DesignerSDK, type LibraryFootprintPlacementSnapshot } from "../../../sdks";
 import { convertLegacyFootprintData } from "../../../modules/library/backend/builtins/footprint-frame-repair";
 import { classifyFootprintData } from "../../../modules/library/backend/import/footprint-frame-class";
@@ -290,9 +288,21 @@ describe("designs that already placed a mirrored footprint", () => {
     const part = async () => (await sdk.getSchematicProjection(design.id))!.parts[0]!;
     expect((await part()).footprintStale).toBe(false);
 
-    // The copy an older version placed: KiCad's numbers as they were, slots lost.
+    // The 0.1.2 importer dropped both the slot and the hole diameter for
+    // (drill oval ...). The current parser preserves both, so model that loss
+    // explicitly with the same pad centres, sizes and rotations.
     const { frameClass: _new, ...snapshot } = (await part()).footprint;
-    const old = buildFootprintPreviewFromParsed(parseKicadFootprint(JACK));
+    const preview = snapshot.preview!;
+    expect(preview.pads).toMatchObject(
+      [1, 2].map(() => ({ drillSlotMm: { widthMm: 3, heightMm: 1 }, drillDiameterMm: 1 })),
+    );
+    const old = {
+      ...preview,
+      frame: undefined,
+      pads: preview.pads.map((pad) => ({
+        ...pad, drillSlotMm: undefined, drillDiameterMm: undefined,
+      })),
+    };
     sqlite()
       .prepare("UPDATE designer_schematic_parts SET footprint_snapshot_json = ? WHERE id = ?")
       .run(JSON.stringify({ ...snapshot, preview: old }), placed.createdEntityId!);

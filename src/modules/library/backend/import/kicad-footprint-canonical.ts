@@ -2,15 +2,13 @@
  * THE one K → C conversion of a parsed `.kicad_mod` in this repository (KF1 §2,
  * §4 row 1; docs/pcb-hardening/KF1-kicad-frame-contract.md).
  *
- * KiCad stores footprints Y-down; everything here is Y-up. The pinned
- * `@openpcb/kicad-import` copies the numbers as they are, which mirrors every
- * part, and its parser loses slotted drills. Both are corrected here, at the
- * import boundary, so nothing downstream ever converts again. A package that
+ * KiCad stores footprints Y-down. OpenPCB uses Y-up. The pinned importer
+ * keeps KiCad's coordinates, so this boundary converts them once. We also
+ * recover slotted drills from source for older parser output. A package that
  * exports `KICAD_FOOTPRINT_TRANSFORM_VERSION` converts for itself: then this
  * module only hands its result on.
  *
- * `raw` stays in the KiCad frame by contract. It gains the drill fields the
- * parser dropped, never a changed coordinate.
+ * `raw` stays in the KiCad frame by contract, including after drill recovery.
  */
 import {
   buildFootprintPreviewFromParsed,

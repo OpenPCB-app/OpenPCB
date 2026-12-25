@@ -366,14 +366,20 @@ describe("courtyard from the KiCad source", () => {
     const ys = placementCourtyardWorldMm(part, () => data)!.map((p) => p.y);
     return [Math.min(...ys), Math.max(...ys)];
   };
+  // The legacy importer discarded courtyard graphics. Recover them from the
+  // raw library row in the frame of the pads actually placed on the board.
+  const withoutCourtyard = { ...preview, graphics: [] };
   const mirrored = {
-    ...preview,
+    ...withoutCourtyard,
     pads: preview.pads.map((pad) => ({ ...pad, centerMm: { x: pad.centerMm.x, y: -pad.centerMm.y } })),
   };
 
   test("follows the placed footprint, whichever way round that is", () => {
     const row = { raw, provenance: { frame: preview.frame } };
-    const [min, max] = extent(preview, row);
+    // New previews carry their own courtyard even without a library lookup.
+    expect(preview.graphics.some((g) => g.layer === "F.CrtYd")).toBe(true);
+    expect(extent(preview, {})).toEqual([-3, 1]);
+    const [min, max] = extent(withoutCourtyard, row);
     expect(min).toBeCloseTo(-3, 6);
     expect(max).toBeCloseTo(1, 6);
     // A part placed before the library was converted.
