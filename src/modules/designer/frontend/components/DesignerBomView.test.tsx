@@ -55,3 +55,11 @@ it("shows a part's own side when its line has parts on both sides", async () => 
   await show(mixed);
   expect(host.querySelector<HTMLSelectElement>('select[aria-label="Assembly side"]')!.value).toBe("bottom");
 });
+
+it("a line with a part number is not listed as missing one because of another warning", async () => {
+  const text = "R1, r1: 2 parts have the same reference";
+  await show(line([undefined], { manufacturerPartNumber: "NE555P", warnings: [text] }));
+  expect(host.textContent).toContain(text);
+  expect(host.querySelector('[title="Exact"]')).not.toBeNull();
+  expect(host.querySelector('[title="Suggested"]')).toBeNull();
+});

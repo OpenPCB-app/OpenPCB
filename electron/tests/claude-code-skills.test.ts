@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { CliEnv, RunResult } from "../src/main/claude-code-cli";
 import { createClaudeCodeSetup } from "../src/main/claude-code-setup";
-import { installSkills, MARKETPLACE, PLUGIN } from "../src/main/claude-code-skills";
+import { installSkills } from "../src/main/claude-code-skills";
+import { MARKETPLACE, PLUGIN } from "../src/main/mcp-launcher-content";
 
 const repo = resolve(import.meta.dir, "../..");
 const SOURCE = join(repo, "electron/resources/claude-plugin");
@@ -187,7 +188,7 @@ describe("what the skills say", () => {
   const all = names.map(text).join("\n");
 
   test("every skill has a name and a description that Claude Code can use", () => {
-    expect(names.sort()).toEqual(["build-circuit", "check-bom", "connection-help", "review-schematic"]);
+    expect(names.sort()).toEqual(["build-circuit", "check-bom", "connection-help", "lay-out-board", "review-schematic"]);
     for (const name of names) {
       const [, found, description] = /^---\nname: (.+)\ndescription: (.+)\n---\n/.exec(text(name)) ?? [];
       expect(found).toBe(name);
@@ -208,10 +209,10 @@ describe("what the skills say", () => {
   test("they name only tools that exist, and the reviews name no write tool", () => {
     const { data } = JSON.parse(read("src/core/backend/tests/fixtures/assistant-parity/catalog.current.json"));
     const known = (list: Array<{ name: string }>) => new Set(list.map((tool) => tool.name));
-    const tools = (value: string) => value.match(/\b(?:designer|library|compile|assistant|knowledge)_\w+/g) ?? [];
+    const tools = (value: string) => value.match(/\b(?:designer|library|compile|assistant|knowledge|pcb|schematic)_\w+/g) ?? [];
     expect(tools(all).length).toBeGreaterThan(20);
     expect(tools(all).filter((name) => !known(data.mcpWithWrites.tools).has(name))).toEqual([]);
-    for (const name of names.filter((item) => item !== "build-circuit"))
+    for (const name of names.filter((item) => item !== "build-circuit" && item !== "lay-out-board"))
       expect(tools(text(name)).filter((tool) => !known(data.mcpReadOnly.tools).has(tool))).toEqual([]);
   });
 
@@ -223,9 +224,9 @@ describe("what the skills say", () => {
     const sources = {
       "src/core/frontend/src/settings/panels/McpSection.tsx": ["Enable MCP server", "Allow writes from MCP clients"],
       "src/core/frontend/src/settings/panels/ClaudeCodeConnection.tsx": ["Connect Claude Code", "Update connection"],
-      "src/modules/designer/frontend/pcb/PcbExportDialog.tsx": ["Export manufacturing files"],
+      "src/modules/designer/frontend/pcb/PcbExportDialog.tsx": ["Download ZIP"],
+      "src/modules/designer/frontend/pcb/PcbTopToolbar.tsx": ["Export…"],
       "src/modules/assistant/frontend/components/PendingApprovals.tsx": ["Waiting for your approval"],
-      "src/modules/designer/frontend/components/SelectionInspector/PinElectricalIntentEditor.tsx": ["External power source"],
       "electron/src/mcp-shim/upstream.ts": ["OpenPCB is not running", "MCP server is disabled", "session was reset", "broke during this call",
         "did not answer in time", "too many MCP sessions", "refused the access token", "does not offer MCP"],
       "electron/src/mcp-shim/portfile.ts": ["Update OpenPCB"],

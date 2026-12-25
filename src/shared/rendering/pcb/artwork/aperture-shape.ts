@@ -84,6 +84,10 @@ export function inflateShape(
           : { rotationDeg: shape.rotationDeg }),
       };
     case "roundrect":
+      if (shape.radiusMm + deltaMm < 1e-6) {
+        const { radiusMm: _radius, ...rect } = shape;
+        return inflateShape({ ...rect, kind: "rect" }, deltaMm);
+      }
       return {
         kind: "roundrect",
         widthMm: shape.widthMm + d,

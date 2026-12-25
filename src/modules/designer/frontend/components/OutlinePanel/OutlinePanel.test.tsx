@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
 import type { DesignerPlacedPart } from "../../../../../sdks/designer";
 import type { DesignerWorkspaceActions, DesignerWorkspaceState } from "../../hooks/useDesignerWorkspace";
-import { duplicateSchematicPositionNm } from "../../lib/grid";
+import { copyPositionsNm } from "../../lib/grid";
 import { useGridPreferences } from "../../stores/grid-prefs";
 import { OutlinePanel } from "./OutlinePanel";
 
@@ -33,11 +33,13 @@ for (const snap of [true, false]) {
     const previous = useGridPreferences.getState().schematic;
     useGridPreferences.setState({ schematic: { ...previous, snap } });
     const part = placed();
+    // A copy made before that was not moved: the next one must not hide it.
+    const older = { ...placed(), id: "older", reference: "U2", positionNm: copyPositionsNm([part.positionNm], [], snap)[0]! };
     const before = structuredClone(part);
     const dispatchCommand = vi.fn(async () => ({ ok: true, revision: 1, createdEntityId: "copy" }));
     const setError = vi.fn();
     const state = {
-      projection: { designId: "design", revision: 0, parts: [part], wires: [], labels: [], primitives: [], nets: [], junctions: [] },
+      projection: { designId: "design", revision: 0, parts: [part, older], wires: [], labels: [], primitives: [], nets: [], junctions: [] },
       selectedPartId: null, selectedPartIds: new Set<string>(),
     } as unknown as DesignerWorkspaceState;
     const actions = { dispatchCommand, setError } as unknown as DesignerWorkspaceActions;
@@ -57,7 +59,7 @@ for (const snap of [true, false]) {
       await act(async () => duplicate!.click());
       expect(dispatchCommand).toHaveBeenCalledExactlyOnceWith({
         type: "duplicate_part", partId: part.id,
-        positionNm: duplicateSchematicPositionNm(part.positionNm, snap),
+        positionNm: copyPositionsNm([part.positionNm], [older.positionNm], snap)[0],
       });
       expect(setError).not.toHaveBeenCalled();
       expect(part).toEqual(before);

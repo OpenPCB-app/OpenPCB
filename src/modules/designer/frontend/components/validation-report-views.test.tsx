@@ -167,6 +167,16 @@ describe("truthful DRC results", () => {
     expect(host.textContent).toContain("does not certify board manufacturability");
   });
 
+  test("a report from another version of the checks is not shown as current", async () => {
+    useDrcStore.getState().setReport({ ...drcReport(), staleReason: "engine-changed" });
+    await render(drcView());
+    expect(host.textContent).toContain("the DRC checks changed with this version of OpenPCB");
+    expect(host.textContent).toContain("Previous DRC report: no unwaived reported violations");
+    // An edit made since then is the nearer reason.
+    await render(drcView(8));
+    expect(host.textContent).toContain("Previous DRC report: the design changed");
+  });
+
   test("stale and unknown-revision reports are history", async () => {
     useDrcStore.getState().setReport(drcReport());
     await render(drcView(8));

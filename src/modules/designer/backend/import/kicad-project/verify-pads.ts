@@ -82,8 +82,10 @@ export function checkImportedPads(
   for (const footprint of input.pcb.footprints) {
     const partId = input.partIdByRefdes.get(footprint.reference);
     const placement = partId ? placementByPartId.get(partId) : undefined;
-    // A footprint without a part has its own warning.
+    // A footprint without a part, or that couldn't be imported, has its own
+    // warning.
     if (!placement || !unchecked.delete(placement)) continue;
+    if (placementPads(placement).length === 0) continue;
     placementIds.add(placement.id);
     const remaining = [...placementPads(placement)];
     for (const pad of kicadPads(input, footprint, validLayers)) {
@@ -133,6 +135,8 @@ export function checkImportedPads(
     if (remaining.length > 0) report("extra pad", footprint.reference);
   }
   for (const placement of unchecked) {
+    // A part without a footprint on the board is there as a symbol only.
+    if (placementPads(placement).length === 0) continue;
     placementIds.add(placement.id);
     report("extra pad", placement.reference);
   }

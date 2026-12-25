@@ -299,6 +299,13 @@ describe("designer PCB free pads + manual vias (F5)", () => {
       ok: false,
       detail: "this board has 2 copper layers and no In5.Cu",
     });
+    for (const padType of ["smd", "conn"] as const) {
+      expect(await send({ ...newPad, padType, drillMm: 1 })).toMatchObject({
+        ok: false,
+        code: "INVALID_PCB_FREE_PAD",
+        detail: "only a through-hole pad or a hole has a drill",
+      });
+    }
     const added = await send(newPad);
     if (!added.ok) throw new Error(added.code);
     const freePadId = added.createdEntityId!;

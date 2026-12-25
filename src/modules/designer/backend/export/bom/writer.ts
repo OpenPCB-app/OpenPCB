@@ -14,6 +14,7 @@ import {
   normalizeTolerance,
   normalizeValueText,
   parseComponentValue,
+  parseMagnitude,
   passiveKindOf,
 } from "../../../../../shared/domain/component-value";
 import { bomLineCost } from "../../../shared/bom-cost";
@@ -45,8 +46,13 @@ interface PartContext {
   warnings: string[];
 }
 
+type BomBoard = Pick<
+  DesignerPcbProjection,
+  "designId" | "revision" | "placements"
+>;
+
 export function buildBomProjection(
-  pcb: DesignerPcbProjection,
+  pcb: BomBoard,
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[] = [],
 ): BomProjection {
@@ -54,6 +60,16 @@ export function buildBomProjection(
     (part) => !part.excludeFromBom,
   );
   const rows = aggregateRows(parts);
+  const missingRequiredCount = rows.filter(
+    (row) => row.warnings.length > 0,
+  ).length;
+  for (const same of sharedReferences(parts)) {
+    const refs = new Set(same.map((part) => part.refdes));
+    for (const row of rows) {
+      if (row.refs.some(({ refdes }) => refs.has(refdes)))
+        row.warnings.push(sharedReferenceText(same));
+    }
+  }
   const warnings = rows.flatMap((row) => row.warnings);
   const activeRows = rows.filter((row) => !row.dnp);
   const costs = activeRows.map(bomLineCost);
@@ -76,7 +92,7 @@ export function buildBomProjection(
       dnpPartCount: rows
         .filter((row) => row.dnp)
         .reduce((sum, row) => sum + row.quantity, 0),
-      missingRequiredCount: rows.filter((row) => row.warnings.length > 0).length,
+      missingRequiredCount,
       estimatedCost,
       currency: currencies.size === 1 ? Array.from(currencies)[0]! : null,
     },
@@ -97,7 +113,7 @@ export function buildBomCsv(
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[] = [],
 ): string {
-  const rows = buildBomRows(pcb, schematic, overrides).filter((row) => !row.dnp);
+  const rows = buildBomRows(pcb, schematic, overrides);
   const lines = [
     "Comment,Designator,Footprint,LCSC Part #,Manufacturer,MPN,Quantity,DNP,Assembly Side,Unit Price,Currency,Notes",
   ];
@@ -202,7 +218,7 @@ export function toLegacyBomRows(rows: readonly BomLine[]): BomRow[] {
  * file reads this too, so the two files never disagree about a part.
  */
 export function collectParts(
-  pcb: DesignerPcbProjection,
+  pcb: Pick<DesignerPcbProjection, "placements">,
   schematic: DesignerSchematicProjection | null,
   overrides: readonly BomOverride[],
 ): PartContext[] {
@@ -211,6 +227,25 @@ export function collectParts(
     ({ refdes, partId, schPart, placement }) =>
       partContext(refdes, schPart, placement, overrideFor(partId, refdes)),
   );
+}
+
+/**
+ * Parts that an assembly house takes for one: their references are the same,
+ * or differ only in letter case, as R1 and r1 do.
+ */
+export function sharedReferences(
+  parts: readonly PartContext[],
+): PartContext[][] {
+  const byReference = new Map<string, PartContext[]>();
+  for (const part of parts) {
+    const key = part.refdes.trim().toUpperCase();
+    byReference.set(key, [...(byReference.get(key) ?? []), part]);
+  }
+  return [...byReference.values()].filter((same) => same.length > 1);
+}
+
+export function sharedReferenceText(same: readonly PartContext[]): string {
+  return `${same.map((part) => part.refdes).join(", ")}: ${same.length} parts have the same reference, and letter case does not tell them apart. Rename all but one`;
 }
 
 /**
@@ -240,7 +275,7 @@ function overrideLookup(
  * part is listed under its own reference.
  */
 function pairPartsWithPlacements(
-  pcb: DesignerPcbProjection,
+  pcb: Pick<DesignerPcbProjection, "placements">,
   schematic: DesignerSchematicProjection | null,
 ): Array<{
   refdes: string;
@@ -357,7 +392,7 @@ function readValue(
 ): {
   value: string;
   valueKey: unknown;
-  /** Tells parts apart that have no part number: the tolerance, or the component when there is no value. */
+  /** Tells parts apart that have no part number: the tolerance, and the component or symbol where the value doesn't say what the part is. */
   detail: string;
 } {
   const typed = part?.value.trim() ?? "";
@@ -375,7 +410,11 @@ function readValue(
     valueKey: parsed
       ? [kind, parsed.baseValue, parsed.rating]
       : normalizeValueText(typed),
-    detail: tolerance,
+    // A bare "100u" can be a coil or a capacitor.
+    detail:
+      !kind && parseMagnitude(typed, "V") !== null
+        ? `${symbolName} ${tolerance}`
+        : tolerance,
   };
 }
 
@@ -518,8 +557,11 @@ function readPropBoolean(
 function refdesCompare(a: string, b: string): number {
   const ra = splitRefdes(a);
   const rb = splitRefdes(b);
-  if (ra.prefix !== rb.prefix) return ra.prefix.localeCompare(rb.prefix);
-  return ra.number - rb.number;
+  return (
+    ra.prefix.localeCompare(rb.prefix, "en", { sensitivity: "base" }) ||
+    ra.number - rb.number ||
+    a.localeCompare(b, "en")
+  );
 }
 
 function splitRefdes(ref: string): { prefix: string; number: number } {

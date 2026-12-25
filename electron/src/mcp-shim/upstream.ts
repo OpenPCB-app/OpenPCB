@@ -94,7 +94,9 @@ function sameEndpoint(a: Portfile | null, b: Portfile | null): boolean {
 function neverSent(error: unknown): boolean {
   for (let current: unknown = error; current && typeof current === "object"; current = (current as { cause?: unknown }).cause) {
     const { code, errors } = current as { code?: unknown; errors?: unknown };
-    if (code === "ECONNREFUSED" || code === "ConnectionRefused") return true;
+    // Bun 1.3 reports ConnectionRefused even if the server already began
+    // executing a POST and closed its socket. Only trust Node's connect error.
+    if (code === "ECONNREFUSED") return true;
     if (Array.isArray(errors) && errors.length > 0) return errors.every(neverSent);
   }
   return false;
@@ -450,6 +452,7 @@ export class Upstream {
     const timeout = AbortSignal.timeout(timeoutMs);
     return this.fetchImpl(portfile.url, {
       method: "POST",
+      redirect: "error",
       headers: this.headers(portfile, session),
       body: JSON.stringify(message),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,

@@ -7,9 +7,11 @@ import { netReferenceProvenance } from "../../net-identity/reference-key";
 import { writeNetIdentityQuarantine, type NetIdentityDb } from "../../net-identity/state-store";
 import { isDurableNetIdOf, isLoneNetId } from "../../net-identity/types";
 import { parseStoredJson, requireValid } from "../../net-identity/validation";
-import { readPcbEntityForMigration } from "../../pcb/pcb-store";
+import { loadPcbFreePadById, readPcbEntityForMigration, updatePcbFreePad } from "../../pcb/pcb-store";
 import { pcbEntities } from "../../schema";
 import { asRecord } from "../../value-guards";
+import type { SchematicInsertResult } from "./insert-schematic";
+import { kicadImportWarning } from "./report";
 
 function namedIds(nets: readonly BoundNet[]): Map<string, string[]> {
   const ids = new Map<string, Set<string>>();
@@ -24,8 +26,23 @@ function namedIds(nets: readonly BoundNet[]): Map<string, string[]> {
   return new Map([...ids].map(([name, matches]) => [name, [...matches].sort()]));
 }
 
-/** KiCad net name → the nets that its pads belong to here. */
+/** KiCad net name → the nets that its pads or pins belong to here. */
 export type NetsByPads = ReadonlyMap<string, ReadonlySet<string>>;
+
+/** The same for the names in the schematic, which the board may not have yet. */
+export function netsByKicadPins(
+  nets: readonly BoundNet[],
+  schematic: Pick<SchematicInsertResult, "kicadNetByPinId" | "kicadNames">,
+): NetsByPads {
+  const byName = new Map<string, Set<string>>();
+  for (const { id, pinIds } of nets) {
+    for (const pinId of pinIds) {
+      const name = schematic.kicadNames.get(schematic.kicadNetByPinId.get(pinId) ?? "");
+      if (name) byName.set(name, (byName.get(name) ?? new Set()).add(id));
+    }
+  }
+  return byName;
+}
 
 /**
  * KiCad's name for a net often doesn't exist here: a local label is "/TX" and an
@@ -150,6 +167,7 @@ function quarantineHint(
 export function resolveImportedNetHints(
   tx: NetIdentityDb, designId: string, nets: readonly BoundNet[],
   warnings: KicadProjectImportWarning[], timestamp: string, byPads: NetsByPads = new Map(),
+  freePadNets: ReadonlyMap<string, string> = new Map(),
 ): void {
   const ids = namedIds(nets);
   for (const matches of [...ids.values(), ...byPads.values()]) for (const id of matches) {
@@ -168,4 +186,13 @@ export function resolveImportedNetHints(
     tx.update(pcbEntities).set({ payloadJson: JSON.stringify({ ...raw, netId: matches[0]! }), updatedAt: timestamp })
       .where(and(eq(pcbEntities.designId, designId), eq(pcbEntities.id, row.id))).run();
   }
+  const unmatched = new Set<string>();
+  for (const [id, netName] of freePadNets) {
+    const matches = candidateNets(netName, ids, byPads);
+    const pad = matches.length === 1 ? loadPcbFreePadById(tx, designId, id) : null;
+    if (pad) updatePcbFreePad(tx, { ...pad, netId: matches[0]! }, timestamp);
+    // KiCad gives every open pad a net of its own.
+    else if (!netName.startsWith("unconnected-(")) unmatched.add(netName);
+  }
+  if (unmatched.size > 0) warnings.push(kicadImportWarning("kicad_free_pad_without_net", { details: { items: [...unmatched].sort() } }));
 }

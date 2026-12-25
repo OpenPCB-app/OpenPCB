@@ -4,7 +4,7 @@ import {
   useState,
   type ReactElement,
 } from "react";
-import { BookOpen, CircuitBoard, Layers, Replace } from "lucide-react";
+import { BookOpen, Layers, Replace } from "lucide-react";
 import type {
   DesignerPlacedPart,
   DesignerSchematicProjection,
@@ -26,9 +26,8 @@ import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { TableHeaderRow, TableRow } from "@shared/frontend/ui/data-table";
 import { PinElectricalIntentEditor } from "./PinElectricalIntentEditor";
+import { INPUT_CLASS } from "./input-class";
 
-const INPUT_CLASS =
-  "h-[22px] w-full rounded-control border border-border-control bg-surface-input px-1.5 text-xs text-text-strong outline-none placeholder:text-text-disabled focus:border-selection";
 const NUMBER_INPUT_CLASS = `${INPUT_CLASS} font-mono tabular-nums`;
 const PIN_COLS = "28px 1fr 70px";
 
@@ -52,9 +51,9 @@ interface PartInspectorPanelProps {
   dispatchCommand: DesignerWorkspaceActions["dispatchCommand"];
   setError: DesignerWorkspaceActions["setError"];
   onOpenInLibrary?(componentId: string): void;
-  onCrossProbePcb?(): void;
   /** Opens the change-footprint flow for this part's component. */
   onChangeFootprint?(): void;
+  onReplace?(): void;
 }
 
 function readPropString(
@@ -120,8 +119,8 @@ export function PartInspectorPanel({
   dispatchCommand,
   setError,
   onOpenInLibrary,
-  onCrossProbePcb,
   onChangeFootprint,
+  onReplace,
 }: PartInspectorPanelProps): ReactElement {
   // Properties are saved as a whole, so an edit builds on what is still being
   // saved: typing a tolerance and clicking a checkbox must keep both.
@@ -362,6 +361,20 @@ export function PartInspectorPanel({
     setRotDraft,
   ]);
 
+  const toggleMirrored = useCallback(async () => {
+    try {
+      await dispatchCommand({
+        type: "mirror_part",
+        partId: part.id,
+        mirrored: !part.mirrored,
+      });
+    } catch (error) {
+      setError(
+        error instanceof Error ? error.message : "Failed to mirror part",
+      );
+    }
+  }, [dispatchCommand, part.id, part.mirrored, setError]);
+
   const currentVariant = useMemo(
     () =>
       variants.find(
@@ -596,7 +609,11 @@ export function PartInspectorPanel({
           />
         </PropertyRow>
         <PropertyRow label="Mirrored">
-          {part.mirrored ? "Yes" : "No"}
+          <Checkbox
+            aria-label="Mirrored"
+            checked={part.mirrored}
+            onChange={() => void toggleMirrored()}
+          />
         </PropertyRow>
       </PropertyGrid>
 
@@ -646,24 +663,14 @@ export function PartInspectorPanel({
 
       <PanelSectionHeader variant="uppercase" title="Quick actions" />
       <div className="flex flex-col items-stretch gap-1 border-b border-border p-2">
-        {onCrossProbePcb ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            className="justify-start"
-            onClick={onCrossProbePcb}
-            icon={<CircuitBoard className="h-3 w-3 text-text-tertiary" />}
-          >
-            View on PCB
-          </Button>
-        ) : null}
         <Button
           variant="secondary"
           size="sm"
           className="justify-start"
-          disabled
-          title="Replace component — coming in a future designer phase"
-          icon={<Replace className="h-3 w-3" />}
+          onClick={onReplace}
+          disabled={!onReplace}
+          title="Put another library component here and keep the reference, wires and board position"
+          icon={<Replace className="h-3 w-3 text-text-tertiary" />}
         >
           Replace component
         </Button>

@@ -184,8 +184,8 @@ describe("via insert gate honours scoped scalar rules", () => {
     );
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
-      expect(String((refused as { detail?: string }).detail)).toContain(
-        "annular ring is below board minimum",
+      expect(String((refused as { detail?: string }).detail)).toMatch(
+        /annular ring is below board minimum: 0\.3 mm at \[10, 10\], needs 0\.\d+ mm/,
       );
     }
   });

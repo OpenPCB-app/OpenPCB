@@ -44,6 +44,14 @@ describe("merge gate dispatch policies", () => {
     expect(getNetMergePolicy(command)).toBeNull(); expect(isNetMergeGatedCommand(command)).toBe(false);
   });
 
+  test("a drawn wire joins what it is drawn between, unless the caller asks for the check", () => {
+    const wire: DesignerCommand = { type: "create_wire", sourcePinId: "a", targetPinId: "b" };
+    expect(getNetMergePolicy(wire)).toBeNull();
+    expect(getNetMergePolicy({ ...wire, confirmMerge: true })).toBeNull();
+    expect(getNetMergePolicy({ ...wire, confirmMerge: false })).toBe("geometry");
+    expect(getNetMergePolicy({ type: "batch_commands", commands: [{ ...wire, confirmMerge: false }] })).toBe("geometry");
+  });
+
   test("mixed batches choose the broadest unconfirmed policy, independent of step order", () => {
     const move: DesignerBatchableCommand = { type: "move_part", partId: "part", positionNm: { x: 0, y: 0 } };
     for (const commands of [[move, naming[0]!], [naming[0]!, move]]) expect(getNetMergePolicy({ type: "batch_commands", commands })).toBe("naming");

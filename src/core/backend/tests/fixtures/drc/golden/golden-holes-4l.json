@@ -33,7 +33,9 @@
   }
  },
  "netNames": {
-  "shield": "SHIELD"
+  "shield": "SHIELD",
+  "twin": "TWIN",
+  "wall": "WALL"
  },
  "placements": [
   {
@@ -1333,6 +1335,22 @@
      -25000000
     ]
    ]
+  },
+  {
+   "id": "t_wall",
+   "netId": "wall",
+   "layer": "In1.Cu",
+   "widthMm": 0.2,
+   "pointsNm": [
+    [
+     -18790000,
+     9000000
+    ],
+    [
+     -18790000,
+     11000000
+    ]
+   ]
   }
  ],
  "vias": [
@@ -1400,6 +1418,32 @@
    "fromLayer": "F.Cu",
    "toLayer": "B.Cu",
    "viaType": "through"
+  },
+  {
+   "id": "v_twin_a",
+   "netId": "twin",
+   "centerMm": [
+    37000000,
+    25000000
+   ],
+   "diameterMm": 1.0,
+   "drillMm": 0.3,
+   "fromLayer": "F.Cu",
+   "toLayer": "B.Cu",
+   "viaType": "through"
+  },
+  {
+   "id": "v_twin_b",
+   "netId": "twin",
+   "centerMm": [
+    37000000,
+    25000000
+   ],
+   "diameterMm": 1.0,
+   "drillMm": 0.4,
+   "fromLayer": "F.Cu",
+   "toLayer": "B.Cu",
+   "viaType": "through"
   }
  ],
  "freeHoles": [
@@ -1458,6 +1502,26 @@
    "solderMaskExpansionMm": null,
    "solderPasteExpansionMm": null,
    "lockedAt": null
+  }
+ ],
+ "drcRules": [
+  {
+   "id": "r_wall",
+   "name": "WALL",
+   "enabled": true,
+   "priority": 1,
+   "scopes": [
+    {
+     "kind": "net",
+     "netIds": [
+      "wall"
+     ]
+    }
+   ],
+   "constraint": {
+    "kind": "clearance",
+    "mm": 0.1
+   }
   }
  ]
 }

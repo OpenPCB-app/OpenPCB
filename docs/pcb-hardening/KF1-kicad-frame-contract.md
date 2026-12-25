@@ -125,6 +125,7 @@ converts again.
 | `.kicad_mod` to library (wizard, ZIP, drawn+imported, project ingestion, CoreLibrary batch import) | `canonicalKicadFootprint` in `library/backend/import/kicad-footprint-canonical.ts`, called through `parseImportBundle`; once the package is qualified, `src/frame.ts` in `@openpcb/kicad-import` | stores C. `raw` stays K by contract and is never rendered. Any reader comparing `raw` with `preview` goes through the §2 geometry relation of the preview's stamped transform version |
 | `.kicad_pcb` board-instance footprint to library form | `unplaceBoardFootprint` (K to K normalization: un-rotate angles, un-flip back side; `src/shared/kicad-frame/`), then the row above | as above |
 | `.kicad_pcb` board items (placements, tracks, arcs, vias, zones, keepouts, outline, board graphics) and `.kicad_sch` positions | `KicadBoardFrame` in `kicad-frame.ts`, called by H14's `frame-port.ts` call sites | C |
+| Reference text of one placed footprint in a `.kicad_pcb` (its place is footprint-local, its angle absolute) | `importedReferenceText` in `import/kicad-project/reference-text.ts`, through `KicadBoardFrame` and with the un-placing rules below | `PcbPlacedPart.referenceText`, C |
 | Legacy library rows, and rows of an `.opclib` packed before the conversion | `builtins/footprint-frame-repair.ts`: re-derivation from `raw` through the first row, or a plain mirror of the stored model when the source text is gone | C |
 | CoreLibrary `.opclib` packed after it | precomputed at pack time through the first row (CL2) | C; intake verifies signature and stamp |
 | Snapshots, projections, undo, save/reopen, cloud sync, export | **none** | C |
@@ -191,14 +192,18 @@ grants it yet.
   manufacturing export in every build (`export/footprint-frame-gate.ts`, code
   `FOOTPRINT_FRAME_UNQUALIFIED`), and the editor says so in one notice. Resolution is by user command
   under undo (`refresh_part_footprint`) or by re-import of the project. A footprint whose copper reads
-  the same in both frames (two pads on the x axis) never blocks.
+  the same in both frames (two pads on the x axis) never blocks; if its library row got back slots, hole
+  offsets or pad angles, the part is offered the update (`footprintStale`).
 - **Library rows** are rewritten on start-up only when proven legacy, and only after a whole-DB
   snapshot (`<database>.before-footprint-conversion`, written once) plus a per-row backup of the prior
   `data_json` in `library_footprint_frame_backups`. This includes the installed rows of a pack, which
   a re-import would not refresh; the pack file is never touched.
 - **SOT-23 transistors of the beta core packs** were wired E-B-C, which only fitted real B-E-C parts
   because the footprint was mirrored. Their pin map is corrected together with the footprint, never
-  separately.
+  separately, also in a user's copy of such a part.
+- **What the model can't hold but does not refuse is named.** A keep-out area of the footprint, a pad's
+  own clearance, mask or paste margin (also when set for the whole footprint) become warnings of the
+  footprint; the project import repeats them with the parts they are about.
 - `designer.outputQuarantine` (release) stays on until the user signs off. The frame blocker is
   data-driven and independent of any flag.
 

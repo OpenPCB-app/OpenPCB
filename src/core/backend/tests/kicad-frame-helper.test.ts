@@ -308,7 +308,7 @@ describe("frame selection and stamp", () => {
     }
   });
 
-  test("the pinned kicad-import 0.1.2 emits no stamp → legacy (H14 probe)", () => {
+  test("the pinned kicad-import emits no stamp → legacy (H14 probe)", () => {
     const parsed = parseKicadFootprint(
       `(footprint "P" (layer "F.Cu") (pad "1" smd rect (at -1 0.5) (size 1 1) (layers "F.Cu")))`,
     );

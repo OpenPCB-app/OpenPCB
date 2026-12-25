@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, type ReactElement } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import type { OrthographicCamera } from "three";
-import { buildSymbolRenderModel } from "../../../../../shared/rendering/symbol-preview-builder";
+import { drawnSymbolModel } from "../../../../../shared/rendering/drawn-symbol-model";
 import { DEFAULT_SCHEMATIC_ZOOM } from "../../../../../shared/frontend/canvas/defaults";
 import { EdaCanvas } from "../../../../../shared/frontend/canvas/interaction";
 import { GridShader } from "../../../../../shared/frontend/canvas/primitives";
@@ -93,10 +93,7 @@ function EditorCanvasContent({
     [graphics, pins, labels, referencePrefix],
   );
 
-  const model = useMemo(
-    () => buildSymbolRenderModel(renderSource, { preserveOrigin: true }),
-    [renderSource],
-  );
+  const model = useMemo(() => drawnSymbolModel(renderSource), [renderSource]);
 
   return (
     <EdaCanvas

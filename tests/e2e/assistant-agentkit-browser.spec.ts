@@ -13,7 +13,7 @@ async function newDesign(page: Page, origin: string): Promise<string> {
   await page.getByRole("button", { name: "New Design" }).first().click();
   const body = await (await response).json() as { data: { design: { id: string } } };
   await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible();
-  await page.getByTitle("Open the assistant (⌘/Ctrl+I)").click();
+  await page.getByRole("tab", { name: "Assistant", exact: true }).click();
   await expect(page.getByPlaceholder("Ask about this design…")).toBeVisible();
   await expect(page.getByPlaceholder("Ask about this design…")).toBeEnabled();
   return body.data.design.id;
@@ -71,7 +71,7 @@ test("Active run reconnects across Space/dock remount and reload, then Stop canc
   await expect(page.getByRole("heading", { name: "Designs" })).toBeVisible();
   await page.getByRole("button", { name: "Designer", exact: true }).first().click();
   await expect(page.getByRole("tab", { name: "Schem" })).toBeVisible();
-  await page.getByTitle("Open the assistant (⌘/Ctrl+I)").click();
+  await page.getByRole("tab", { name: "Assistant", exact: true }).click();
   await expect(page.getByRole("button", { name: "Stop generating", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Stop generating", exact: true }).click();
   await expect.poll(async () => {

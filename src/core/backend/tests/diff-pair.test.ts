@@ -21,6 +21,12 @@ const CASES: ReadonlyArray<readonly [string, string | null]> = [
   ["D+", "D-"],
   ["D-", "D+"],
   ["USB_DM-", "USB_DM+"],
+  ["USB_DP", "USB_DN"],
+  ["usb_dn", "usb_dp"],
+  ["USB_DM", null],
+  ["V+", null], // the supplies of an amplifier
+  ["VCC-", null],
+  ["VS_P", "VS_N"], // a sense pair
   ["GND", null],
   ["CLKP", null], // no separator — the bare P/N rule is gone (Decision 4)
   ["N", null], // bare suffix

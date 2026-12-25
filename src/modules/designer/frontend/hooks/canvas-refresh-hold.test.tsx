@@ -39,17 +39,19 @@ const held = () => [...probes].some((probe) => probe());
 let host: HTMLDivElement;
 let root: Root;
 const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 5))));
-const send = async (name: "onPointerDown" | "onPointerMove" | "onPointerUp", x: number, y: number) => {
+type PointerHandler = "onPointerDown" | "onPointerMove" | "onPointerUp";
+const pointer = (name: PointerHandler, x: number, y: number) => {
   const point = { x: x * NM, y: y * NM };
-  await act(async () => {
-    (canvas.handler as InteractionHandler)[name]?.({
-      worldPoint: point,
-      snappedPoint: point,
-      screenPoint: { x: x * 10, y: y * 10 },
-      modifiers: { shift: false, ctrl: false, meta: false, alt: false },
-      button: 0,
-    } as never);
-  });
+  (canvas.handler as InteractionHandler)[name]?.({
+    worldPoint: point,
+    snappedPoint: point,
+    screenPoint: { x: x * 10, y: y * 10 },
+    modifiers: { shift: false, ctrl: false, meta: false, alt: false },
+    button: 0,
+  } as never);
+};
+const send = async (name: PointerHandler, x: number, y: number) => {
+  await act(async () => pointer(name, x, y));
 };
 const section = () => host.querySelector<HTMLElement>("[tabindex='0']")!;
 const key = async (value: string, code = `Key${value.toUpperCase()}`, init: KeyboardEventInit = {}) => {
@@ -90,7 +92,7 @@ async function mountSchematic(dispatchCommand = vi.fn(), dispatchCommandsBatch =
     root.render(
       <SchematicCanvas
         {...({
-          projection, selectedPartId: null, selectedPinId: null, selectedLabelId: null,
+          projection, selectedPartIds: new Set<string>(), selectedPinId: null, selectedLabelId: null,
           wireSourcePinId: null, draggingComponentId: null,
           dragPlacementLoading: false, dragPlacementDetail: null, dragGhostNm: null, actions,
         } as unknown as React.ComponentProps<typeof SchematicCanvas>)}
@@ -179,11 +181,13 @@ const board = {
     },
   },
 } as unknown as DesignerPcbProjection;
+const nothingSelected = { selectedPartIds: new Set<string>(), onSelectedPartsChange: () => {} };
 async function mountPcb(dispatchCommand = vi.fn(), extra: object = {}) {
   api.getPcbProjection.mockResolvedValue(board);
   await act(async () =>
     root.render(
       <PcbCanvas
+        {...nothingSelected}
         moduleId="designer"
         designId="a"
         dispatchCommand={dispatchCommand}
@@ -194,6 +198,15 @@ async function mountPcb(dispatchCommand = vi.fn(), extra: object = {}) {
   );
   await settle();
 }
+
+it("pcb: a click ends its drag, also when React has not rendered between press and release", async () => {
+  await mountPcb();
+  await act(async () => {
+    pointer("onPointerDown", 10, 10);
+    pointer("onPointerUp", 10, 10);
+  });
+  expect(held()).toBe(false);
+});
 
 it("pcb: a drag holds, and a lost pointer releases it without a command", async () => {
   const dispatchCommand = vi.fn();
@@ -283,7 +296,7 @@ it("pcb: a refresh keeps a typed board size, and shows a new one once nothing is
     api.getPcbProjection.mockResolvedValue({ ...board, revision, board: { ...board.board, outline } });
     await act(async () =>
       root.render(
-        <PcbCanvas moduleId="designer" designId="a" dispatchCommand={vi.fn()} commandRevision={revision} propertiesTarget={propertiesTarget} />,
+        <PcbCanvas {...nothingSelected} moduleId="designer" designId="a" dispatchCommand={vi.fn()} commandRevision={revision} propertiesTarget={propertiesTarget} />,
       ),
     );
     await settle();
@@ -395,7 +408,7 @@ it.each([
   api.getPcbProjection.mockResolvedValue({ ...board, ...over } as never);
   await act(async () =>
     root.render(
-      <PcbCanvas moduleId="designer" designId="a" dispatchCommand={dispatchCommand} propertiesTarget={propertiesTarget} />,
+      <PcbCanvas {...nothingSelected} moduleId="designer" designId="a" dispatchCommand={dispatchCommand} propertiesTarget={propertiesTarget} />,
     ),
   );
   await settle();
@@ -417,7 +430,7 @@ it("pcb: a retained fit that is applied later leaves no typed size behind", asyn
     throw new RevisionConflictError("changed");
   });
   const node = (revision: number) => (
-    <PcbCanvas moduleId="designer" designId="a" dispatchCommand={refuse} commandRevision={revision} propertiesTarget={propertiesTarget} />
+    <PcbCanvas {...nothingSelected} moduleId="designer" designId="a" dispatchCommand={refuse} commandRevision={revision} propertiesTarget={propertiesTarget} />
   );
   api.getPcbProjection.mockResolvedValue(board);
   await act(async () => root.render(node(1)));
@@ -451,7 +464,7 @@ it("pcb: a typed size gives way to a retained size applied from the notice, and 
     api.getPcbProjection.mockResolvedValue({ ...board, designId, revision, board: { ...board.board, outline: { ...board.board.outline, widthMm } } });
     await act(async () =>
       root.render(
-        <PcbCanvas moduleId="designer" designId={designId} dispatchCommand={vi.fn(() => new Promise<never>(() => {}))} commandRevision={revision} boardSizeToken={boardSizeToken} propertiesTarget={propertiesTarget} />,
+        <PcbCanvas {...nothingSelected} moduleId="designer" designId={designId} dispatchCommand={vi.fn(() => new Promise<never>(() => {}))} commandRevision={revision} boardSizeToken={boardSizeToken} propertiesTarget={propertiesTarget} />,
       ),
     );
     await settle();

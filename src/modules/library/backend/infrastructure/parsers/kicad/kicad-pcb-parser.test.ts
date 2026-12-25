@@ -119,6 +119,22 @@ describe("parseKicadPcb", () => {
     expect(last.end.yMm).toBeCloseTo(10);
   });
 
+  test("the chords of a large arc track stay within 0.01 mm of the arc", () => {
+    const r = 50;
+    const c = r * Math.SQRT1_2;
+    const src = `${HEADER}
+      ${TWO_LAYER_LAYERS}
+      (net 0 "")
+      (arc (start ${r} 0) (mid ${c} ${c}) (end 0 ${r}) (width 0.25) (layer "F.Cu") (net 0))
+    )`;
+    const off = parseKicadPcb(src).segments.map(
+      (s) =>
+        r -
+        Math.hypot((s.start.xMm + s.end.xMm) / 2, (s.start.yMm + s.end.yMm) / 2),
+    );
+    expect(Math.max(...off)).toBeLessThanOrEqual(0.0101);
+  });
+
   test("falls back to fp_text reference/value (KiCad 6)", () => {
     const src = `${HEADER}
       ${TWO_LAYER_LAYERS}
@@ -376,6 +392,7 @@ describe("parseKicadPcb zones", () => {
   });
 
   test.each([
+    ["", "always"],
     ["(island_removal_mode 0)", "always"],
     ["(island_removal_mode 1)", "never"],
   ])("maps fill %s to %s", (token, expected) => {

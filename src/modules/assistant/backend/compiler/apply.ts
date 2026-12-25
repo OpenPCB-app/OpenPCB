@@ -121,9 +121,7 @@ export async function applyCompiledPlan(
   }
   const placedCount = Object.keys(handleToPartId).length;
 
-  // 2. Re-read the now-committed projection to learn real pin ids. Reused for
-  // the power-port planning below too: wires dispatched in between don't move
-  // pins, and planNetConnect only needs pin worldPosition + owner part.
+  // 2. Re-read the now-committed projection to learn real pin ids.
   const projection = await designer.getSchematicProjection(designId);
   if (!projection) {
     errors.push("Schematic projection unavailable after placement.");
@@ -142,7 +140,7 @@ export async function applyCompiledPlan(
         errors.push(`wire ${wire.net}: unresolved pin ${describePin(wire.pins, i, a)}`);
         continue;
       }
-      const res = await dispatch({ type: "create_wire", sourcePinId: a, targetPinId: b });
+      const res = await dispatch({ type: "create_wire", sourcePinId: a, targetPinId: b, confirmMerge: false });
       if (res.ok) wiredCount++;
       else {
         errors.push(`wire ${wire.net}: ${res.code}`);
@@ -151,8 +149,10 @@ export async function applyCompiledPlan(
     }
   }
 
-  // 4. Tie power-rail pins to gnd/pwr port primitives.
+  // 4. Tie power-rail pins to gnd/pwr port primitives. The wires above are obstacles for the
+  // ports, and each port is one for the next, so plan against the schematic as it grows.
   let portCount = 0;
+  let current = (await designer.getSchematicProjection(designId)) ?? projection;
   for (const port of plan.powerPorts) {
     for (const pinRef of port.pins) {
       const pinId = resolvePin(pinRef);
@@ -160,7 +160,7 @@ export async function applyCompiledPlan(
         errors.push(`rail ${port.net}: unresolved pin ${pinRef.handle}.${pinRef.pin}`);
         continue;
       }
-      const planned = planNetConnect(projection, pinId, port.net);
+      const planned = planNetConnect(current, pinId, port.net);
       if (!planned.ok) {
         errors.push(`rail ${port.net}: ${planned.error}`);
         continue;
@@ -174,7 +174,9 @@ export async function applyCompiledPlan(
         type: "create_wire",
         sourcePinId: planned.plan.sourcePinId,
         targetPinId: `primitive:${prim.createdEntityId}`,
+        confirmMerge: false,
       });
+      current = planned.plan.after;
       if (wired.ok) portCount++;
       else errors.push(`rail ${port.net}: wire ${wired.code}`);
     }

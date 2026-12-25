@@ -125,6 +125,19 @@ describe("BOM lines", () => {
     expect(lines(apart)).toHaveLength(apart.length);
   });
 
+  test("a bare number on parts of an unknown kind goes by the symbol", () => {
+    const part = (ref: string, value: string, symbol: string) => ({ ref, value, symbol, component: ref });
+    expect(
+      lines([
+        part("Cp1", "100u", "C"),
+        part("Cs1", "100u", "C"),
+        part("Lp1", "100u", "L"),
+        part("D1", "1N4148", "D"),
+        part("D2", "1N4148", "D_Small"),
+      ]),
+    ).toEqual([["Cp1,Cs1", "100u"], ["D1,D2", "1N4148"], ["Lp1", "100u"]]);
+  });
+
   const resistor = (ref: string, tolerance: string, props: Record<string, unknown> = {}) => ({
     ref,
     value: "10kΩ",

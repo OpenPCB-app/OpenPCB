@@ -108,9 +108,8 @@ test.describe("pcb batch DRC run", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "45°" })).toBeHidden();
 
-    // Open the DRC dock from the toolbar and run the batch check.
-    // `exact`: the status-bar chip is named "<n> DRC" and would also match.
-    await page.getByRole("button", { name: "DRC", exact: true }).click();
+    // Open the DRC dock from the status bar and run the batch check.
+    await page.getByRole("button", { name: "DRC not run", exact: true }).click();
     const runButton = page.getByRole("button", { name: "Run DRC" });
     await expect(runButton).toBeVisible();
 

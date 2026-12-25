@@ -43,15 +43,23 @@ import {
   inflateShape,
   type ApertureShape,
 } from "./aperture-shape";
-import { closedPadOpenings, padOpeningKey } from "./pad-openings";
+import { padOpenings, padOpeningKey } from "./pad-openings";
 
 export type MaskFace = "top" | "bottom";
 
 /** Both mask faces, in the order `buildMaskOpenings` emits them. */
 const MASK_FACES: readonly MaskFace[] = ["top", "bottom"];
 
-/** The typical 50 µm default when the board declares no expansion. */
-const DEFAULT_MASK_EXPANSION_MM = 0.05;
+/**
+ * Solder-mask expansion of a new board, per side: JLCPCB opens the mask 0.05 mm
+ * around a pad ("Basic Design of Solder Mask" and the capabilities page, quoted
+ * by the PCB_Parts DFM guide, read 2026-11-03: a SECONDARY source, the pages
+ * themselves could not be opened). It leaves the 0.10 mm dam of `maskDamMm`
+ * between the 0.3 mm pads of a 0.5 mm pitch. KiCad 9 opens the mask by 0
+ * (`DEFAULT_SOLDERMASK_EXPANSION`, include/board_design_settings.h). No figure
+ * was found for PCBWay.
+ */
+export const DEFAULT_MASK_EXPANSION_MM = 0.05;
 
 export interface MaskOpening {
   face: MaskFace;
@@ -142,7 +150,7 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
   const expansionDefault =
     input.solderMaskExpansionMm ?? DEFAULT_MASK_EXPANSION_MM;
   const maskOnly = maskOnlyDrills(input.placements, input.records);
-  const closed = closedPadOpenings(input.placements, "Mask");
+  const { closed, margins } = padOpenings(input.placements, "Mask");
   const stackup = new Set(copperLayersForCount(input.layerCount));
   const recordByKey = new Map(
     input.records.pads.map((record) => [padRecordKey(record), record] as const),
@@ -194,10 +202,16 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
       const shape = input.padShapes.get(padRecordKey(record));
       const base = shape ? apertureFromShape(shape, record.rotationDeg) : null;
       if (!base) continue;
+      const expansion = margins.get(padRecordKey(record))?.solderMaskExpansionMm ?? expansionDefault;
+      const flashed = inflateShape(base, expansion);
+      if ((flashed.kind === "circle" ? flashed.diameterMm : Math.min(flashed.widthMm, flashed.heightMm)) <= 0) {
+        input.warnings?.push(`Mask inset closes the opening for ${padRecordKey(record)} on ${face}.`);
+        continue;
+      }
       out.push({
         face,
         centerMm: record.center,
-        shape: inflateShape(base, expansionDefault),
+        shape: flashed,
         anchor: record.anchor,
         netId: record.netId,
         copper: true,
@@ -208,7 +222,8 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
     // A copper-LESS unplated footprint pad has no record to inflate, but its
     // drill still wants relief on BOTH faces (§6.4) — the `hole` free-pad rule.
     for (const entry of maskOnly) {
-      pushRelief(face, entry.drill, expansionDefault, entry.anchor, null, null);
+      const expansion = margins.get(entry.padKey)?.solderMaskExpansionMm ?? expansionDefault;
+      pushRelief(face, entry.drill, expansion, entry.anchor, null, null);
     }
 
     // A mask opening follows the copper (the one derivation) — a `conn` / `smd`
@@ -304,6 +319,7 @@ export function buildMaskOpenings(input: MaskArtworkInput): MaskOpening[] {
 
 /** A drilled footprint pad whose copper lies entirely inside the drill (§2.3). */
 interface MaskOnlyDrill {
+  padKey: string;
   drill: FootprintPadDrill;
   anchor: DrcAnchor;
 }
@@ -325,13 +341,13 @@ function maskOnlyDrills(
     for (const pad of placementPads(placement)) {
       const occurrence = occurrenceByNumber.get(pad.number) ?? 0;
       occurrenceByNumber.set(pad.number, occurrence + 1);
-      if (recorded.has(padItemKey(placement.id, pad.number, occurrence))) {
-        continue;
-      }
+      const padKey = padItemKey(placement.id, pad.number, occurrence);
+      if (recorded.has(padKey)) continue;
       // No record ⇒ copper-less (§2.3). Its drill is still real.
       const drill = footprintPadDrill(pad, placement);
       if (!drill || drill.plated) continue;
       out.push({
+        padKey,
         drill,
         anchor: {
           kind: "pad",

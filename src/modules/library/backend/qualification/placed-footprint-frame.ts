@@ -11,10 +11,12 @@ import type {
 import {
   isCopperFrameInvariant,
   isVerifiedFrameClass,
+  previewCopperEqual,
   rawFrameRelation,
 } from "../../../../shared/pcb-geometry/footprint-frame";
+import type { FootprintRenderModel } from "../../../../shared/rendering/types";
 import { isFootprintRenderModel } from "../footprint-render-model";
-import { isKicadDerived } from "../import/footprint-frame-class";
+import { classifyFootprintData, isKicadDerived } from "../import/footprint-frame-class";
 import type { getDb } from "../queries";
 import { footprints } from "../schema";
 
@@ -26,6 +28,26 @@ const AUTHORED_HASH = /^(drawn|generated|placeholder):/;
 /** Only a KiCad import hashes the source file itself. */
 const KICAD_FILE_HASH = /^[0-9a-f]{64}$/;
 
+function withoutPaste(model: FootprintRenderModel): FootprintRenderModel {
+  return {
+    ...model,
+    pads: model.pads.filter((pad) => (pad as { role?: unknown }).role !== "paste"),
+  };
+}
+
+/**
+ * The conversion reads the KiCad text again, so the library's copy may have got
+ * back what the old importer lost: a slot, a hole offset, a pad's own angle.
+ */
+function againstRow(
+  preview: FootprintRenderModel,
+  row: Data | null,
+): PlacedFootprintFrame {
+  if (!row || classifyFootprintData(row).frameClass !== "kicad-converted") return "ok";
+  const current = (row.normalized as Data).preview as FootprintRenderModel;
+  return previewCopperEqual(withoutPaste(preview), withoutPaste(current)) ? "ok" : "changed";
+}
+
 /** `loadRow` is only called when the snapshot can't answer by itself. */
 export function placedFootprintFrame(
   snapshot: LibraryFootprintPlacementSnapshot,
@@ -36,11 +58,13 @@ export function placedFootprintFrame(
   if (isVerifiedFrameClass(frameClass) || frameClass === "placeholder")
     return "ok";
   if (AUTHORED_HASH.test(sourceHash ?? "")) return "ok";
-  if (isCopperFrameInvariant(preview)) return "ok";
+  const fromCore = snapshot.footprintId.startsWith(CORE_FOOTPRINT_PREFIX);
+  if (isCopperFrameInvariant(preview))
+    return !fromCore && KICAD_FILE_HASH.test(sourceHash ?? "")
+      ? againstRow(preview, loadRow())
+      : "ok";
   // Every core pack before the conversion was Y-down, and later ones stamp.
-  const legacy =
-    frameClass === "legacy-kicad-ydown" ||
-    snapshot.footprintId.startsWith(CORE_FOOTPRINT_PREFIX);
+  const legacy = frameClass === "legacy-kicad-ydown" || fromCore;
   if (legacy) return "mirrored";
   const row = loadRow();
   const fromKicad =
@@ -52,7 +76,7 @@ export function placedFootprintFrame(
   switch (rawFrameRelation(preview, raw?.pads, raw?.graphics)) {
     case "converted-v1":
     case "invariant":
-      return "ok";
+      return againstRow(preview, row);
     case "verbatim":
       return "mirrored";
     default:

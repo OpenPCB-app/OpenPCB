@@ -2,14 +2,20 @@ import type {
   BomOverride,
   DesignerPcbProjection,
   DesignerSchematicProjection,
+  PcbTrace,
 } from "../../../../sdks/designer/types";
 import {
   collectUnresolvedFootprints,
   unresolvedRefdesList,
 } from "../../../../shared/pcb-geometry/unresolved-footprints";
 import { overlayTextReadsBackwards } from "../../../../shared/rendering/pcb/artwork/overlay-text";
-import { FAB_PRESETS } from "../pcb/fab-presets";
-import { buildBomProjection } from "./bom/writer";
+import { FAB_PRESETS, fabPresetOn } from "../pcb/fab-presets";
+import {
+  buildBomProjection,
+  collectParts,
+  sharedReferences,
+  sharedReferenceText,
+} from "./bom/writer";
 
 /**
  * Export-time preflight: surfaces issues that would silently produce a wrong or
@@ -24,6 +30,10 @@ export function runExportPreflight(
   overrides: readonly BomOverride[] = [],
 ): string[] {
   const warnings: string[] = [];
+
+  if (pcb.placements.length === 0) {
+    warnings.push("Board has no placed parts. Verify the layout before ordering. Free pads and drawings can still produce artwork.");
+  }
 
   // Preflight has no severity tier (every item is a string); the "Error:"
   // prefix marks this one as blocking — such parts export with no copper/drill.
@@ -40,6 +50,15 @@ export function runExportPreflight(
     );
   }
 
+  const onBoardEdge =
+    pcb.overlayTexts.filter((text) => text.layer === "Edge.Cuts").length +
+    pcb.overlayShapes.filter((shape) => shape.layer === "Edge.Cuts").length;
+  if (onBoardEdge > 0) {
+    warnings.push(
+      `${onBoardEdge} drawing(s) or text(s) on Edge.Cuts are left out: only the board outline and its cutouts are cut. To cut there, change the outline, or import it with the cutouts from a DXF file.`,
+    );
+  }
+
   const preset =
     pcb.board.fabricator !== "custom"
       ? FAB_PRESETS[pcb.board.fabricator]
@@ -53,12 +72,14 @@ export function runExportPreflight(
         `${drills.length} hole(s) below the ${preset.id} minimum drill ${preset.minDrillMm} mm (smallest ${Math.min(...drills).toFixed(3)} mm).`,
       );
     }
+    const minWidthMm = (t: PcbTrace) =>
+      fabPresetOn(t.layer, pcb.board)!.minTraceWidthMm;
     const thin = pcb.traces.filter(
-      (t) => t.widthMm > 0 && t.widthMm < preset.minTraceWidthMm,
+      (t) => t.widthMm > 0 && t.widthMm < minWidthMm(t),
     );
     if (thin.length > 0) {
       warnings.push(
-        `${thin.length} trace(s) below the ${preset.id} minimum width ${preset.minTraceWidthMm} mm (thinnest ${Math.min(...thin.map((t) => t.widthMm)).toFixed(3)} mm).`,
+        `${thin.length} trace(s) below the ${preset.id} minimum width ${Math.max(...thin.map(minWidthMm))} mm (thinnest ${Math.min(...thin.map((t) => t.widthMm)).toFixed(3)} mm).`,
       );
     }
   }
@@ -77,6 +98,13 @@ export function runExportPreflight(
 
   // Assembly intent (schematic present): flag parts that can't be sourced.
   if (schematic) {
+    const listed = collectParts(pcb, schematic, overrides).filter(
+      (part) => !(part.excludeFromBom && part.excludeFromPosition),
+    );
+    for (const same of sharedReferences(listed)) {
+      warnings.push(`BOM and pick-and-place: ${sharedReferenceText(same)}.`);
+    }
+
     const rows = buildBomProjection(pcb, schematic, overrides).rows;
     const unsourced = rows.filter(
       (r) => !r.dnp && !r.manufacturerPartNumber && !r.lcscPartNumber,

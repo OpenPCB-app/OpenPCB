@@ -28,6 +28,7 @@ import {
   readLockedFlag,
   readNumberToken,
   readPointTagged,
+  readUuid,
 } from "./kicad-pcb-common";
 import type { ParsedKicadPcbPoint } from "./kicad-pcb-parser";
 import type { ParsedKicadProjectWarning } from "./kicad-project-parser";
@@ -39,6 +40,7 @@ import type { ParsedKicadProjectWarning } from "./kicad-project-parser";
  * override absent and inherit the board rule.
  */
 export interface ParsedKicadPcbZone {
+  uuid: string | null;
   netOrdinal: number | null;
   /** `null` for ordinal 0 or an empty name — net-less copper (contract §3.2). */
   netName: string | null;
@@ -161,6 +163,7 @@ export function parseZoneOrKeepout(
   return {
     kind: "zone",
     zone: {
+      uuid: readUuid(node),
       ...readZoneNet(node, netByOrdinal),
       layers,
       name,
@@ -479,7 +482,8 @@ function readZoneThermal(
 function readZoneIslandRemoval(
   fillNode: SExpr[] | null,
 ): ParsedKicadPcbZoneIslandRemoval | null {
-  const mode = readNumberToken(fillNode, "island_removal_mode");
+  // KiCad writes the token only for the modes that are not "always".
+  const mode = readNumberToken(fillNode, "island_removal_mode") ?? 0;
   if (mode === 0) return "always";
   if (mode === 1) return "never";
   if (mode !== 2) return null;

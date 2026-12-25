@@ -1,6 +1,7 @@
 import type { PcbNetClass, PcbPointMm } from "../../../sdks/designer";
 import {
   resolveDiffPairsFull,
+  resolveTargetGap,
   type DiffPairConflict,
   type ResolvedDiffPair,
 } from "../diff-pair-resolver";
@@ -169,7 +170,7 @@ export function checkSignalIntegrity(ctx: DrcContext): DrcViolationDraft[] {
       if (path.kind !== "undefined") continue;
       if (path.reason === "open" || path.reason === "terminals") continue;
       out.push(
-        undefinedRow(ctx, dp, anchor, netId, path.reason, pCopper, nCopper),
+        undefinedRow(ctx, dp, anchor, netId, path.reason, pCopper, nCopper, path.locationMm),
       );
     }
 
@@ -196,7 +197,8 @@ export function checkSignalIntegrity(ctx: DrcContext): DrcViolationDraft[] {
       // legible.
       const worseGap = worseOffBand(dp, p, n);
       const offBandMm = worseGap.member.offBandMm;
-      if (exceeds(offBandMm, 0)) {
+      const apart = offBandAllowance(dp, [p, n]);
+      if (apart.verdict !== "allowed") {
         const minGapMm = minOf(p.minGapMm, n.minGapMm);
         const pName = ctx.netNames[dp.pNetId] ?? dp.pNetId;
         const nName = ctx.netNames[dp.nNetId] ?? dp.nNetId;
@@ -217,7 +219,13 @@ export function checkSignalIntegrity(ctx: DrcContext): DrcViolationDraft[] {
             `${nName} ${offBandOf(nPath, n)}; ` +
             `${worseGap.member.tightMm.toFixed(3)} mm too tight, ` +
             `${worseGap.member.wideMm.toFixed(3)} mm too wide` +
-            `${minGapMm === null ? "" : `; minimum copper gap ${minGapMm.toFixed(3)} mm`})`,
+            `${minGapMm === null ? "" : `; minimum copper gap ${minGapMm.toFixed(3)} mm`})` +
+            (apart.verdict === "too long"
+              ? `; with its uncoupled length it runs ${apart.lengthMm.toFixed(2)} mm apart, and ${apart.maxMm.toFixed(2)} mm are allowed`
+              : `; that is within the ${apart.maxMm.toFixed(2)} mm a pair may run apart by default: give the pair its own maximum uncoupled length to accept it`),
+          ...(apart.verdict === "unstated"
+            ? { ruleSeverity: "warning" as const }
+            : {}),
           anchors: [anchor],
           measuredMm: offBandMm,
           ...locationOf(
@@ -358,6 +366,7 @@ function undefinedRow(
   reason: string,
   pCopper: ReturnType<typeof pathCopper>,
   nCopper: ReturnType<typeof pathCopper>,
+  locationMm?: PcbPointMm,
 ): DrcViolationDraft {
   const netName = ctx.netNames[netId] ?? netId;
   return {
@@ -367,7 +376,7 @@ function undefinedRow(
       `${undefinedReasonText(reason)}; the pair's length skew cannot be judged`,
     anchors: [anchor, { kind: "net", netId }],
     ...locationOf(
-      firstPointOf(netId === dp.pNetId ? pCopper : nCopper) ??
+      locationMm ?? firstPointOf(netId === dp.pNetId ? pCopper : nCopper) ??
         canonicalFirstPoint(dp, pCopper, nCopper),
     ),
   };
@@ -399,39 +408,37 @@ function bandOutsideWindow(
   return null;
 }
 
-type TargetGap =
-  | { kind: "gap"; mm: number }
-  | { kind: "none" }
-  | { kind: "conflict"; detail: string };
-
 /**
- * The pair's target gap (contract §4.2): the pair's own `gapMm`, else the two
- * members' class `diffPairGapMm` WHEN THEY AGREE. Two classes that disagree —
- * a different number, or one class declaring nothing at all — are two rules
- * over one pair, so nothing is judged rather than one member being measured
- * against a rule its own class never stated.
+ * Is copper outside the gap band within the length that the pair may run
+ * apart? Copper at the wrong gap is not coupled as asked for, so it spends the
+ * same allowance as uncoupled copper. KiCad 9 judges it so
+ * (`drc_test_provider_diff_pair_coupling.cpp`: a gap is reported only when the
+ * uncoupled length is exceeded, or when no maximum is set). A pair without a
+ * maximum of its own keeps a warning: the default is this module's, not the
+ * designer's word.
  */
-function resolveTargetGap(
-  dp: ResolvedDiffPair,
-  classOf: (netId: string) => PcbNetClass | null,
-): TargetGap {
-  if (dp.gapMm !== undefined) return { kind: "gap", mm: dp.gapMm };
-  const p = classOf(dp.pNetId)?.diffPairGapMm;
-  const n = classOf(dp.nNetId)?.diffPairGapMm;
-  if (p === undefined && n === undefined) return { kind: "none" };
-  if (p === undefined || n === undefined) {
-    return {
-      kind: "conflict",
-      detail: "only one of its nets' classes declares a diff-pair gap",
-    };
-  }
-  if (p !== n) {
-    return {
-      kind: "conflict",
-      detail: `its nets' classes declare different diff-pair gaps (${p.toFixed(3)} vs ${n.toFixed(3)} mm)`,
-    };
-  }
-  return { kind: "gap", mm: p };
+export function offBandAllowance(
+  pair: Pick<ResolvedDiffPair, "maxUncoupledMm">,
+  members: readonly CoupledSpanMember[],
+): {
+  verdict: "allowed" | "unstated" | "too long";
+  /** Off-band and uncoupled copper together, on the worse member. */
+  lengthMm: number;
+  maxMm: number;
+} {
+  const maxMm = pair.maxUncoupledMm ?? DIFF_PAIR_DEFAULTS.maxUncoupledMm;
+  const off = members.filter((member) => exceeds(member.offBandMm, 0));
+  const lengthMm = Math.max(
+    0,
+    ...off.map((member) => member.offBandMm + member.uncoupledMm),
+  );
+  if (off.length === 0) return { verdict: "allowed", lengthMm, maxMm };
+  if (exceeds(lengthMm, maxMm)) return { verdict: "too long", lengthMm, maxMm };
+  return {
+    verdict: pair.maxUncoupledMm === undefined ? "unstated" : "allowed",
+    lengthMm,
+    maxMm,
+  };
 }
 
 interface MemberView {

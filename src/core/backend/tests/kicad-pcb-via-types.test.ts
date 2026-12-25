@@ -85,6 +85,7 @@ describe("KiCad via type import", () => {
       {
         designId: "d1",
         pcb: parseKicadPcb(BOARD),
+        footprintNodes: [],
         partIdByRefdes: new Map(),
         boardCenterMm: { x: 0, y: 0 },
       },

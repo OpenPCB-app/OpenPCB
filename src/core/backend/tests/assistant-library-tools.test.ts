@@ -85,6 +85,67 @@ describe("assistant library tools", () => {
     expect(data.results.some((r) => r.componentId === "openpcb.core.sensor.ldr")).toBe(false);
   });
 
+  test("a part that the library does not have is not found", async () => {
+    const search = makeLibrarySearchComponentsTool(fakeCtx()) as unknown as AiTool<unknown, unknown>;
+    const resolve = makeLibraryResolveBomTool(fakeCtx()) as unknown as AiTool<unknown, unknown>;
+    for (const query of ["test point", "ATtiny85", "USB-C connector"]) {
+      const found = (await search.execute(execCtx(), { query, limit: 5 })).data as SearchOutput & { importGuidance: string | null };
+      expect([query, found.noLocalMatch, found.results]).toEqual([query, true, []]);
+      expect(found.importGuidance).toContain("No installed component matches");
+    }
+    // The 8 of SOIC-8 is one word in common, and no crystal.
+    const crystal = (await search.execute(execCtx(), { query: "8 MHz crystal", limit: 5 })).data as SearchOutput & { importGuidance: string | null };
+    expect(crystal).toMatchObject({ noLocalMatch: true, results: [{ name: "NE555 Timer SOIC-8" }] });
+    expect(crystal.importGuidance).toContain("the results only have a word in common with the query");
+    const bom = (await resolve.execute(execCtx(), { items: [{ role: "controller", query: "ATtiny85" }, { role: "button", query: "tactile switch" }, { role: "load", query: "10k resistor" }] })).data as BomOutput;
+    expect(bom.items.map(({ status, selected }) => [status, selected?.name])).toEqual([["missing", undefined], ["missing", undefined], ["resolved", "Resistor"]]);
+    expect(bom.readyForPlacement).toBe(false);
+  });
+
+  test("a part of the same kind is not passed off as the part number that was asked for", async () => {
+    const resolve = makeLibraryResolveBomTool(fakeCtx()) as unknown as AiTool<unknown, unknown>;
+    const { items } = (await resolve.execute(execCtx(), { items: [{ role: "driver", query: "2N2222 NPN transistor" }] })).data as { items: Array<{ status: string; assumptions: string[] }> };
+    expect(items[0]).toMatchObject({ status: "generic-resolved" });
+    expect(items[0]!.assumptions.join(" ")).toContain("NPN Transistor SOT-23 EBC does not mention 2n2222: it may be only the same kind of part. Check its pins, size and ratings.");
+  });
+
+  test("a size, a rating or a kind that the part does not have is named", async () => {
+    const more = [
+      component("header-1x02", "Pin Header 1x02 2.54mm", ["connector"]), component("header-2x03", "Pin Header 2x03 2.54mm", ["connector"]),
+      component("ams1117", "AMS1117-3.3 SOT-223", ["ic", "regulator", "ldo"]), component("lm358", "LM358 Dual Op-Amp", ["ic", "op-amp", "amplifier"]),
+      component("inductor", "Inductor", ["passive"]), component("diode", "Generic Diode", ["diode"]),
+    ];
+    const resolve = makeLibraryResolveBomTool(fakeCtx([...COMPONENTS, ...more])) as unknown as AiTool<unknown, unknown>;
+    const resolved = async (query: string) => {
+      const { items } = (await resolve.execute(execCtx(), { items: [{ role: "x", query }] })).data as { items: Array<{ status: string; selected: { name: string } | null; assumptions: string[] }> };
+      return [items[0]!.status, items[0]!.selected?.name, ...items[0]!.assumptions.filter((line) => line.includes("does not mention"))];
+    };
+    expect(await resolved("pin header 2x3")).toEqual(["resolved", "Pin Header 2x03 2.54mm"]);
+    expect(await resolved("pin header 1x2")).toEqual(["resolved", "Pin Header 1x02 2.54mm"]);
+    expect(await resolved("pin header 2x5")).toEqual(["generic-resolved", "Pin Header 1x02 2.54mm", expect.stringContaining("Pin Header 1x02 2.54mm does not mention 2x5:")]);
+    expect(await resolved("5V regulator")).toEqual(["generic-resolved", "AMS1117-3.3 SOT-223", expect.stringContaining("does not mention 5v: it may be only the same kind of part")]);
+    expect(await resolved("opamp")).toEqual(["resolved", "LM358 Dual Op-Amp"]);
+    expect(await resolved("10k resistor 0603")).toEqual(["resolved", "Resistor"]);
+    expect(await resolved("inductor 10uH")).toEqual(["generic-resolved", "Inductor"]);
+    expect(await resolved("TVS diodes")).toEqual(["generic-resolved", "Generic Diode", expect.stringContaining("Generic Diode does not mention tvs:")]);
+    expect(await resolved("resistors 10 kohm for the pin headers")).toEqual(["generic-resolved", "Resistor", expect.stringContaining("Resistor does not mention pin, header")]);
+    expect(await resolved("a 4.7 kohm resistor")).toEqual(["generic-resolved", "Resistor"]);
+  });
+
+  test("a large library hides no part, and a part of a word is no match", async () => {
+    const crowd = (count: number, name: string, tags: string[]) => Array.from({ length: count }, (_, index) => component(`${name}-${index}`, `${name} ${String(index).padStart(2, "0")}`, tags));
+    const resolved = async (components: LibraryComponent[], query: string) => {
+      const tool = makeLibraryResolveBomTool(fakeCtx(components)) as unknown as AiTool<unknown, unknown>;
+      return ((await tool.execute(execCtx(), { items: [{ role: "x", query }] })).data as BomOutput).items[0]!.selected?.name;
+    };
+    const switches = crowd(40, "Controlled Switch", ["ic"]);
+    expect(await resolved(switches, "led")).toBeUndefined();
+    expect(await resolved([...switches, ...COMPONENTS], "led")).toBe("LED");
+    const headers = [...crowd(40, "Pin Header 1x", ["connector"]), component("h", "Pin Header 2x03 2.54mm", ["connector"])];
+    expect(await resolved([...switches, ...headers], "pin header 2x3")).toBe("Pin Header 2x03 2.54mm");
+    expect(await resolved([...crowd(40, "JFET Transistor", ["transistor"]), ...COMPONENTS], "npn transistor")).toBe("NPN Transistor SOT-23 EBC");
+  });
+
   test("BOM resolver carries defaults and instance attributes", async () => {
     const tool = makeLibraryResolveBomTool(fakeCtx()) as unknown as AiTool<unknown, unknown>;
 
@@ -126,14 +187,14 @@ function component(id: string, name: string, tags: string[]): LibraryComponent {
   };
 }
 
-function fakeCtx(): CoreBackendModuleContext {
+function fakeCtx(components = COMPONENTS): CoreBackendModuleContext {
   const library: Pick<LibrarySDK, "searchComponents"> = {
     async searchComponents(params) {
       const query = params.query?.trim().toLowerCase() ?? "";
       const tags = params.tags ?? [];
-      const filtered = COMPONENTS.filter((component) => {
-        const text = `${component.name} ${component.description}`.toLowerCase();
-        if (query && !text.includes(query)) return false;
+      const filtered = components.filter((component) => {
+        const text = `${component.name} ${component.description} ${component.tags.join(" ")}`.toLowerCase();
+        if (!query.split(/\s+/).every((word) => text.includes(word))) return false;
         for (const tag of tags) {
           if (!component.tags.includes(tag)) return false;
         }

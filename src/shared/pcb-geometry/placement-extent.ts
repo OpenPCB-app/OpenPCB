@@ -9,7 +9,7 @@
  *      the footprint carries `F.CrtYd`/`B.CrtYd` geometry, either in the
  *      placement's render model or, with a raw lookup, in the stored KiCad
  *      footprint;
- *   2. the footprint-LOCAL `preview.bounds` rectangle (pads + graphics, labels
+ *   2. the footprint-LOCAL box (`footprintBoxMm`: pads + graphics, labels
  *      excluded) transformed by exactly the pad transform — rotation, mirror,
  *      translate. This is what a KiCad-imported part falls back to: the import
  *      whitelist drops CrtYd, so branch 1 is empty without a raw lookup;
@@ -26,6 +26,7 @@ import {
   placementMirrorX,
   transformPadCenterMm,
 } from "./pad-geometry";
+import { footprintBoxMm } from "./footprint-pads";
 import { boundsOfPoints } from "./region-rings";
 import {
   DEGENERATE_AREA_MM2,
@@ -64,26 +65,14 @@ function boundsCorners(b: LocalBounds): PcbPointMm[] {
   ];
 }
 
-function finiteBounds(
-  bounds: LocalBounds | null | undefined,
-): LocalBounds | null {
-  if (!bounds) return null;
-  const { minX, minY, maxX, maxY } = bounds;
-  if (![minX, minY, maxX, maxY].every((v) => Number.isFinite(v))) return null;
-  if (maxX <= minX || maxY <= minY) return null;
-  return { minX, minY, maxX, maxY };
-}
-
 /**
- * The footprint-local `preview.bounds` rectangle in world space. Transformed
+ * The footprint-local box of pads and drawings in world space. Transformed
  * point-by-point with the SAME transform `placementCourtyardWorldMm` applies to
  * courtyard points, then hulled — a rotated rectangle is still a rectangle, and
  * hulling after the mirror keeps the winding consistent (mirroring reverses it).
  */
 function previewBoundsWorldMm(placement: PcbPlacedPart): PcbPointMm[] | null {
-  const bounds = finiteBounds(
-    placement.footprint?.preview?.bounds as LocalBounds | null | undefined,
-  );
+  const bounds = footprintBoxMm(placement.footprint?.preview);
   if (!bounds) return null;
   const mirrored = placementMirrorX(placement);
   const world = boundsCorners(bounds).map((p) => {

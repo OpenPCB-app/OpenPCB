@@ -3,7 +3,7 @@
  * rows already in the database, on start-up, and rows arriving from an older
  * `.opclib`. Placed parts keep their own copy and are never changed here.
  */
-import { existsSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   parseKicadFootprint,
@@ -27,6 +27,7 @@ import {
   components,
   footprintFrameBackups,
   footprints,
+  symbols,
 } from "../schema";
 
 type LibraryDb = ReturnType<typeof getDb>;
@@ -88,6 +89,19 @@ function convertFromSource(
   }
 }
 
+/** Mirrors the stored model itself; null when it is too damaged to be read. */
+function convertStoredModel(
+  data: Data,
+  before: FootprintRenderModel,
+): Converted | null {
+  try {
+    const model = withLegacyPlating(before, record(data.raw).pads);
+    return { preview: mirrorStoredFootprintModel(model), raw: data.raw };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The canonical form of a Y-down footprint's `data_json`, or null when it is not
  * one, or when the result could not be proven against its KiCad source.
@@ -101,10 +115,7 @@ export function convertLegacyFootprintData(data: Data): Data | null {
   const raw = record(data.raw);
   const candidates: Array<() => Converted | null> = [
     () => convertFromSource(raw, before),
-    () => ({
-      preview: mirrorStoredFootprintModel(withLegacyPlating(before, raw.pads)),
-      raw: data.raw,
-    }),
+    () => convertStoredModel(data, before),
   ];
   for (const candidate of candidates) {
     const converted = candidate();
@@ -138,17 +149,11 @@ const SOT23_FOOTPRINT_ID = "openpcb.core.footprint.package.sot-23";
  * swap those two pads. With the footprint corrected the pin map has to follow.
  * Source: KiCad `Transistor_BJT` MMBT3904/MMBT3906 (`Q_NPN_BEC`, `Q_PNP_BEC`).
  */
-const SOT23_BJT_COMPONENTS: Readonly<
-  Record<string, { name: string; description: string }>
-> = {
-  "openpcb.core.transistor.npn-sot-23-ebc": {
-    name: "NPN Transistor SOT-23 BEC",
-    description: "NPN transistor, SOT-23, pad 1 base, pad 2 emitter, pad 3 collector",
-  },
-  "openpcb.core.transistor.pnp-sot-23-ebc": {
-    name: "PNP Transistor SOT-23 BEC",
-    description: "PNP transistor, SOT-23, pad 1 base, pad 2 emitter, pad 3 collector",
-  },
+const SOT23_BJT_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "openpcb.core.symbol.transistor.npn-ebc":
+    "NPN transistor, SOT-23, pad 1 base, pad 2 emitter, pad 3 collector",
+  "openpcb.core.symbol.transistor.pnp-ebc":
+    "PNP transistor, SOT-23, pad 1 base, pad 2 emitter, pad 3 collector",
 };
 
 const EBC_PIN_MAP = [
@@ -157,24 +162,90 @@ const EBC_PIN_MAP = [
   { pinNumber: "3", padNumber: "3", pinName: "C" },
 ];
 
+/** Every pin on the pad of the same number, which is also what no map means. */
+function isIdentityPinMap(json: string | null): boolean {
+  if (!json) return true;
+  try {
+    const entries: unknown = JSON.parse(json);
+    return (
+      Array.isArray(entries) &&
+      entries.every((entry) => record(entry).pinNumber === record(entry).padNumber)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The id a row's data was published under; a duplicated or repacked row keeps it. */
+function publishedId(dataJson: string | undefined): unknown {
+  try {
+    return record(JSON.parse(dataJson ?? "null")).id;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Applies to the pack's two transistors and to every copy a user made of them:
+ * the copy has its own footprint row, converted like any other, and the same map.
+ */
 export function correctLegacyPinMaps(
   db: LibraryDb,
   convertedFootprintIds: ReadonlySet<string>,
 ): void {
-  if (!convertedFootprintIds.has(SOT23_FOOTPRINT_ID)) return;
-  for (const [componentId, text] of Object.entries(SOT23_BJT_COMPONENTS)) {
-    const updated = db
-      .update(componentFootprints)
+  if (convertedFootprintIds.size === 0) return;
+  const bySymbol = new Map<string, unknown>();
+  const symbolPublishedId = (id: string): unknown => {
+    if (!bySymbol.has(id))
+      bySymbol.set(
+        id,
+        publishedId(
+          db.select({ data: symbols.dataJson }).from(symbols).where(eq(symbols.id, id)).get()?.data,
+        ),
+      );
+    return bySymbol.get(id);
+  };
+  const rows = db
+    .select({
+      componentId: components.id,
+      name: components.name,
+      description: components.description,
+      symbolId: components.symbolId,
+      footprintId: componentFootprints.footprintId,
+      pinMapJson: componentFootprints.pinMapJson,
+    })
+    .from(componentFootprints)
+    .innerJoin(components, eq(components.id, componentFootprints.componentId))
+    .all();
+  for (const row of rows) {
+    if (!convertedFootprintIds.has(row.footprintId)) continue;
+    const description = SOT23_BJT_DESCRIPTIONS[String(symbolPublishedId(row.symbolId))];
+    if (!description || !isIdentityPinMap(row.pinMapJson)) continue;
+    const footprint = db
+      .select({ data: footprints.dataJson })
+      .from(footprints)
+      .where(eq(footprints.id, row.footprintId))
+      .get();
+    if (publishedId(footprint?.data) !== SOT23_FOOTPRINT_ID) continue;
+    db.update(componentFootprints)
       .set({ pinMapJson: JSON.stringify(EBC_PIN_MAP) })
       .where(
         and(
-          eq(componentFootprints.componentId, componentId),
-          eq(componentFootprints.footprintId, SOT23_FOOTPRINT_ID),
+          eq(componentFootprints.componentId, row.componentId),
+          eq(componentFootprints.footprintId, row.footprintId),
         ),
       )
       .run();
-    if (updated.changes > 0)
-      db.update(components).set(text).where(eq(components.id, componentId)).run();
+    // The pack's own words name the old order; words the user chose stay.
+    db.update(components)
+      .set({
+        name: row.name.replace("Transistor SOT-23 EBC", "Transistor SOT-23 BEC"),
+        description: row.description.includes("E-B-C SOT-23 pin order")
+          ? description
+          : row.description,
+      })
+      .where(eq(components.id, row.componentId))
+      .run();
   }
 }
 
@@ -182,6 +253,8 @@ export function correctLegacyPinMaps(
 
 /**
  * Copies the whole database next to itself, once, before the first rewrite.
+ * The copy gets its name only when it is complete: a start that was cut off
+ * halfway must not leave a file that later passes for the backup.
  * Null for an in-memory database, which has nothing to lose.
  */
 function snapshotDatabase(db: LibraryDb): string | null {
@@ -190,7 +263,19 @@ function snapshotDatabase(db: LibraryDb): string | null {
     .find((entry) => entry.name === "main")?.file;
   if (!main) return null;
   const target = `${main}.before-footprint-conversion`;
-  if (!existsSync(target)) db.run(sql`VACUUM INTO ${target}`);
+  if (existsSync(target)) return target;
+  const partial = `${target}.partial`;
+  const discard = () => {
+    for (const file of [partial, `${partial}-journal`]) rmSync(file, { force: true });
+  };
+  try {
+    discard();
+    db.run(sql`VACUUM INTO ${partial}`);
+    renameSync(partial, target);
+  } catch (error) {
+    discard();
+    throw error;
+  }
   return target;
 }
 

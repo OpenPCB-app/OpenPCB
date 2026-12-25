@@ -98,13 +98,15 @@ byte-identically to S11):
    footprints) becomes `DEFAULT_FOOTPRINT_STROKE_MM = 0.12`, the kicad-import default for a
    missing width, so the artwork always has a positive aperture and `FAB_SILK_WIDTH` judges it
    (R1 major 4). `fill: "solid"` on `rect` / `circle` / closed `polyline` additionally yields a
-   `SilkRegion`.
+   `SilkRegion`; with an unusable width it yields the region alone, because KiCad prints such a
+   shape without an outline and a 0.12 mm one would make logos and fine print 0.06 mm fatter.
 4. **Footprint labels** (`preview.labels` on the silk layers): the text of a label with `role ===
    "reference"`, or whose text matches `${REFERENCE}` / `REF**`, is the placement's `reference`
    (`withPlacementReference`); its rotation is `uprightLabelRotationDeg(label.rotationDeg,
    placement.rotationDeg, mirrorX)` (the canvas keep-upright rule, moved to
-   `src/shared/rendering/pcb/footprint-labels.ts`; the frontend re-exports); other labels keep
-   their text and rotation. Position = the label anchor through the placement transform;
+   `src/shared/rendering/pcb/footprint-labels.ts`; the frontend re-exports); the text of a label
+   with `role === "value"` is the part's value (`withPartValue`, applied by the projection);
+   other labels keep their text and rotation. Position = the label anchor through the placement transform;
    rotation = `mirrorX ? placement.rotationDeg − labelRotation : placement.rotationDeg +
    labelRotation`; `mirror = mirrorX`; `anchorX` / `anchorY` from the label; width `max(0.1,
    0.15 · fontSizeMm)`.
@@ -171,7 +173,7 @@ records) from the projection the writer already holds.
 ### 1.4 Writer contract
 
 - Strokes: `D02` at the first point, `D01` at every following point, with a circle
-  `NonConductor` aperture of the stroke width; regions: `G36` … `G37` with the ring's vertices.
+  aperture of the stroke width; regions: `G36` … `G37` with the ring's vertices.
 - Aperture allocation order = model order (§1.2). Boards with no footprint silk, no labels and
   no overlay `rect` / `circle` / `polygon` export byte-identically to S11 (asserted on every
   pre-existing export test by the `%ADD` sequence) — with two enumerated exceptions that remove
@@ -180,7 +182,9 @@ records) from the projection the writer already holds.
 - Enumerated export changes (all fixes): footprint silk graphics and reference designators now
   appear on the legend layers; overlay rectangles, circles and polygons export as closed shapes;
   filled overlays export as regions; a drilled `smd` / `conn` free pad relieves its far face; a
-  negative expansion no longer shrinks a drill relief.
+  negative expansion no longer shrinks a drill relief; mask, paste and legend apertures carry no
+  `.AperFunction` (they had `NonConductor`, which is for copper, and `SolderMask` / `SolderPaste`,
+  which are no X2 values; KiCad 7.0.11 writes none in these files either).
 
 ### 1.5 Parity test
 
@@ -235,9 +239,9 @@ swapped iff `sideFlip`; every point goes through the placement transform with `m
 Fallbacks: malformed ⇒ the region is the S4 **superset** hull (`placementCourtyardWorldMm(…,
 { superset: true })` — circles and arcs circumscribed, so the hull contains the true curve) on the
 side(s) the graphics named, and `COURTYARD_INVALID` is reported. No courtyard graphics on either
-path ⇒ `source: "fallback"`: the footprint's `preview.bounds` (pads and graphics; labels
-excluded) — or, when the preview has no bounds but the placement has pads, the bounding box of
-its pad rings — inflated by `fallbackMm` on every side (design rule `dfm.courtyardFallbackMm`,
+path ⇒ `source: "fallback"`: the box of the footprint's pads and graphics (`footprintBoxMm`;
+labels excluded, and not `preview.bounds`, which rendering-core widens to at least 2 mm for
+display) — or, when that has no area but the placement has pads, the bounding box of its pad rings — inflated by `fallbackMm` on every side (design rule `dfm.courtyardFallbackMm`,
 default 0.25 mm — the IPC-7351B level B courtyard excess, `docs/designer/pcb-standards.md`
 §2.1), transformed as a rotated rectangle, on the placement's own face only. Neither bounds nor
 pads (an empty model) ⇒ `source: null`, no region, no check (§10).
@@ -302,7 +306,7 @@ edge distance.
 
 - **Openings that overlap or touch (`gap ≤ 0`) have no mask between them** (Astra run 1 #9,
   #11). Both `copper` and nets differ (a null net differs from everything) ⇒ `MASK_BRIDGE` /
-  `FAB_MASK_BRIDGE` with `measuredMm = 0` ("openings overlap — no dam"); same net, or either
+  `FAB_MASK_BRIDGE` with `measuredMm = 0` ("No solder-mask dam"); same net, or either
   copper-less ⇒ nothing — the openings merge into one (a thermal pad with its untented vias is
   one opening, not a sliver).
 - Disjoint openings, both `copper`, nets differ: **`MASK_BRIDGE`** (dfm, error) when
@@ -321,8 +325,8 @@ edge distance.
   verdict, and reported a sliver between two same-net vias inside their thermal pad's opening).
   Per face, openings that overlap or touch form one component that keeps its members' `copper`,
   net and owner sets; a component holding copper members of two different nets (null differs
-  from everything) ⇒ `MASK_BRIDGE` / `FAB_MASK_BRIDGE` with `measuredMm = 0` ("openings merge —
-  no dam"), located at the closest points of two differing-net copper members; the disjoint
+  from everything) ⇒ `MASK_BRIDGE` / `FAB_MASK_BRIDGE` with `measuredMm = 0` ("the openings
+  merge"), located at the closest points of two differing-net copper members; the disjoint
   bridge tiers and `MASK_SLIVER` are judged BETWEEN components (the component gap is the minimum
   member-pair gap; a web inside a component does not exist), with the net policy applied to the
   components' copper member sets.
@@ -333,13 +337,22 @@ edge distance.
   "its own" when it is the owner of any opening in the opening's merged component, or touches such
   an owner's copper ON A SHARED COPPER LAYER (the trace entering the pad, the via in the pad — the S1 touch semantics, layer
   included: a far-face relief whose owner has no copper on that face exempts only the owner
-  itself, never the foreign trace running under it — R1 major 3); net equality is not an
-  exemption (Astra run 1 #10). Copper contained in the opening reports with `measuredMm = 0`.
+  itself, never the foreign trace running under it — R1 major 3), or is a trace that starts at the
+  end of a trace of its own: a route is split where its width changes (05 §3.1), and the split
+  changes nothing about the copper that enters the pad. Net equality is not an
+  exemption (Astra run 1 #10), but the message says which it is: two nets that solder can bridge,
+  or one net, where solder can only flow onto the bared copper. Copper contained in the opening
+  reports with `measuredMm = 0`.
+- **No number is needed where no mask is left.** On a board without a dam minimum (`custom` fab, no
+  design rule) a component that exposes two nets is still a `MASK_BRIDGE`; on one whose fab states
+  no mask-to-copper row, so is an opening that uncovers copper of another net.
 
 Anchors = both openings' anchors (or the opening's and the copper item's); location = the
-closest point; `layer` = the face. With the default expansion of 0.075 mm a 0.4 mm-pitch footprint
-has a 0.05 mm web and reports `FAB_MASK_BRIDGE` on every pad pair — that is the fab row's
-verdict; the message says "reduce `solderMaskExpansionMm` or accept the fab's dam removal".
+closest point; `layer` = the face. New boards expand the mask by 0.05 mm per side
+(`DEFAULT_MASK_EXPANSION_MM`, which names its source), so the 0.3 mm pads of a 0.5 mm pitch keep
+the 0.10 mm dam. A board stored without the field keeps the 0.075 mm it was made with. Where the
+dam is still too narrow every pad pair reports `FAB_MASK_BRIDGE`: that is the fab row's verdict,
+and the message says to reduce the expansion or to accept that the fabricator leaves the dam out.
 
 ## 5. Copper shape (`checks/copper-shape.ts`, kernel helper `copper-fill/copper-shape-kernel.ts`)
 
@@ -360,10 +373,11 @@ Per copper layer:
 
 **No item is excluded for being narrow** (Astra run 1 #3): two sub-`w` traces side by side are a
 `w`-wide connection, and a lone sub-`w` trace between two pads is reported here as the neck it is
-AND by `TRACE_WIDTH_MIN` / `FAB_TRACE_WIDTH` — both are true; the double report is recorded. To
-keep the default honest, the effective width is `w = min(designRules.dfm.sliverWidthMm ?? 0.1,
-designRules.minimums.traceWidthMm)`: a web as wide as the board's own minimum trace is never a
-neck.
+AND by `TRACE_WIDTH_MIN` / `FAB_TRACE_WIDTH` — both are true; the double report is recorded. The
+effective width is `w = designRules.dfm.sliverWidthMm`; without one it is
+`min(0.1, designRules.minimums.traceWidthMm)`, to keep the default honest: a web as wide as the
+board's own minimum trace is no neck unless the board asks for more, as KiCad's `min_connection`
+does. A minimum of 0 (KiCad's default) is no minimum and does not cap it.
 
 Geometry going into the union: pad rings as the S1 records build them (circumscribed 48-gons),
 trace stadiums and via discs built **circumscribed** (`buildTraceSegmentStadium(…, circumscribed:
@@ -383,9 +397,8 @@ two paths; a point contact is a zero-width neck, not two pieces of copper).
 
 `r = w / 2 − 1e-3 mm`. A NEW kernel entry `erodeWithTolerance(paths, r, arcToleranceMm = 1e-4)`
 computes `E(r) = offset(P, −r)` with round joins at `arcToleranceMm` (≈ 50 chords per full turn
-at `r ≈ 0.05`, chord sag ≤ 1e-4 mm). The pour's `removeOnlyFillet` and `ARC_TOLERANCE_MM` are
-untouched — at the pour's 0.005 mm tolerance the round join at this radius is a 7-gon, and
-changing it re-bakes every pour golden.
+at `r ≈ 0.05`, chord sag ≤ 1e-4 mm). The pour's `ARC_TOLERANCE_MM` stays its
+own: at 0.002 mm the round join at this radius is an 11-gon.
 
 **Why erosion and not opening.** The opening `dilate(erode(P, r), r)` is the union of the discs of
 radius `r` contained in `P`; a disc centred just inside a lobe pokes into a neck of width `n < 2r`
@@ -465,7 +478,7 @@ is a sliver iff
 - `area(c) ≥ DEGENERATE_AREA_MM2` (1e-6 mm²), and
 - mean thickness `τ = 2 · area(c) / perimeter(c) > 1e-3 mm` (`perimeter` includes every boundary
   of `c`, holes included; for an annulus `τ` IS the radial thickness), and
-- `length = perimeter(c) / 2 ≥ designRules.dfm.sliverMinLengthMm` (default 0.2 mm = 2 · w), and
+- `length = perimeter(c) / 2 ≥ designRules.dfm.sliverMinLengthMm` (default 2 · w, at least 0.2 mm), and
 - `c` is not a neck of §5.3 kind 1 and contains no neck location of kind 2.
 
 The thickness floor is a numerical-residue bound, not a physical one (Astra run 1 #5): the
@@ -518,6 +531,10 @@ cannot provoke the code without a synthetic fixture, so it joins `CORPUS_EXCEPTI
 `ZONE_FILL_FAILED` (the other kernel-failure code); a unit test provokes it through a budget
 override.
 
+The findings of a unit follow from its paths, `w`, the sliver length and the budgets alone.
+`examineUnit` remembers them under exactly these (`ContentCache`, 64 MB), so a second check
+examines only the units whose copper changed; names, anchors and messages are made anew each time.
+
 `tick("copperShapeUnit", i, n)` fires per unit and per erosion inside a unit (contract 09 §6)
 — a per-item stage label of its own, like `pour`, so the run service and the stage-sequence
 test can tell an item frame from the engine's `copperShape` stage tick by name. The `dfm` class
@@ -538,7 +555,8 @@ Events, on one copper layer:
 - (b) two traces whose endpoints lie within `min(halfWidth_a, halfWidth_b)` of each other (the
   cap copper overlaps; the persisted integer nanometre grid puts junction points up to 1 nm
   apart, and `CONNECT_EPS_MM` would miss them — Astra run 1 #19): `θ` between the end segments
-  from the shared point;
+  from the shared point. Of a trace no longer than twice that only the nearer end is the junction: seen
+  from its far end the straight continuation through the chords of an arc reads as `θ ≈ 0`;
 - (c) an endpoint of one trace within `min(halfWidth_a, halfWidth_b)` of the interior of another
   trace's segment (the T-junction): the smaller of the two angles the ending segment makes with
   the host segment; an endpoint landing on a host VERTEX is judged against both incident host
@@ -579,9 +597,9 @@ HTTP settings parser and the command executor):
 |---|---|---|
 | `silkscreen.silkToMaskClearanceMm` | 0 | OPEN_FINDINGS §6.8 |
 | `silkscreen.silkToBoardEdgeMm` | 0.15 | OPEN_FINDINGS §6.8 |
-| `solderMask.minBridgeMm` | absent (no design verdict) | — |
-| `dfm.sliverWidthMm` | 0.1, capped by `minimums.traceWidthMm` (§5.1) | OPEN_FINDINGS §6.8 |
-| `dfm.sliverMinLengthMm` | 0.2 | 2 · `sliverWidthMm` (this contract) |
+| `solderMask.minBridgeMm` | absent (only merged openings, §4) | — |
+| `dfm.sliverWidthMm` | 0.1 or `minimums.traceWidthMm`, whichever is smaller (§5.1) | OPEN_FINDINGS §6.8 |
+| `dfm.sliverMinLengthMm` | 2 · `w`, at least 0.2 | this contract: the corner of a square pad is no sliver |
 | `dfm.acuteAngleDeg` | 90 | OPEN_FINDINGS §6.8 |
 | `dfm.courtyardFallbackMm` | 0.25 | IPC-7351B level B courtyard excess |
 
@@ -675,7 +693,7 @@ text thickness rule is `max(0.1, 0.15 · size)` — the preview model carries no
 DFM tolerance; board-level `F.CrtYd` / `B.CrtYd` overlay shapes are not courtyards; there are no
 mask graphics (`F.Mask` overlays do not exist); silk-over-silk overlap and paste DFM are not
 checked; courtyard off-board is not checked; a placement with an empty model has no courtyard;
-mask bridge rows for black / white mask and 2 oz copper are not modelled; the copper-shape
+mask bridge rows for black / white mask are not modelled (2 oz copper is, 10 §4); the copper-shape
 verdict band `(w − 3e-3, w)`; the sliver thickness floor of 1 µm; a neck leading only to sub-`w`
 copper is reported as a sliver; a non-monotone core count can hide the narrowest neck behind a
 wider one; a sub-`w` trace is reported both as a neck and by the width rules; the neck cap, the

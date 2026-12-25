@@ -429,7 +429,11 @@ test.describe("Native Designer command ordering", () => {
     await undo.click();
     try {
       await arrived;
-      await expect(undo).toBeDisabled();
+      // Each press queues one step. The pending request must stay the only
+      // one sent, and a conflict must prevent the next step from running.
+      await expect(undo).toBeEnabled();
+      await undo.click();
+      expect(requests).toHaveLength(1);
       const response = await fetch(
         `${session.backend}/api/modules/designer/designs/${designId}/commands`,
         {
@@ -452,11 +456,14 @@ test.describe("Native Designer command ordering", () => {
     } finally {
       release();
     }
+    const retained = session.page.getByRole("alert").filter({
+      hasText: "2 edit(s) retained in this session",
+    });
+    await retained.getByText("Review retained edits", { exact: true }).click();
     await expect(
-      session.page
-        .getByText(/Design changed before history could be applied/)
-        .last(),
+      retained.getByText(/conflicted: Design changed before history could be applied/),
     ).toBeVisible();
+    await expect(retained.getByText(/cancelled: Not sent/)).toBeVisible();
     expect(requests).toEqual([
       { sessionId: "designer-ui-session", expectedRevision: 1 },
     ]);

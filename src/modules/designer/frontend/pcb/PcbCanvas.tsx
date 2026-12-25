@@ -54,6 +54,7 @@ import type {
 } from "../../../../shared/frontend/canvas/interaction/types";
 import { sceneMmToNm } from "../../../../shared/frontend/canvas/coords";
 import {
+  hitAirwire,
   hitAll,
   hitDrcMarker,
   hitFreeHole,
@@ -124,6 +125,9 @@ import { PcbRouteParamRow, PcbTopToolbar, PlainToolRow } from "./PcbTopToolbar";
 import { routeHintText } from "./tools/route-keymap";
 import { PcbExportDialog } from "./PcbExportDialog";
 import { PcbAutorouteDialog } from "./PcbAutorouteDialog";
+import { PcbRoutePanel } from "./autoroute/PcbRoutePanel";
+import { autorouteMenuGroup } from "./autoroute/autoroute-menu";
+import { useAutoroute } from "./autoroute/use-autoroute";
 import { PcbAutoplaceDialog } from "./PcbAutoplaceDialog";
 import { AutoLayoutDialog } from "./autolayout/AutoLayoutDialog";
 import { PcbPlacePreviewBar } from "./PcbPlacePreviewBar";
@@ -238,7 +242,7 @@ import type {
   DesignerWorkspaceActions,
   LiveProjectionLoader,
 } from "../hooks/useDesignerWorkspace";
-import { isDrcRunActive, useDrcStore } from "./drc/drc-store";
+import { useDrcStore } from "./drc/drc-store";
 import { DRC_SEVERITY } from "./drc/drc-colors";
 import {
   buildDrcMarkers,
@@ -304,6 +308,7 @@ import type { ContextMenuGroup } from "../../../../shared/frontend/context-menu"
 import {
   areViasVisible,
   isCopperLayerVisible,
+  isPcbLayerVisible,
   isPlacementVisible,
   isTraceVisible,
   visibleLayerSet,
@@ -317,7 +322,12 @@ import {
 import { snapCoordinateMm } from "../../../../shared/domain/editor-grid";
 import { CommandRetainedError } from "../../../../shared/frontend/commands/revision-command-queue";
 import { useGridPreferences } from "../stores/grid-prefs";
+import { turned, type QuarterTurn } from "../lib/part-orientation";
 import { useFieldDraft } from "../hooks/use-field-draft";
+import { useLatestState } from "../hooks/use-latest-state";
+import { useLiveHandler } from "../hooks/use-live-handler";
+import { layerName } from "./pcb-layer-name";
+import { useSharedPartSelection } from "./use-shared-part-selection";
 import { boardSizeOf } from "./board-size-of";
 import { useGridHotkeys } from "../hooks/use-grid-hotkeys";
 import { usePointerRelease } from "../hooks/use-pointer-release";
@@ -420,6 +430,8 @@ interface DragSession {
   currentPrimaryMm: PcbPointMm;
   /** Initial position for every placement in the drag set (single-element for non-group). */
   initialPositionsByPlacementId: Map<string, PcbPointMm>;
+  /** How far R turned a part that is dragged alone. */
+  turnDeg: QuarterTurn;
   moved: boolean;
 }
 
@@ -458,7 +470,6 @@ interface PcbCanvasProps {
   moduleId: string;
   designId: string | null;
   commandRevision?: number | null;
-  commandScope?: string;
   /** Login-only cloud auth headers (bearer) for the auto-layout service. */
   cloudHeaders?: CloudHeadersProvider;
   /** Logged in + cloud configured → show the unified Auto-Layout button. */
@@ -470,9 +481,8 @@ interface PcbCanvasProps {
   autoLayoutEnabled?: boolean;
   /** A cloud session exists — the dialog may actually submit a job. */
   autoLayoutSignedIn?: boolean;
-  dispatchCommand: (
-    command: DesignerCommand,
-  ) => Promise<DesignerDispatchResult>;
+  dispatchCommand: DesignerWorkspaceActions["dispatchCommand"];
+  settled: DesignerWorkspaceActions["settled"];
   notifyExternalRevisionBump?: (designId: string, revision: number) => void;
   registerLiveProjection?: (loader: LiveProjectionLoader | null) => void;
   registerInteraction?: DesignerWorkspaceActions["registerInteraction"];
@@ -499,6 +509,9 @@ interface PcbCanvasProps {
   boardSizeToken?: number;
   /** Reports the number of selected primitives (for the status bar). */
   onSelectionCountChange?: (count: number) => void;
+  /** Schematic parts selected in either editor; see `useSharedPartSelection`. */
+  selectedPartIds: ReadonlySet<string>;
+  onSelectedPartsChange: (partIds: Set<string>) => void;
   commentThreads?: readonly DesignerCommentThread[];
   activeCommentThreadId?: string | null;
   commentMode?: boolean;
@@ -551,8 +564,6 @@ interface PcbCanvasProps {
   propertiesTarget?: HTMLElement | null;
   /** Board-space cursor position for the status bar; `null` when off-canvas. */
   onCursorChange?: (point: { xMm: number; yMm: number } | null) => void;
-  /** Effective copper layer (routing layer, else the board's active layer). */
-  onActiveLayerChange?: (layer: PcbLayerId) => void;
   /** Contextual status-bar hint for the active tool / selection. */
   onHintChange?: (hint: string) => void;
   /** Human-readable status-bar selection summary. */
@@ -561,8 +572,6 @@ interface PcbCanvasProps {
   onPlacementCountChange?: (count: number) => void;
   selectionRequest?: {
     placementIds: readonly string[];
-    /** Cross-probe by refdes (resolved against loaded placements). */
-    references?: readonly string[];
     /** Also center the camera on the first matched placement. */
     frame?: boolean;
     nonce: number;
@@ -590,7 +599,8 @@ const EMPTY_PENDING_COPPER: { traces: PcbTrace[]; vias: PcbVia[] } = {
  * Status-bar hints (design D2 §9). These replace the floating hint strips that
  * used to sit at the bottom of the canvas — same wording, one home.
  */
-const HINT_SELECT = "Click to select · Shift+click to add · drag to box-select";
+const HINT_SELECT =
+  "Click to select · Shift+click to add · drag to box-select · X route tracks";
 const HINT_ROUTE_IDLE = "Click a pad, trace, or via to start routing · Esc cancel";
 const HINT_MEASURE_IDLE =
   "Click start point · hold Shift for ΔX/ΔY · Esc clear";
@@ -649,12 +659,15 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   >(() => undefined);
   const { dispatchCommand: submitCommand, runHistory: submitHistory } = props;
   const dispatchCommand = useCallback(
-    async (command: DesignerCommand): Promise<DesignerDispatchResult> => {
+    async (
+      command: DesignerCommand,
+      ...workedOutFor: [revision?: number]
+    ): Promise<DesignerDispatchResult> => {
       const boardSize = boardSizeOf(command);
       // The user's own change of the shape replaces a typed size, and a refused one is taken back.
       if (boardSize) showBoardSize.current(boardSize);
       try {
-        return await submitCommand(command);
+        return await submitCommand(command, ...workedOutFor);
       } catch (error) {
         if (boardSize) setSizeResets((count) => count + 1);
         // The refused drawing is retained for review; its session must not submit it twice.
@@ -733,12 +746,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   // gestures without prop drilling through the workspace hook.
   const layerOpacity = usePcbViewStore((s) => s.viewState.perLayerOpacity);
   const soloLayer = usePcbViewStore((s) => s.soloLayer);
-  // DRC dock open-state + toolbar badge source (shared store, so the toolbar
-  // here and the dock/status-bar in Space stay in sync without prop-drilling).
-  const drcPanelOpen = useDrcStore((s) => s.panelOpen);
-  const toggleDrcPanel = useDrcStore((s) => s.togglePanel);
-  const drcSummary = useDrcStore((s) => s.report?.summary);
-  const drcRunning = useDrcStore((s) => isDrcRunActive(s.run));
   // Full report + hover id drive the canvas marker hit-test + hover tooltip.
   const drcReport = useDrcStore((s) => s.report);
   const drcHoveredId = useDrcStore((s) => s.hoveredId);
@@ -758,7 +765,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   const selectionFilterPanelOpen = usePcbViewStore(
     (s) => s.selectionFilterPanelOpen,
   );
-  const [dragSession, setDragSession] = useState<DragSession | null>(null);
+  const [dragSession, setDragSession, dragSessionRef] =
+    useLatestState<DragSession | null>(null);
   const [committedDragOverride, setCommittedDragOverride] =
     useState<ReadonlyMap<string, PcbPointMm> | null>(null);
   useEffect(() => {
@@ -770,21 +778,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     setBoardResizeSession(null);
     setCommittedOutlineOverride(null);
   }, [props.designId]);
-  const [freePrimitiveDragSession, setFreePrimitiveDragSession] =
-    useState<FreePrimitiveDragSession | null>(null);
-  const freePrimitiveDragSessionRef = useRef<FreePrimitiveDragSession | null>(
-    null,
-  );
-  freePrimitiveDragSessionRef.current = freePrimitiveDragSession;
-  const [boardResizeSession, setBoardResizeSession] =
-    useState<BoardResizeSession | null>(null);
-  const boardResizeSessionRef = useRef<BoardResizeSession | null>(null);
-  boardResizeSessionRef.current = boardResizeSession;
+  const [
+    freePrimitiveDragSession,
+    setFreePrimitiveDragSession,
+    freePrimitiveDragSessionRef,
+  ] = useLatestState<FreePrimitiveDragSession | null>(null);
+  const [boardResizeSession, setBoardResizeSession, boardResizeSessionRef] =
+    useLatestState<BoardResizeSession | null>(null);
   // Dragging a single vertex of an editable (polygon / contour) outline.
-  const [vertexDragSession, setVertexDragSession] =
-    useState<VertexDragSession | null>(null);
-  const vertexDragSessionRef = useRef<VertexDragSession | null>(null);
-  vertexDragSessionRef.current = vertexDragSession;
+  const [vertexDragSession, setVertexDragSession, vertexDragSessionRef] =
+    useLatestState<VertexDragSession | null>(null);
   const [dxfImportOpen, setDxfImportOpen] = useState(false);
   // Active fillet / chamfer numeric editor + its live preview outline.
   const [cornerOp, setCornerOp] = useState<{
@@ -1139,6 +1142,16 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       y: drcCenterRequest.y,
     });
   }, [drcCenterRequest, cameraReady, drcViewSide, drcCenteredSeq]);
+  const showRoutePlace = (
+    { x, y }: PcbPointMm,
+    netId: string | null,
+    coveredPx: number,
+  ): void => {
+    workspace.hoverNet(netId);
+    // The board mirror group flips X in bottom view, so flip the target too.
+    const scaleX = workspace.viewSide === "bottom" ? -1 : 1;
+    cameraControlsRef.current?.centerOnMm({ x: scaleX * x, y }, coveredPx);
+  };
   const handleCameraReady = useCallback(
     (controls: PcbCameraControls | null) => {
       cameraControlsRef.current = controls;
@@ -1158,6 +1171,18 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     y: number;
   } | null>(null);
   const [selection, setSelection] = useState<PcbSelection>(emptyPcbSelection);
+  const pinnedNetId = workspace.pinnedHighlight
+    ? workspace.highlightedNetId
+    : null;
+  const autoroute = useAutoroute({
+    designId: props.designId,
+    projection: workspace.projection,
+    selection,
+    pinnedNetId,
+    proposeRoute: workspace.proposeRoute,
+    applyRoute: workspace.applyRoute,
+    settled: props.settled,
+  });
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   // Disambiguation popup state. Populated on Alt+click when multiple
@@ -1169,8 +1194,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     screenX: number;
     screenY: number;
   } | null>(null);
-  const placementsRef = useRef(workspace.projection?.placements ?? []);
-  placementsRef.current = workspace.projection?.placements ?? [];
   // Lookup of the live (DB) placements by id — the originals the preview diffs against and
   // captures lazily when the user adjusts a component the engine left untouched.
   const originalById = useMemo(
@@ -1199,22 +1222,75 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         : null,
     [previewActive, placePreview.transforms, placePreview.originals],
   );
+  // A turned part shows its new direction before it is stored, so that the next press
+  // turns it on from there.
+  const [storedTurn, setStoredTurn] = useState<{
+    placementId: string;
+    rotationDeg: number;
+  } | null>(null);
+  const showTurn = useCallback(
+    async (placementId: string, rotationDeg: number, edit: Promise<unknown>) => {
+      const turn = { placementId, rotationDeg };
+      setStoredTurn(turn);
+      await edit;
+      setStoredTurn((now) => (now === turn ? null : now));
+    },
+    [],
+  );
+  const turnedPlacements = useMemo(() => {
+    const draggedId = dragSession?.turnDeg
+      ? dragSession.primaryPlacementId
+      : null;
+    if (!draggedId && !storedTurn) return null;
+    return (workspace.projection?.placements ?? []).map((placement) => {
+      const from =
+        placement.id === storedTurn?.placementId
+          ? storedTurn.rotationDeg
+          : placement.rotationDeg;
+      const rotationDeg =
+        placement.id === draggedId ? turned(from, dragSession!.turnDeg) : from;
+      return rotationDeg === placement.rotationDeg
+        ? placement
+        : { ...placement, rotationDeg };
+    });
+  }, [
+    dragSession?.primaryPlacementId,
+    dragSession?.turnDeg,
+    storedTurn,
+    workspace.projection?.placements,
+  ]);
   const effectivePlacements =
-    proposedEffective ?? workspace.projection?.placements ?? [];
+    proposedEffective ??
+    turnedPlacements ??
+    workspace.projection?.placements ??
+    [];
   const effectivePlacementsRef = useRef(effectivePlacements);
   effectivePlacementsRef.current = effectivePlacements;
+  const turnPart = (placementId: string, by: 90 | -90) => {
+    const placement = effectivePlacementsRef.current.find(
+      (item) => item.id === placementId,
+    );
+    if (!placement) return;
+    const rotationDeg = turned(placement.rotationDeg, by);
+    void showTurn(
+      placementId,
+      rotationDeg,
+      workspace.rotatePlacement(placementId, rotationDeg),
+    );
+  };
   const tracesRef = useRef(workspace.projection?.traces ?? []);
   tracesRef.current = workspace.projection?.traces ?? [];
   const viasRef = useRef(workspace.projection?.vias ?? []);
   viasRef.current = workspace.projection?.vias ?? [];
 
-  // Cross-probe requests carrying refdes that can't be resolved yet (PCB
-  // projection still loading) are parked here and resolved once placements
-  // arrive — one-shot per request nonce.
-  const pendingRefSelectRef = useRef<{
-    references: readonly string[];
-    nonce: number;
-  } | null>(null);
+  useSharedPartSelection({
+    placements: workspace.projection?.placements,
+    selectedPlacementIds: selection.placementIds,
+    selectPlacements: (placementIds) =>
+      setSelection({ ...emptyPcbSelection(), placementIds }),
+    selectedPartIds: props.selectedPartIds,
+    onSelectedPartsChange: props.onSelectedPartsChange,
+  });
 
   useEffect(() => {
     const request = props.selectionRequest;
@@ -1222,24 +1298,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     setToolMode("select");
     dispatchMeasure({ kind: "clear" });
     const ids = new Set(request.placementIds);
-    const references = request.references ?? [];
-    if (references.length > 0) {
-      const placements = workspace.projection?.placements ?? [];
-      const refSet = new Set(references);
-      let matched = 0;
-      for (const placement of placements) {
-        if (refSet.has(placement.reference)) {
-          ids.add(placement.id);
-          matched += 1;
-        }
-      }
-      pendingRefSelectRef.current =
-        matched < references.length
-          ? { references, nonce: request.nonce }
-          : null;
-    } else {
-      pendingRefSelectRef.current = null;
-    }
     setSelection({ ...emptyPcbSelection(), placementIds: ids });
     if (request.frame) {
       const target = (workspace.projection?.placements ?? []).find((p) =>
@@ -1280,22 +1338,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     [workspace.projection?.placements, workspace.viewSide],
   );
 
-  // Resolve a parked refdes cross-probe once the PCB projection loads.
-  useEffect(() => {
-    const pending = pendingRefSelectRef.current;
-    if (!pending) return;
-    const placements = workspace.projection?.placements ?? [];
-    if (placements.length === 0) return;
-    const refSet = new Set(pending.references);
-    const ids = new Set<string>();
-    for (const placement of placements) {
-      if (refSet.has(placement.reference)) ids.add(placement.id);
-    }
-    if (ids.size === 0) return;
-    pendingRefSelectRef.current = null;
-    setToolMode("select");
-    setSelection({ ...emptyPcbSelection(), placementIds: ids });
-  }, [workspace.projection?.placements]);
   const freeHolesRef = useRef(workspace.projection?.freeHoles ?? []);
   freeHolesRef.current = workspace.projection?.freeHoles ?? [];
   const freePadsRef = useRef(workspace.projection?.freePads ?? []);
@@ -3182,7 +3224,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               anchor.layer !== activeCopperLayer
             ) {
               setBundleBlocked(
-                `Pad is on ${anchor.layer} — switch the active layer to bundle it`,
+                `Pad is on ${layerName(anchor.layer)} — switch the active layer to bundle it`,
               );
               return;
             }
@@ -3493,9 +3535,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           });
           if (candidates.length > 0) {
             const clientX =
-              cursorClientPx?.x ?? event.nativeEvent?.nativeEvent.clientX ?? 0;
+              event.nativeEvent?.nativeEvent.clientX ?? cursorClientPx?.x ?? 0;
             const clientY =
-              cursorClientPx?.y ?? event.nativeEvent?.nativeEvent.clientY ?? 0;
+              event.nativeEvent?.nativeEvent.clientY ?? cursorClientPx?.y ?? 0;
             setDisambigPopup((prev) => {
               // Repeat Alt+click on the SAME stack → cycle to next candidate.
               if (
@@ -3522,6 +3564,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             });
             return;
           }
+          setDisambigPopup(null);
         }
 
         // DRC violation markers take click priority over the copper beneath:
@@ -3717,6 +3760,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             initialPrimaryMm: { ...hit.positionMm },
             currentPrimaryMm: { ...hit.positionMm },
             initialPositionsByPlacementId: initial,
+            turnDeg: 0,
             moved: false,
           });
           // Build the alignment index ONCE over the non-dragged visible
@@ -3857,8 +3901,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           marquee.updateMarqueeCursor(cursor);
           return;
         }
+        const drag = dragSessionRef.current;
         // Hover-highlight: resolve cursor → pad → net (only when not dragging).
-        if (!dragSession) {
+        if (!drag) {
           const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
           const netId = pad
             ? (padToNet.get(`${pad.placementId}|${pad.padNumber}`) ?? null)
@@ -3890,9 +3935,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             return prev;
           return { ...prev, currentPositionMm: next, moved: true };
         });
-        if (dragSession) {
-          let nx = snap(cursor.x - dragSession.pointerOffsetMm.x);
-          let ny = snap(cursor.y - dragSession.pointerOffsetMm.y);
+        if (drag) {
+          let nx = snap(cursor.x - drag.pointerOffsetMm.x);
+          let ny = snap(cursor.y - drag.pointerOffsetMm.y);
           // Alignment guides + magnetic snap. Alt suppresses the snap (hints
           // still show). Guide coord wins over grid on a matched axis.
           let guides: AlignmentGuide[] = [];
@@ -3900,8 +3945,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           const index = alignmentIndexRef.current;
           const baseBBox = draggedInitialBBoxRef.current;
           if (alignmentGuidesEnabledRef.current && index && baseBBox) {
-            const dx = nx - dragSession.initialPrimaryMm.x;
-            const dy = ny - dragSession.initialPrimaryMm.y;
+            const dx = nx - drag.initialPrimaryMm.x;
+            const dy = ny - drag.initialPrimaryMm.y;
             const result = computeAlignmentGuides({
               index,
               draggedBBoxMm: translateBBox(baseBBox, dx, dy),
@@ -3987,11 +4032,11 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           }
           return;
         }
-        const session = dragSession;
+        const session = dragSessionRef.current;
         if (!session) return;
-        if (session.moved) {
-          const dx = session.currentPrimaryMm.x - session.initialPrimaryMm.x;
-          const dy = session.currentPrimaryMm.y - session.initialPrimaryMm.y;
+        const dx = session.currentPrimaryMm.x - session.initialPrimaryMm.x;
+        const dy = session.currentPrimaryMm.y - session.initialPrimaryMm.y;
+        if (session.moved && (dx !== 0 || dy !== 0 || session.turnDeg !== 0)) {
           const updates: Array<{
             placementId: string;
             positionMm: PcbPointMm;
@@ -4021,7 +4066,25 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               }
               return next.size ? next : null;
             });
-            if (updates.length === 1) {
+            if (session.turnDeg) {
+              const { placementId, positionMm } = updates[0]!;
+              const rotationDeg = turned(
+                effectivePlacementsRef.current.find((p) => p.id === placementId)!
+                  .rotationDeg,
+                0,
+              );
+              void showTurn(
+                placementId,
+                rotationDeg,
+                workspace.runEdit("Part", {
+                  type: "batch_commands",
+                  commands: [
+                    { type: "pcb_move_placement", placementId, positionMm },
+                    { type: "pcb_rotate_placement", placementId, rotationDeg },
+                  ],
+                }),
+              ).finally(clearOptimistic);
+            } else if (updates.length === 1) {
               void workspace
                 .movePlacement(updates[0]!.placementId, updates[0]!.positionMm)
                 .finally(clearOptimistic);
@@ -4243,7 +4306,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               {
                 kind: "action",
                 id: "place-smart-via-top",
-                label: "Top Copper (F.Cu)",
+                label: layerName("F.Cu"),
                 disabled: routeState.session.layer === "F.Cu",
                 onSelect: () => {
                   void setActiveCopperLayer("F.Cu", cursor);
@@ -4252,7 +4315,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               {
                 kind: "action",
                 id: "place-smart-via-bottom",
-                label: "Bottom Copper (B.Cu)",
+                label: layerName("B.Cu"),
                 disabled: routeState.session.layer === "B.Cu",
                 onSelect: () => {
                   void setActiveCopperLayer("B.Cu", cursor);
@@ -4271,14 +4334,17 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             (!viaHit && !placementHit)
               ? anyTraceHit
               : null;
+          let menuSelection = selection;
+          const select = (picked: Partial<PcbSelection>): void => {
+            menuSelection = { ...emptyPcbSelection(), ...picked };
+            setSelection(menuSelection);
+          };
+          let clickedNetId: string | null = null;
 
           if (traceHit) {
+            clickedNetId = traceHit.trace.netId;
             if (!selection.traceIds.has(traceHit.trace.id)) {
-              setSelection({
-                placementIds: new Set(),
-                traceIds: new Set([traceHit.trace.id]),
-                viaIds: new Set(),
-              });
+              select({ traceIds: new Set([traceHit.trace.id]) });
             }
             groups.push({
               id: "trace-actions",
@@ -4308,12 +4374,9 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               ],
             });
           } else if (viaHit) {
+            clickedNetId = viaHit.netId;
             if (!selection.viaIds.has(viaHit.id)) {
-              setSelection({
-                placementIds: new Set(),
-                traceIds: new Set(),
-                viaIds: new Set([viaHit.id]),
-              });
+              select({ viaIds: new Set([viaHit.id]) });
             }
             groups.push({
               id: "via-actions",
@@ -4331,12 +4394,12 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               ],
             });
           } else if (placementHit) {
+            const pad = hitPad(visiblePlacements, cursor, activeCopperLayer);
+            clickedNetId = pad
+              ? (padToNet.get(`${pad.placementId}|${pad.padNumber}`) ?? null)
+              : null;
             if (!selection.placementIds.has(placementHit.id)) {
-              setSelection({
-                placementIds: new Set([placementHit.id]),
-                traceIds: new Set(),
-                viaIds: new Set(),
-              });
+              select({ placementIds: new Set([placementHit.id]) });
             }
             groups.push({
               id: "placement-actions",
@@ -4354,10 +4417,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                       );
                       return;
                     }
-                    void workspace.rotatePlacement(
-                      placementHit.id,
-                      (placementHit.rotationDeg + 90) as 0 | 90 | 180 | 270,
-                    );
+                    turnPart(placementHit.id, 90);
                   },
                 },
                 {
@@ -4379,6 +4439,19 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               ],
             });
           } else {
+            const airwire =
+              workspace.ratsnestVisible &&
+              isPcbLayerVisible(visibleLayers, "Metadata")
+                ? hitAirwire(
+                    workspace.projection?.ratsnest ?? [],
+                    cursor,
+                    SNAP_THRESHOLD_PX / drcZoomRef.current,
+                  )
+                : null;
+            clickedNetId =
+              hitFreePad(freePadsRef.current, cursor)?.netId ??
+              airwire?.netId ??
+              null;
             groups.push(
               {
                 id: "mode",
@@ -4462,6 +4535,17 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               },
             );
           }
+          const autorouteGroup =
+            workspace.projection &&
+            autorouteMenuGroup({
+              projection: workspace.projection,
+              clickedNetId,
+              selection: menuSelection,
+              pinnedNetId,
+              isRunning: autoroute.state.phase === "running",
+              onRoute: autoroute.routeNets,
+            });
+          if (autorouteGroup) groups.unshift(autorouteGroup);
         }
 
         if (props.onCreateComment) {
@@ -4525,6 +4609,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     deleteItems,
     autoFinishEnabled,
     autoFinishProposal,
+    autoroute,
     bundlePadOf,
     bundleState,
     diffPairIndex,
@@ -4538,6 +4623,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     marquee,
     padToNet,
     pendingRouteGeometry,
+    pinnedNetId,
     previewActive,
     props.activeCommentThreadId,
     menuOwnerId,
@@ -4564,6 +4650,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     visiblePlacements,
     workspace,
   ]);
+  const liveHandler = useLiveHandler(handler);
 
   const cancelPointerSession = (): void => {
     setDragSession(null);
@@ -4867,32 +4954,49 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         usePcbViewStore.getState().toggleAlignmentGuidesVisible();
         return;
       }
-      if (matches("R")) {
+      if (matches("R") || matches("Shift+R")) {
         // Inert while routing — Esc cancels, R must not destroy the session.
         if (routeState.kind === "routing") return;
+        const turnDeg = event.shiftKey ? -90 : 90;
+        const drag = dragSessionRef.current;
+        if (drag && !previewActive) {
+          event.preventDefault();
+          if (drag.initialPositionsByPlacementId.size !== 1) return;
+          setDragSession((prev) =>
+            prev && {
+              ...prev,
+              turnDeg: turned(prev.turnDeg, turnDeg),
+              moved: true,
+            },
+          );
+          return;
+        }
         const sole =
           selection.placementIds.size === 1
             ? [...selection.placementIds][0]
             : null;
-        if (toolMode === "select" && sole && !event.shiftKey) {
+        if (toolMode === "select" && sole) {
           event.preventDefault();
           if (previewActive) {
-            rotatePlacePreview(sole, originalByIdRef.current);
+            rotatePlacePreview(sole, originalByIdRef.current, turnDeg);
             return;
           }
-          const placement = placementsRef.current.find((p) => p.id === sole);
-          if (placement) {
-            const next = (((placement.rotationDeg + 90) % 360) + 360) % 360;
-            void workspace.rotatePlacement(
-              placement.id,
-              next as 0 | 90 | 180 | 270,
-            );
-          }
+          turnPart(sole, turnDeg);
           return;
         }
+        if (event.shiftKey) return;
         event.preventDefault();
         setToolMode((prev) => (prev === "route" ? "select" : "route"));
         if (toolMode === "route") dispatchRoute({ kind: "cancel" });
+        dispatchMeasure({ kind: "clear" });
+        return;
+      }
+
+      // KiCad's key for a track. Unlike R it also works with a part selected.
+      if (matches("X")) {
+        event.preventDefault();
+        if (toolMode === "route" || pointerSessionActive) return;
+        setToolMode("route");
         dispatchMeasure({ kind: "clear" });
         return;
       }
@@ -5162,17 +5266,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
       if (matches("Mod+Z") || matches("Mod+Shift+Z")) {
         if (routeState.kind === "routing") return;
         event.preventDefault();
-        if (event.shiftKey) {
-          if (workspace.canRedo) void workspace.redo();
-        } else {
-          if (workspace.canUndo) void workspace.undo();
-        }
+        void (event.shiftKey ? workspace.redo() : workspace.undo());
         return;
       }
       if (matches("Ctrl+Y")) {
         if (routeState.kind === "routing") return;
         event.preventDefault();
-        if (workspace.canRedo) void workspace.redo();
+        void workspace.redo();
         return;
       }
       if (matches("`")) {
@@ -5239,9 +5339,11 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     cursorMm,
     finishBundle,
     cycleWidth,
+    dragSession,
     handleToggleViewSide,
     lengthTuningEnabled,
     marquee,
+    pointerSessionActive,
     previewActive,
     rejectPreview,
     rotatePlacePreview,
@@ -5287,7 +5389,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
   }, [workspace.projection, effectiveOutlineRect]);
 
   // Standing proposed origin positions while previewing — keeps the ratsnest anchored at
-  // the proposed spots even when no drag is active (translate-only; exact recompute on Accept).
+  // the proposed spots even when no drag is active (exact recompute on Accept).
   const previewPositionOverride = useMemo(
     () =>
       previewActive ? buildPositionOverride(placePreview.transforms) : null,
@@ -5630,11 +5732,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     return () => onCursorChange?.(null);
   }, [onCursorChange]);
 
-  const onActiveLayerChange = props.onActiveLayerChange;
-  useEffect(() => {
-    onActiveLayerChange?.(activeCopperLayer);
-  }, [activeCopperLayer, onActiveLayerChange]);
-
   // Status-bar hint + selection summary. Both derive from the tool mode and the
   // selection only — never from the cursor — so pointer moves never re-render
   // the editor shell (the X/Y readout has its own store for that).
@@ -5665,7 +5762,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
     if (sketchTargetFor(toolMode) !== null) return HINT_AREA;
     if (toolMode !== "select") return HINT_PLACE;
     if (selectionCount === 1 && selectedPlacement) {
-      return `${selectedPlacement.reference} — drag to move · R rotate · F flip`;
+      return `${selectedPlacement.reference} — drag to move · R rotate · F flip · Del delete`;
     }
     return HINT_SELECT;
   }, [
@@ -6207,7 +6304,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           testId="designer-pcb-canvas"
           initialZoom={DEFAULT_PCB_ZOOM}
           backgroundColor="#0e1116"
-          interactionHandler={handler}
+          interactionHandler={liveHandler}
           interactionCoordinateTransform={interactionCoordinateTransform}
         >
           <PcbScene
@@ -6253,7 +6350,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
             tuneSpanPreview={sceneTuneSpan}
             bundlePreview={sceneBundlePreview}
             bundlePadsMm={sceneBundlePads}
-            previewBasePlacements={proposedEffective}
+            previewBasePlacements={proposedEffective ?? turnedPlacements}
             previewFromMarkers={placePreviewFromMarkers}
             areaDragOverride={areaInteractions.areaDragOverride}
             areaVertexHandles={
@@ -6347,7 +6444,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
         <PcbDisambiguationPopup
           items={disambigPopup.candidates.map((candidate) => ({
             candidate,
-            label: formatCandidateLabel(candidate),
+            label: formatCandidateLabel(candidate, workspace.projection),
           }))}
           activeIndex={disambigPopup.activeIndex}
           screenX={disambigPopup.screenX}
@@ -6390,6 +6487,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
           </div>
         </>
       ) : null}
+      <PcbRoutePanel autoroute={autoroute} onShowPlace={showRoutePlace} />
       {workspace.projection && props.toolbarTarget
         ? createPortal(
             <PcbTopToolbar
@@ -6406,12 +6504,6 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               onToggleAlignmentGuides={() =>
                 usePcbViewStore.getState().toggleAlignmentGuidesVisible()
               }
-              drcPanelOpen={drcPanelOpen}
-              onToggleDrcPanel={toggleDrcPanel}
-              drcSummary={drcSummary}
-              drcRunning={drcRunning}
-              netIdentityScope={props.commandScope}
-              netIdentityDesignId={props.designId}
               drcMarkersVisible={drcMarkersVisible}
               onToggleDrcMarkers={toggleDrcMarkers}
               canUndo={workspace.canUndo}
@@ -6426,6 +6518,8 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                 if (toolMode === "route") dispatchRoute({ kind: "cancel" });
                 dispatchMeasure({ kind: "clear" });
               }}
+              autorouteOpen={autoroute.open}
+              onToggleAutoroute={autoroute.toggle}
               boardShapeMode={toolMode === "boardShape"}
               onToggleBoardShape={() => {
                 dispatchSketch({ kind: "cancel" });
@@ -6710,7 +6804,7 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
                 {v.layer ||
                 (v.measuredMm !== undefined && v.requiredMm !== undefined) ? (
                   <div className="mt-0.5 text-[10px] text-text-tertiary">
-                    {v.layer ? <span className="mr-2">{v.layer}</span> : null}
+                    {v.layer ? <span className="mr-2">{layerName(v.layer)}</span> : null}
                     {v.measuredMm !== undefined && v.requiredMm !== undefined
                       ? `${v.measuredMm.toFixed(3)} / ${v.requiredMm.toFixed(3)} mm`
                       : null}
@@ -7003,10 +7097,13 @@ export function PcbCanvas(props: PcbCanvasProps): ReactElement {
               boardPanel={boardPanelElement}
               inspectorSelection={inspectorSelection}
               partValues={props.partValues ?? EMPTY_PART_VALUES}
+              viewedFromBottom={mirrorActive}
+              onEditPartName={(command) => workspace.runEdit("Name", command)}
               onUpdateTrace={workspace.updateTrace}
               onDeleteTrace={(id) => deleteItems({ traceIds: new Set([id]) })}
               onUpdateVia={workspace.updateVia}
               onDeleteVia={(id) => deleteItems({ viaIds: new Set([id]) })}
+              onChangeCopperNet={workspace.changeCopperNet}
               onUpdateFreeHole={(id, patch) =>
                 workspace.updateFreeHole(id, patch)
               }

@@ -15,6 +15,7 @@ import {
 import { useBootstrap } from "../providers/BootstrapProvider";
 import { useNavigationStore } from "../stores/navigation-store";
 import { Button } from "@shared/frontend/ui/button";
+import { promptDialog } from "@shared/frontend/ui/dialog-host-store";
 import { SearchField } from "@shared/frontend/ui/search-field";
 import { SegmentedControl } from "@shared/frontend/ui/segmented-control";
 import { StatusBar, StatusSegment } from "@shared/frontend/ui/status-bar";
@@ -31,6 +32,7 @@ import { DesignCard, type DesignSummary } from "./home/DesignCard";
 import { DesignDetailPanel } from "./home/DesignDetailPanel";
 import { DESIGN_LIST_COLS, DesignListRow } from "./home/DesignListRow";
 import { HomeSidebar, type HomeFilterKey } from "./home/HomeSidebar";
+import { copyName, MAX_DESIGN_NAME } from "./home/format";
 import { useDesignUserState } from "./home/useDesignUserState";
 
 type FilterKey = HomeFilterKey;
@@ -216,6 +218,58 @@ export function HomeScreen() {
     }
   }, [backendURL, deletingDesign, fetchDesigns]);
 
+  /** Sends a change of one design; the list is read again afterwards. */
+  const changeDesign = useCallback(
+    async (path: string, method: "PATCH" | "POST", name: string) => {
+      setError(null);
+      try {
+        const response = await fetch(
+          `${backendURL}/api/modules/designer/designs/${path}`,
+          {
+            method,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ name }),
+          },
+        );
+        const payload = (await response.json().catch(() => null)) as {
+          data?: { design: DesignSummary };
+          detail?: string;
+        } | null;
+        if (!response.ok) {
+          throw new Error(payload?.detail ?? `HTTP ${response.status}`);
+        }
+        await fetchDesigns();
+        if (payload?.data) setSelectedId(payload.data.design.id);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "The design did not change");
+      }
+    },
+    [backendURL, fetchDesigns],
+  );
+
+  const handleRename = async (design: DesignSummary) => {
+    const name = await promptDialog({
+      title: "Rename design",
+      label: "Name",
+      defaultValue: design.name,
+      confirmLabel: "Rename",
+      maxLength: MAX_DESIGN_NAME,
+      validate: (value) => (value.trim() ? null : "Enter a name."),
+    });
+    if (name === null || name.trim() === design.name) return;
+    await changeDesign(encodeURIComponent(design.id), "PATCH", name.trim());
+  };
+
+  const handleDuplicate = (design: DesignSummary) =>
+    changeDesign(
+      `${encodeURIComponent(design.id)}/copy`,
+      "POST",
+      copyName(
+        design.name,
+        designs.map((item) => item.name),
+      ),
+    );
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const now = Date.now();
@@ -314,7 +368,7 @@ export function HomeScreen() {
   );
 
   let body;
-  if (loading) {
+  if (loading && designs.length === 0) {
     body = (
       <div className="flex min-h-0 flex-1 items-center justify-center">
         <Loader2 className="h-5 w-5 animate-spin text-text-tertiary" />
@@ -334,6 +388,8 @@ export function HomeScreen() {
               archived={userState.isArchived(design.id)}
               onOpen={() => openDesign(design.id)}
               onToggleStar={() => userState.toggleStar(design.id)}
+              onRename={() => void handleRename(design)}
+              onDuplicate={() => void handleDuplicate(design)}
               onToggleArchive={() => userState.toggleArchive(design.id)}
               onDelete={() => setDeletingDesign(design)}
             />
@@ -482,6 +538,12 @@ export function HomeScreen() {
               selectedDesign ? userState.isArchived(selectedDesign.id) : false
             }
             onOpen={() => selectedDesign && openDesign(selectedDesign.id)}
+            onRename={() =>
+              selectedDesign && void handleRename(selectedDesign)
+            }
+            onDuplicate={() =>
+              selectedDesign && void handleDuplicate(selectedDesign)
+            }
             onToggleArchive={() =>
               selectedDesign && userState.toggleArchive(selectedDesign.id)
             }

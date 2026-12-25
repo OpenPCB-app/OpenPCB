@@ -1,5 +1,6 @@
 import { describe, test, expect } from "vitest";
 import {
+  hitAirwire,
   hitAll,
   hitTrace,
   hitVia,
@@ -858,5 +859,23 @@ describe("pcb-hit", () => {
       });
       expect(candidates).toEqual([]);
     });
+  });
+});
+
+describe("hitAirwire", () => {
+  const airwire = (netId: string, y: number) => ({
+    netId,
+    netClassId: "default",
+    fromMm: { x: 0, y },
+    toMm: { x: 10, y },
+    from: { kind: "freePad" as const, freePadId: "a" },
+    to: { kind: "freePad" as const, freePadId: "b" },
+  });
+
+  test("takes the nearest one within reach", () => {
+    const wires = [airwire("far", 0.5), airwire("near", 0.2)];
+    expect(hitAirwire(wires, { x: 5, y: 0 }, 0.6)?.netId).toBe("near");
+    expect(hitAirwire(wires, { x: 5, y: 0 }, 0.1)).toBeNull();
+    expect(hitAirwire(wires, { x: 11, y: 0.2 }, 0.6)).toBeNull();
   });
 });

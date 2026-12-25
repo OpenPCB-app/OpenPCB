@@ -91,6 +91,63 @@ describe("ZONE_FILL_FAILED", () => {
   });
 });
 
+describe("a zone pours what is drawn", () => {
+  test("a strip as wide as a track joins the pads at its ends", () => {
+    const at = (id: string, x: number) =>
+      placement(id, { positionMm: { x, y: 0 }, pads: [pad("1", { x: 0, y: 0 }, 1, 1)] });
+    const [a, b, c, d] = rect(-11, -1, -9, 1);
+    const [e, f, g, h] = rect(9, -1, 11, 1);
+    const [i, j, k, l] = rect(-9, -0.15, 9, 0.15);
+    const strip = [a!, b!, i!, j!, e!, f!, g!, h!, k!, l!, c!, d!];
+    const proj = projection({
+      board: BIG_BOARD,
+      netNames: { gnd: "GND" },
+      placements: [at("A", -10), at("B", 10)],
+      padNets: { "A|1": "gnd", "B|1": "gnd" },
+      zones: [polygonZoneRow("strip", "F.Cu", "gnd", strip)],
+    });
+    expect(buildDrcContext(proj).pourResults()[0]!.result.islands).toHaveLength(1);
+    expect(codes(runDrc(proj))).not.toContain("UNCONNECTED_NET");
+  });
+
+  test("a neck 0.01 mm wider than the minimum width stays between two tracks", () => {
+    const neck = BIG_BOARD.designRules.minimums.traceWidthMm + 0.01;
+    const zone = polygonZoneRow("z", "F.Cu", "gnd", rect(-9, -5, 9, 5), { clearanceMm: 1 });
+    const y = neck / 2 + 1 + 4;
+    const wall = (id: string, at: number) =>
+      trace(id, "sig", [[-1, at], [1, at]], { widthMm: 8 });
+    const proj = projection({
+      board: BIG_BOARD,
+      netNames: { gnd: "GND", sig: "SIG" },
+      zones: [zone],
+      traces: [wall("up", y), wall("down", -y)],
+    });
+    expect(buildDrcContext(proj).pourResults()[0]!.result.islands).toHaveLength(1);
+  });
+});
+
+describe("copper out of a zone's reach", () => {
+  test("costs the zone next to nothing", () => {
+    const traces = Array.from({ length: 1500 }, (_, i) =>
+      trace(`t${i}`, "sig", [
+        [-45 + (i % 50) * 1.5, -45 + Math.floor(i / 50) * 2],
+        [-44 + (i % 50) * 1.5, -44 + Math.floor(i / 50) * 2],
+      ], { widthMm: 0.3 }),
+    );
+    const fillMs = (zone: ReturnType<typeof polygonZoneRow>) => {
+      const ctx = buildDrcContext(
+        projection({ board: BIG_BOARD, netNames: { gnd: "GND", sig: "SIG" }, zones: [zone], traces }),
+      );
+      const start = performance.now();
+      expect(ctx.pourResults()[0]!.result.islands.length).toBeGreaterThan(0);
+      return performance.now() - start;
+    };
+    const plane = fillMs(polygonZoneRow("plane", "F.Cu", "gnd", rect(-49, -49, 49, 49)));
+    const small = fillMs(polygonZoneRow("small", "F.Cu", "gnd", rect(40, 40, 44, 44)));
+    expect(small).toBeLessThan(plane / 8);
+  });
+});
+
 describe("ZONE_EMPTY_FILL from the fill side", () => {
   test("a zone entirely off the board pours nothing", () => {
     const report = runDrc(

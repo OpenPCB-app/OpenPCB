@@ -84,6 +84,7 @@ function runImport(pcbSource: string) {
     {
       designId: DESIGN_ID,
       pcb: parseKicadPcb(pcbSource),
+      footprintNodes: [],
       partIdByRefdes: new Map(),
       boardCenterMm: { x: 0, y: 0 },
     },
@@ -148,6 +149,8 @@ describe("KiCad zone import (S3a §8)", () => {
     expect(zones).toHaveLength(1);
     expect(zones[0]?.netId).toBeNull();
     expect(zones[0]?.netName).toBeNull();
+    // KiCad keeps every piece of an area without a net.
+    expect(zones[0]?.islandRemoval).toBe("never");
   });
 
   test("persists every override the file carries", () => {
@@ -171,14 +174,27 @@ describe("KiCad zone import (S3a §8)", () => {
     });
   });
 
-  test("leaves every override absent when the file carries no token", () => {
+  test("at the same priority the area with the greater uuid keeps the copper, as in KiCad", () => {
+    const zone = (net: number, uuid: string, priority: number, layer = "F.Cu") =>
+      `(zone (net ${net}) (net_name "N${net}") (layer "${layer}") (name "${uuid}") (tstamp ${uuid}000000-0000-4000-8000-000000000001) (priority ${priority}) ${RECT})`;
+    const priorities = (source: string) =>
+      Object.fromEntries(runImport(board(source)).zones.map((z) => [z.name, z.priority]));
+    expect(priorities(zone(1, "bb", 0) + zone(2, "aa", 0) + zone(1, "cc", 3))).toEqual({ aa: 0, bb: 1, cc: 4 });
+    expect(priorities(zone(1, "aa", 0) + zone(2, "bb", 0))).toEqual({ aa: 0, bb: 1 });
+    // One net, or no layer in common: nothing to settle.
+    expect(priorities(zone(2, "aa", 0) + zone(2, "bb", 0) + zone(1, "cc", 0, "B.Cu"))).toEqual({ aa: 0, bb: 0, cc: 0 });
+  });
+
+  test("reads a missing token as KiCad does: no override, and no loose islands", () => {
     const { zones } = runImport(board(`(zone (net 2) (layer "F.Cu") ${RECT})`));
     const zone = zones[0]!;
     expect(zone).not.toHaveProperty("padConnection");
-    expect(zone).not.toHaveProperty("clearanceMm");
     expect(zone).not.toHaveProperty("minWidthMm");
     expect(zone).not.toHaveProperty("thermal");
-    expect(zone).not.toHaveProperty("islandRemoval");
+    // pcbnew 7.0.11 reads this zone with a clearance of 0.5 mm and without
+    // islands: it writes that token only for the other two modes.
+    expect(zone.clearanceMm).toBe(0.5);
+    expect(zone.islandRemoval).toBe("always");
     expect(zone.priority).toBe(0);
     expect(zone.lockedAt).toBeNull();
     expect(zone.name).toBeNull();

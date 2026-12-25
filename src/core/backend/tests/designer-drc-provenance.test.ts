@@ -24,6 +24,8 @@ import type {
 import { MODULE_SDK_TOKENS } from "../../../sdks";
 import type { LibrarySDK } from "../../../sdks/library";
 import type { CoreBackendModuleContext } from "../../contracts/modules/backend-module";
+import { DiagnosticsStore } from "../diagnostics/diagnostics-store";
+import { createHttpServer } from "../http/create-http-server";
 import {
   getSharedDb,
   getSharedSqlite,
@@ -606,10 +608,12 @@ async function createHarness(label: string): Promise<{
   sdk: DesignerSDK;
   service: DrcRunService;
   ctx: CoreBackendModuleContext;
+  server: ReturnType<typeof createHttpServer>;
 }> {
   freshDbPath(label);
+  const moduleRegistry = new ModuleRouterRegistry();
   const moduleRuntime = new ModuleRuntime({
-    moduleRegistry: new ModuleRouterRegistry(),
+    moduleRegistry,
     workspaceRoot: path.resolve(import.meta.dir, "../../.."),
   });
   await moduleRuntime.bootstrap();
@@ -621,7 +625,16 @@ async function createHarness(label: string): Promise<{
       loaded: Map<string, { context: CoreBackendModuleContext }>;
     }
   ).loaded.get("designer")!.context;
-  return { sdk, service: resolveDrcRunService(ctx, createDesignerStore(ctx)), ctx };
+  return {
+    sdk,
+    service: resolveDrcRunService(ctx, createDesignerStore(ctx)),
+    ctx,
+    server: createHttpServer({
+      diagnosticsStore: new DiagnosticsStore(),
+      moduleRegistry,
+      moduleRuntime,
+    }),
+  };
 }
 
 function envelope(
@@ -786,6 +799,88 @@ describe("DrcRunService stamps what the worker received", () => {
       expect(getDrcGateEvidence(db, design.id)!.provenance!.contentDigest).toBe(
         computeBoardContentDigest(after),
       );
+    } finally {
+      setDrcWorkerFactoryForTesting(null);
+      await disposeDrcWorker();
+    }
+  }, 20_000);
+});
+
+describe("a stored result says when it is out of date (§3.5)", () => {
+  test("GET /drc names the first reason and the design card agrees", async () => {
+    const workers = await useHeldWorker();
+    try {
+      const { sdk, service, ctx, server } = await createHarness("drc-stale-reason");
+      const design = await sdk.createDesign({ name: "stale" });
+      await seedTraces(sdk, design.id);
+      const run = await service.start(design.id);
+      await waitFor(
+        () => workers.length === 1 && workers[0]!.received.length === 1,
+        "the run to reach the worker",
+      );
+      workers[0]!.release();
+      await waitFor(() => service.get(run.runId)!.status === "completed", "completion");
+
+      const staleReason = async (): Promise<string | undefined> => {
+        const response = await server.fetch(
+          new Request(`http://localhost/api/modules/designer/designs/${design.id}/drc`),
+        );
+        expect(response.status).toBe(200);
+        const { report } = ((await response.json()) as { data: { report: DrcReport } }).data;
+        expect(report.revision).toBe(workers[0]!.received[0]!.projection.revision);
+        return report.staleReason;
+      };
+      const cardIsStale = async (): Promise<boolean> =>
+        (await sdk.listDesigns()).find((d) => d.id === design.id)!.drcStatus!.stale;
+
+      expect(await staleReason()).toBeUndefined();
+      expect(await cardIsStale()).toBe(false);
+
+      const stamped = ctx.db.rawSql<{ provenance_json: string }>(
+        "select provenance_json from designer_drc_results where design_id = ?",
+        [design.id],
+      )[0]!.provenance_json;
+      const store = (json: string | null): void => {
+        ctx.db.rawSql(
+          "update designer_drc_results set provenance_json = ? where design_id = ?",
+          [json, design.id],
+        );
+      };
+      const restamp = (patch: Partial<DrcResultProvenance>): void =>
+        store(JSON.stringify({ ...JSON.parse(stamped), ...patch }));
+
+      const older = { engineVersion: drcEngineVersion("0.0.1") };
+      const content = { contentDigest: "c".repeat(64) };
+      const options = { optionsDigest: "o".repeat(40) };
+      const library = { rawFootprintDigest: "r".repeat(64) };
+      for (const [patch, reason, card] of [
+        [{ ...older, ...content, ...options, ...library }, "engine-changed", true],
+        [{ ...content, ...options, ...library }, "content-changed", false],
+        [{ ...options, ...library }, "options-changed", false],
+        [library, "library-changed", false],
+      ] as const) {
+        restamp(patch);
+        expect(await staleReason()).toBe(reason);
+        // The card is listed without loading any board, so it knows the reasons
+        // the row itself shows.
+        expect(await cardIsStale()).toBe(card);
+      }
+      store(null);
+      expect(await staleReason()).toBe("legacy-result");
+      expect(await cardIsStale()).toBe(true);
+
+      store(stamped);
+      expect(await staleReason()).toBeUndefined();
+      const edited = await sdk.dispatchCommand(
+        design.id,
+        envelope(design.id, "edit", {
+          type: "pcb_set_design_rules",
+          drcSeverityOverrides: { HOLE_TO_HOLE: "ignore" },
+        }),
+      );
+      expect(edited.ok).toBe(true);
+      expect(await staleReason()).toBe("revision");
+      expect(await cardIsStale()).toBe(true);
     } finally {
       setDrcWorkerFactoryForTesting(null);
       await disposeDrcWorker();

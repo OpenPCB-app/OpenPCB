@@ -14,7 +14,7 @@ import type {
 import { getTemplate } from "../../../../shared/rendering/parametric";
 import { installedIpcQualification } from "../../../../modules/library/shared/generator-qualification";
 
-/** True while the installed rendering-core is the legacy (≤ v0.1.3, manifest-less) generator. */
+/** The installed generator has no valid qualification manifest. */
 export const LEGACY_GENERATOR_INSTALLED = installedIpcQualification() === null;
 
 export function rectPad(

@@ -176,13 +176,15 @@ const ISLAND_ZONE_RING: PcbPointMm[] = [
 ];
 
 /**
- * A GND polygon zone with `islandRemoval: "always"`, the given GND traces, and
- * optionally a GND free pad that anchors the island on its own.
+ * A GND polygon zone with `islandRemoval: "always"`, the given GND traces, a GND
+ * free pad that anchors its island on its own, and optionally a keepout that
+ * splits the pour.
  */
 async function pouredWithIslandRemoval(
   label: string,
   traceSpans: ReadonlyArray<{ from: PcbPointMm; to: PcbPointMm }>,
-  anchorPadMm: PcbPointMm | null,
+  anchorPadMm: PcbPointMm,
+  splitRingMm?: PcbPointMm[],
 ) {
   const sdk = await createRuntime(label);
   const design = await sdk.createDesign({ name: label });
@@ -218,21 +220,35 @@ async function pouredWithIslandRemoval(
     ).ok,
   ).toBe(true);
 
-  if (anchorPadMm) {
+  expect(
+    (
+      await sdk.dispatchCommand(
+        design.id,
+        envelope(design.id, {
+          type: "pcb_add_free_pad",
+          centerMm: anchorPadMm,
+          rotationDeg: 0,
+          padType: "smd",
+          shape: "rect",
+          widthMm: 1,
+          heightMm: 1,
+          layer: "F.Cu",
+          netId,
+        }),
+      )
+    ).ok,
+  ).toBe(true);
+
+  if (splitRingMm) {
     expect(
       (
         await sdk.dispatchCommand(
           design.id,
           envelope(design.id, {
-            type: "pcb_add_free_pad",
-            centerMm: anchorPadMm,
-            rotationDeg: 0,
-            padType: "smd",
-            shape: "rect",
-            widthMm: 1,
-            heightMm: 1,
-            layer: "F.Cu",
-            netId,
+            type: "pcb_add_keepout",
+            layers: ["F.Cu"],
+            pointsMm: splitRingMm,
+            restrictions: POUR_ONLY,
           }),
         )
       ).ok,
@@ -313,14 +329,21 @@ describe("pcb_cleanup_pour_traces", () => {
   });
 
   test("a trace that is the only member of its island survives", async () => {
-    // The zone has no pads or vias, so the trace is the ONLY thing making the
-    // island attached; with `islandRemoval: "always"` the island goes away the
-    // moment the trace does. The pre-deletion fill says "covered", but deleting
-    // the trace would take the copper with it — trace and pour both gone.
+    // The keepout cuts the pour in two. The pad is on the other piece, so the
+    // trace is the ONLY thing making its island attached; with
+    // `islandRemoval: "always"` the island goes away the moment the trace does.
+    // The pre-deletion fill says "covered", but deleting the trace would take
+    // the copper with it — trace and pour both gone.
     const { sdk, designId } = await pouredWithIslandRemoval(
       "cleanup-pour-sole-member",
       [{ from: { x: -1, y: 0 }, to: { x: 1, y: 0 } }],
-      null,
+      { x: 3.2, y: 0 },
+      [
+        { x: 1.5, y: -5 },
+        { x: 2, y: -5 },
+        { x: 2, y: 5 },
+        { x: 1.5, y: 5 },
+      ],
     );
     expect(
       (

@@ -4,8 +4,9 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { PcbPointMm } from "../../../sdks";
-import { pointToIslandDistance } from "../../../shared/pcb-connectivity/touch";
+import { copperTouch, pointToIslandDistance } from "../../../shared/pcb-connectivity/touch";
 import { polylineToRingEdgeDistance, ringToRingEdgeDistance } from "../../../shared/pcb-geometry/pcb-clearance-geometry";
+import { boundsOfPoints } from "../../../shared/pcb-geometry/region-rings";
 import { CONNECT_EPS_MM } from "../../../shared/pcb-geometry/tolerance";
 import { intersection, polyToPathsD } from "../../../shared/rendering/copper-fill/copper-geometry-kernel";
 import { buildCopperFillIslands, type CopperFillPourParams } from "../../../shared/rendering/copper-fill/copper-fill-geometry";
@@ -87,5 +88,40 @@ describe("island membership through the edge index", () => {
   test("a pad in the middle of a hole stays out, one on the hole's edge is in", () => {
     const rings = [rect(0, 0, 10, 10), rect(0, 0, 4, 4).reverse()].map((ring) => ring.map(([x, y]) => ({ x, y })));
     expect(islandMemberKeys(rings, [{ key: "middle", poly: [rect(0, 0, 1, 1)] }, { key: "edge", poly: [rect(1.5, 0, 1, 1)] }, { key: "outside", poly: [rect(9, 0, 1, 1)] }])).toEqual(["edge"]);
+  });
+});
+
+describe("islands of two zones through the edge index", () => {
+  type Rings = readonly (readonly PcbPointMm[])[];
+  const joined = (a: Rings, b: Rings) => {
+    const item = (rings: Rings, pourIndex: number) => ({ kind: "pour" as const, key: `${pourIndex}`, netId: "GND", layer: "F.Cu" as const,
+      pourIndex, rings, memberKeys: new Set<string>(), bounds: boundsOfPoints(rings[0]!) });
+    return copperTouch(item(a, 0), item(b, 1));
+  };
+  const moved = (rings: Rings, x: number, y: number) => rings.map((ring) => ring.map((p) => ({ x: p.x + x, y: p.y + y })));
+
+  test("agrees with the plain definition on random pours", () => {
+    const count = { joined: 0, apart: 0 };
+    for (let seed = 1; seed <= 40; seed += 1) {
+      const { at } = dice(seed);
+      const islands = poured(seed).islands.map(({ rings }) => rings);
+      for (const a of islands)
+        for (const other of islands) {
+          const b = moved(other, at(-20, 20), at(-20, 20));
+          const plain = a[0]!.some((p) => pointToIslandDistance(p, b) === 0) || b[0]!.some((p) => pointToIslandDistance(p, a) === 0) ||
+            a.some((ring) => b.some((next) => ringToRingEdgeDistance(ring, next) <= CONNECT_EPS_MM));
+          expect({ seed, joined: joined(a, b) }).toEqual({ seed, joined: plain });
+          count[plain ? "joined" : "apart"] += 1;
+        }
+    }
+    expect(Math.min(count.joined, count.apart)).toBeGreaterThan(20);
+  }, 60_000);
+
+  test("two large planes side by side are told apart at once", () => {
+    const comb = Array.from({ length: 6_000 }, (_, i) => ({ x: (i >> 1) * 0.01, y: ((i + 1) >> 1) % 2 }));
+    const plane = [[...comb, { x: 30, y: -5 }, { x: 0, y: -5 }]];
+    const start = performance.now();
+    expect(joined(plane, plane.map((ring) => ring.map(({ x, y }) => ({ x, y: 2.01 - y }))))).toBe(false);
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 });

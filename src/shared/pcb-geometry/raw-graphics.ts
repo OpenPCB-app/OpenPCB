@@ -19,6 +19,7 @@
  * normaliser, so the two cannot disagree again.
  */
 import type { PcbPointMm } from "../../sdks";
+import { threePointArcChords } from "./arc-chords";
 
 /**
  * One raw point, or `null` when the value is not a usable one.
@@ -49,10 +50,25 @@ function finitePoint(x: unknown, y: unknown): PcbPointMm | null {
 }
 
 /**
- * The vertex list of a raw `poly` graphic. KiCad names it `pts`; a
- * re-serialised row may name it `points`. Unusable vertices are dropped, so a
- * partially corrupt polygon degrades to the part that parsed rather than to
- * nothing.
+ * The points of a curved polygon edge, or `null` when the entry is not one.
+ * KiCad 7+ writes it between the vertices, with both its ends:
+ * `["arc", ["start", x, y], ["mid", x, y], ["end", x, y]]`.
+ */
+function rawPolyArc(entry: unknown): PcbPointMm[] | null {
+  if (!Array.isArray(entry) || entry[0] !== "arc") return null;
+  const at = (tag: string): PcbPointMm | null =>
+    rawPointMm(entry.find((part) => Array.isArray(part) && part[0] === tag));
+  const [start, mid, end] = [at("start"), at("mid"), at("end")];
+  return start && mid && end
+    ? [start, ...threePointArcChords(start, mid, end)]
+    : null;
+}
+
+/**
+ * The vertex list of a raw `poly` graphic, curved edges as chords. KiCad names
+ * it `pts`; a re-serialised row may name it `points`. Unusable vertices are
+ * dropped, so a partially corrupt polygon degrades to the part that parsed
+ * rather than to nothing.
  */
 export function rawPolyPoints(data: Record<string, unknown>): PcbPointMm[] {
   const raw = Array.isArray(data.pts)
@@ -65,6 +81,7 @@ export function rawPolyPoints(data: Record<string, unknown>): PcbPointMm[] {
   for (const entry of raw) {
     const p = rawPointMm(entry);
     if (p) out.push(p);
+    else out.push(...(rawPolyArc(entry) ?? []));
   }
   return out;
 }

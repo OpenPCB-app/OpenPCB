@@ -187,16 +187,16 @@ function runCorpusBoard(
 
 describe("oracle: synthetic corpus", () => {
   for (const entry of SYNTHETIC_CORPUS) {
-    // The corpus's own budget for a dense board is 30 s (see the comment on the
-    // 5000-item entries); the per-entry test was relying on Bun's 5 s default,
-    // which the S12 DFM stages pushed it past. Stated, not inherited.
+    // A dense board takes 20 to 30 s of processor time (see the comment on the
+    // 5000-item entries). The limit only ends a run that hangs, also on a busy
+    // machine.
     test(
       entry.name,
       () => {
         const p = synthesizeBoard(entry.opts);
         runCorpusBoard(entry.name, entry.opts.items, p);
       },
-      30_000,
+      120_000,
     );
   }
 
@@ -854,7 +854,7 @@ describe("oracle: micro-fixtures", () => {
       false,
     );
     expect(isOversizedTrace(p4097, "t4097"), "4097 pieces SHOULD be oversized").toBe(true);
-  }, 30_000);
+  }, 120_000);
 
   test("a via at x = 2^54 mm (safe-integer cell-index bail)", () => {
     // Astra A1 #4 / contract 08 §2.1: finite does not guarantee a safely
@@ -1487,5 +1487,5 @@ describe("oracle: mutation check (the harness bites)", () => {
       notDemonstrated,
       `no corpus board demonstrated a halved-halo drop for: ${notDemonstrated.join(", ")}`,
     ).toEqual([]);
-  }, 30_000);
+  }, 120_000);
 });

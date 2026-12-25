@@ -8,6 +8,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { runDrc } from "../../../modules/designer/backend/drc/drc-engine";
+import { createDefaultPcbBoardSettings } from "../../../modules/designer/backend/pcb/pcb-defaults";
 import type {
   DesignerPcbProjection,
   DrcViolation,
@@ -22,6 +23,7 @@ import {
 } from "../../../shared/rendering/copper-fill/copper-fill-geometry";
 import {
   boardWithRules,
+  FIXTURE_TS,
   freeHole,
   freePad,
   projection,
@@ -161,6 +163,7 @@ describe("COPPER_TO_HOLE — copper against a non-plated drill", () => {
       { copperToBoardEdgeMm: 0.5 },
     );
     expect(foreign).toHaveLength(1);
+    expect(foreign[0]!.message).toMatch(/^Trace .*runs \d\.\d{3} mm into a non-plated hole \(min 0\.500 mm\)$/);
     // `fp:fp` sorts before `t:t` (canonical orientation, 06 §7).
     expect(foreign[0]!.anchors).toEqual([
       { kind: "freePad", freePadId: "fp" },
@@ -231,6 +234,26 @@ describe("COPPER_TO_HOLE — copper against a non-plated drill", () => {
   });
 });
 
+describe("COPPER_TO_HOLE — the value a new board starts with", () => {
+  test("a new board takes 0.25 mm around a peg, not the edge distance", () => {
+    const fresh = createDefaultPcbBoardSettings(FIXTURE_TS);
+    const near = (gapMm: number): DrcViolation[] => {
+      const y = HOLE_D / 2 + HALF + gapMm;
+      return holes(
+        runDrc(
+          projection({
+            board: fresh,
+            traces: [trace("t", "n1", [[-5, y], [5, y]], { widthMm: 0.25 })],
+            freeHoles: [freeHole("h", { x: 0, y: 0 }, HOLE_D)],
+          }),
+        ),
+      );
+    };
+    expect(near(0.3)).toEqual([]);
+    expect(near(0.2)[0]!.requiredMm).toBe(0.25);
+  });
+});
+
 // --- the pour side of the same number ---------------------------------------
 
 const POUR_OUTLINE: PcbBoardOutline = {
@@ -243,9 +266,8 @@ const HOLE_AT: PcbPointMm = { x: 10, y: 10 };
 
 /**
  * Exact-geometry pour of a bare plane around one drilled obstacle: the closest
- * approach of any poured ring to the drill centre. With no fillet, no
- * min-thickness open and a zero zone clearance, only the drill's own halo
- * shapes that number.
+ * approach of any poured ring to the drill centre. With no min-thickness open
+ * and a zero zone clearance, only the drill's own halo shapes that number.
  */
 function planeAround(
   params: Pick<CopperFillPourParams, "copperToBoardEdgeMm"> &
@@ -264,7 +286,6 @@ function planeAround(
     padNetIds: new Map(),
     clearanceMm: 0,
     clearanceForItem: () => 0,
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
     minIslandAreaMm2: 0,
     freeHoles: params.freeHoles ?? [freeHole("h", HOLE_AT, HOLE_D)],

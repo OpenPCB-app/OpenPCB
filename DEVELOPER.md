@@ -91,7 +91,7 @@ per-package GitHub tags.
 | `@openpcb/opclib-pack`    | `src/modules/library/backend/sync/{opclib-reader,canonical-json,types}.ts`, `.../import/archive/extract-zip.ts`          | `.opclib` pack/unpack, canonical JSON, ZIP extraction, manifest validation |
 | `@openpcb/step-to-glb`    | `src/modules/library/frontend/three-d/*`                                                                                 | STEP → GLB conversion in a Web Worker                                    |
 | `@openpcb/kicad-parsers`  | imported directly, no shim                                                                                               | KiCad s-expression / symbol / footprint parsers                          |
-| `@openpcb/r3f-eda-canvas` | installed but **not integrated** — `src/shared/frontend/canvas/` is still in-tree                                        | R3F canvas engine, primitives, scene renderers                           |
+| `@openpcb/r3f-eda-canvas` | most files of `src/shared/frontend/canvas/`; in-tree are `guides/`, `EDAText`, `GridShader` and the four wrappers over `arcs-as-lines.ts` | R3F canvas engine, primitives, scene renderers |
 
 To change any of that behaviour, change it in the `shared/` repo, publish a tag and re-pin here.
 For local iteration against a sibling checkout: `npm run shared:link`, `npm run shared:status`,

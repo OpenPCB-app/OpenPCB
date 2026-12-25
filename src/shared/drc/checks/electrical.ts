@@ -1,4 +1,5 @@
 import type { PcbNetClass } from "../../../sdks/designer";
+import { copperWeightOn } from "../fab-presets";
 import { isInternalCopperLayer, requiredTraceWidthMm } from "../ipc2221-spacing";
 import { below, type DrcContext, type LegalityContext } from "../drc-context";
 import type { ItemSet } from "./clearance-judge";
@@ -45,10 +46,7 @@ export function currentItems(
     problems.some((p) => p.ruleId === `netClass:${cls.id}:currentA`);
 
   const board = ctx.board;
-  const elec = board.designRules.electrical;
-  const tempRiseC = elec?.tempRiseC ?? 10;
-  const outerOz = elec?.copperWeightOz ?? 1;
-  const innerOz = elec?.innerCopperWeightOz ?? outerOz;
+  const tempRiseC = board.designRules.electrical?.tempRiseC ?? 10;
   const classById = new Map(board.netClasses.map((c) => [c.id, c]));
 
   for (const t of items.traces) {
@@ -61,12 +59,12 @@ export function currentItems(
     // skipped, never a throw out of the helper.
     if (!(currentA > 0) || !Number.isFinite(currentA)) continue;
     const internal = isInternalCopperLayer(t.layer);
-    const oz = internal ? innerOz : outerOz;
+    const { oz, declared } = copperWeightOn(t.layer, board);
     const req = requiredTraceWidthMm(currentA, tempRiseC, oz, internal);
     if (!below(t.widthMm, req)) continue;
     opts.out.push({
       code: "TRACE_CURRENT_WIDTH",
-      message: `Trace ${t.widthMm.toFixed(3)} mm is below the IPC-2221 minimum ${req.toFixed(3)} mm for ${currentA} A at ${tempRiseC} °C rise on ${oz} oz ${internal ? "inner" : "outer"} copper, assuming every segment carries the full class current`,
+      message: `Trace ${t.widthMm.toFixed(3)} mm is below the IPC-2221 minimum ${req.toFixed(3)} mm for ${currentA} A at ${tempRiseC} °C rise on ${oz} oz ${internal ? "inner" : "outer"} copper${declared ? "" : " (assumed: the board declares no weight)"}, assuming every segment carries the full class current`,
       anchors: [{ kind: "trace", traceId: t.id }],
       locationMm: t.mid,
       layer: t.layer,

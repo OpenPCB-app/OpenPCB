@@ -115,6 +115,10 @@ export function stdioServer(
 
 export const MCP_SERVER_NAME = "openpcb";
 
+/** The plugin with this app's skills, in the marketplace that `resources/claude-plugin` is. */
+export const MARKETPLACE = "openpcb-desktop";
+export const PLUGIN = `openpcb@${MARKETPLACE}`;
+
 /**
  * Arguments of `claude` that register the server for every project.
  *
@@ -128,19 +132,39 @@ export function claudeAddArgs(server: StdioServer): string[] {
 }
 
 function shellWord(platform: LauncherPlatform, value: string): string {
-  if (/^[A-Za-z0-9_./:\\=-]+$/.test(value) && (platform === "win32" || !value.includes("\\"))) return value;
+  if (/^[A-Za-z0-9_./:\\@=-]+$/.test(value) && (platform === "win32" || !value.includes("\\"))) return value;
   return platform === "win32" ? `'${value.replace(/'/g, "''")}'` : shQuote(value);
 }
 
-export function mcpSnippets(platform: LauncherPlatform, server: StdioServer): McpSnippet[] {
+/** Commands of `codex` that add the server and, when this app has them, the skills. Checked with codex-cli 0.180.0. */
+function codexCommands(server: StdioServer, skillsDir: string | null): string[][] {
+  const env = Object.entries(server.env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+  const add = ["codex", "mcp", "add", MCP_SERVER_NAME, ...env, "--", server.command, ...server.args];
+  if (!skillsDir) return [add];
+  return [add, ["codex", "plugin", "marketplace", "add", skillsDir], ["codex", "plugin", "add", PLUGIN]];
+}
+
+export function mcpSnippets(
+  platform: LauncherPlatform,
+  server: StdioServer,
+  skillsDir: string | null = null,
+): McpSnippet[] {
   const { command, args, env } = server;
   const entry = { command, args, ...(Object.keys(env).length > 0 ? { env } : {}) };
+  const line = (words: string[]) => words.map((word) => shellWord(platform, word)).join(" ");
+  const terminal = platform === "win32" ? "PowerShell" : "a terminal";
   return [
     {
       id: "claude-code",
       label: "Claude Code",
-      hint: `Adds OpenPCB for every project. Run it in ${platform === "win32" ? "PowerShell" : "a terminal"}.`,
-      value: ["claude", ...claudeAddArgs(server).map((arg) => shellWord(platform, arg))].join(" "),
+      hint: `Adds OpenPCB for every project. Run it in ${terminal}.`,
+      value: line(["claude", ...claudeAddArgs(server)]),
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      hint: `Adds OpenPCB${skillsDir ? " and its skills" : ""} for every project. Run it in ${terminal}${skillsDir ? ", and again after an update of OpenPCB" : ""}.`,
+      value: codexCommands(server, skillsDir).map(line).join("\n"),
     },
     {
       id: "claude-desktop",

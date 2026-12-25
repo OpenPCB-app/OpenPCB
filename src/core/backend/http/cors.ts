@@ -23,7 +23,7 @@ export const BASE_CORS_HEADERS: Record<string, string> = {
   // bundle-name and warning-count metadata are readable from packaged
   // Electron (cross-origin to backend localhost).
   "Access-Control-Expose-Headers":
-    "Content-Disposition, X-OpenPCB-Bundle-Name, X-OpenPCB-Warnings, X-Request-Id, Mcp-Session-Id",
+    "Content-Disposition, X-OpenPCB-Bundle-Name, X-OpenPCB-Warnings, X-OpenPCB-DRC, X-Request-Id, Mcp-Session-Id",
   Vary: "Origin",
 };
 

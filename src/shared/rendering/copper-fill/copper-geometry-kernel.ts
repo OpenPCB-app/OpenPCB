@@ -44,7 +44,9 @@ export const PRECISION = 4; // 1e4 units/mm — 0.1 µm grid (matches legacy CLI
 // Round-join chord error at routing zoom. Exported so the pour can compensate:
 // the polygonal offset's chords lie INSIDE the ideal Minkowski offset by up to
 // this amount, so clearance offsets must over-shoot by ~this to stay exact.
-export const ARC_TOLERANCE_MM = 0.005;
+// Both sides of a neck pay for it: at 0.005 an imported plane fell apart where
+// KiCad's holds.
+export const ARC_TOLERANCE_MM = 0.002;
 const MITER_LIMIT = 2;
 
 // --- mm ⇄ Clipper PathsD converters ----------------------------------------
@@ -157,8 +159,8 @@ export function offsetRound(paths: PathsD, deltaMm: number): PathsD {
 
 /**
  * Round offset at a CALLER-CHOSEN arc tolerance (DFM contract 11 §5.2). The
- * pour's {@link ARC_TOLERANCE_MM} (0.005 mm) turns the round join at a ~0.05 mm
- * erosion radius into a 7-gon — far too coarse to decide a 0.1 mm connection
+ * pour's {@link ARC_TOLERANCE_MM} (0.002 mm) turns the round join at a ~0.05 mm
+ * erosion radius into an 11-gon — far too coarse to decide a 0.1 mm connection
  * width — and lowering the pour's constant would re-bake every pour golden. So
  * the copper-shape kernel gets its own tolerance and shares everything else:
  * the 0.1 µm grid, the miter limit and the fail-closed {@link runOp}.
@@ -227,18 +229,6 @@ export function perimeter(paths: PathsD): number {
 /** Inflate/deflate chamfering corners — KiCad's min-thickness deflate join. */
 export function offsetChamfer(paths: PathsD, deltaMm: number): PathsD {
   return offset(paths, deltaMm, JoinType.Bevel);
-}
-
-/**
- * Aesthetic, clearance-SAFE corner rounding: a round morphological opening
- * (deflate then inflate, both round). Anti-extensive — `result ⊆ input` — so it
- * only *removes* copper at convex corners and never grows into a clearance gap.
- * Concave (clearance-gap-side) corners are rounded upstream by round-inflating
- * the obstacles, not here.
- */
-export function removeOnlyFillet(paths: PathsD, radiusMm: number): PathsD {
-  if (radiusMm <= 0 || paths.length === 0) return paths;
-  return offsetRound(offsetRound(paths, -radiusMm), radiusMm);
 }
 
 /** Absolute area (mm²) of a flat ring set (outers minus holes, sign-aware). */

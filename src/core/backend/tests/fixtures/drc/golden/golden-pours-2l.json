@@ -1082,6 +1082,58 @@
      "rotationDeg": 0
     }
    ]
+  },
+  {
+   "id": "P_STARVED",
+   "reference": "P_STARVED",
+   "positionMm": {
+    "x": -17.5,
+    "y": -1.8
+   },
+   "rotationDeg": 0,
+   "mirrored": false,
+   "layer": "F.Cu",
+   "pads": [
+    {
+     "id": "p1",
+     "number": "1",
+     "shape": "rect",
+     "centerMm": {
+      "x": 0,
+      "y": 0
+     },
+     "widthMm": 1.7,
+     "heightMm": 1.7,
+     "rotationDeg": 0,
+     "drillDiameterMm": 1.0
+    }
+   ]
+  },
+  {
+   "id": "P_FED",
+   "reference": "P_FED",
+   "positionMm": {
+    "x": -12.5,
+    "y": -1.8
+   },
+   "rotationDeg": 0,
+   "mirrored": false,
+   "layer": "F.Cu",
+   "pads": [
+    {
+     "id": "p1",
+     "number": "1",
+     "shape": "circle",
+     "centerMm": {
+      "x": 0,
+      "y": 0
+     },
+     "widthMm": 1.7,
+     "heightMm": 1.7,
+     "rotationDeg": 0,
+     "drillDiameterMm": 1.0
+    }
+   ]
   }
  ],
  "padNets": {
@@ -1110,7 +1162,9 @@
   "P_NC|1": "nc",
   "P_ND|1": "nd",
   "P_NA2|1": "na",
-  "P_B|1": "nb"
+  "P_B|1": "nb",
+  "P_STARVED|1": "s12",
+  "P_FED|1": "s12"
  },
  "traces": [
   {
@@ -1297,6 +1351,57 @@
     [
      24000000,
      -3000000
+    ]
+   ]
+  },
+  {
+   "id": "t_blk_n",
+   "netId": "s11",
+   "netClassId": "default",
+   "layer": "F.Cu",
+   "widthMm": 0.25,
+   "pointsNm": [
+    [
+     -18400000,
+     -350000
+    ],
+    [
+     -16600000,
+     -350000
+    ]
+   ]
+  },
+  {
+   "id": "t_blk_s",
+   "netId": "s11",
+   "netClassId": "default",
+   "layer": "F.Cu",
+   "widthMm": 0.25,
+   "pointsNm": [
+    [
+     -18400000,
+     -3250000
+    ],
+    [
+     -16600000,
+     -3250000
+    ]
+   ]
+  },
+  {
+   "id": "t_blk_w",
+   "netId": "s11",
+   "netClassId": "default",
+   "layer": "F.Cu",
+   "widthMm": 0.25,
+   "pointsNm": [
+    [
+     -18950000,
+     -2700000
+    ],
+    [
+     -18950000,
+     -900000
     ]
    ]
   }
@@ -1884,6 +1989,38 @@
     ]
    },
    "priority": 1
+  },
+  {
+   "id": "z_starved",
+   "name": "STARVED",
+   "enabled": true,
+   "lockedAt": null,
+   "layer": "F.Cu",
+   "netId": "s12",
+   "netName": null,
+   "region": {
+    "kind": "polygon",
+    "pointsMm": [
+     {
+      "x": -21,
+      "y": -5
+     },
+     {
+      "x": -10.5,
+      "y": -5
+     },
+     {
+      "x": -10.5,
+      "y": 1.2
+     },
+     {
+      "x": -21,
+      "y": 1.2
+     }
+    ]
+   },
+   "priority": 4,
+   "padConnection": "thermal"
   }
  ],
  "keepouts": [

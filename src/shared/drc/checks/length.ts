@@ -79,6 +79,7 @@ export function checkLength(ctx: DrcContext): DrcViolationDraft[] {
       const netName = ctx.netNames[netId] ?? netId;
       out.push({
         code: "NET_LENGTH_UNDEFINED",
+        ...(path.locationMm ? { locationMm: path.locationMm } : {}),
         message:
           `Net ${netName} has no single routed length — ` +
           `${undefinedReasonText(path.reason)}; the '${group.name}' ` +
@@ -136,7 +137,7 @@ export function checkLength(ctx: DrcContext): DrcViolationDraft[] {
 export function undefinedReasonText(reason: string): string {
   switch (reason) {
     case "loop":
-      return "its copper offers more than one route between the terminals (loop)";
+      return "its copper offers more than one route between the terminals (loop). Inspect the redundant path and reroute as a single connection before tuning";
     case "pour":
       return "a copper pour bypasses the route (pour)";
     case "via":

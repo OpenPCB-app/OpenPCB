@@ -6,12 +6,9 @@ import type {
   PcbViewSide,
 } from "../../../../sdks";
 import { copperLayersForCount } from "../../../../sdks";
-import { PCB_LAYER_LABELS } from "../../../../shared/frontend/canvas/layers";
+import { layerName } from "./pcb-layer-name";
 import { copperLayerColor } from "./pcb-layer-colors";
 import { PcbSideModeButton } from "./PcbSideModeButton";
-
-/** Inner layers past In2 have no label of their own and show their id. */
-const LAYER_LABELS = PCB_LAYER_LABELS as Record<string, string | undefined>;
 
 interface PcbLayerTabStripProps {
   activeLayer: PcbCopperLayerId;
@@ -49,7 +46,7 @@ export function PcbLayerTabStrip({
       </span>
       {copperLayersForCount(layerCount).map((layer) => {
         const active = layer === activeLayer;
-        const label = LAYER_LABELS[layer] ?? layer;
+        const label = layerName(layer);
         return (
           <button
             key={layer}

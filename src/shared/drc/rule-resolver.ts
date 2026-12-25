@@ -8,7 +8,8 @@
  *   1. Explicit tier — enabled, valid rules in ORDER (priority desc, array
  *      index asc); the FIRST whose scopes all match wins and CAN relax below
  *      the implicit tier.
- *   2. Implicit tier — max(board[pairKind], netClass(a), netClass(b)).
+ *   2. Implicit tier — max(board[pairKind], netClass(a), netClass(b)), but no
+ *      more than the stated gap between the two nets of a differential pair.
  *   3. Absolute floor — max(value, minimums.clearanceMm ?? 0).
  *
  * Scalar kinds share the shape with the board minimum as their floor, so a
@@ -31,6 +32,7 @@ import {
 import { pointInPolygon, pointToRingEdgeDistance } from "../pcb-geometry/pcb-clearance-geometry";
 import { boundsMeet, type RingBounds } from "../pcb-geometry/region-rings";
 import { GEOM_EPS_MM } from "../pcb-geometry/tolerance";
+import { pairGapByNet } from "./diff-pair-resolver";
 import {
   boardClearanceByPairKind,
   boardMinimumFor,
@@ -247,7 +249,7 @@ export function createRuleResolver(
 
   const classIdByNet = new Map<string, string>();
   const netClassIdOf = (netId: string | null): string => {
-    // A null net has no class: no scope matches it and it contributes 0 (§4.5).
+    // A null net has no class: no scope matches it (§4.5).
     if (!netId) return "";
     const cached = classIdByNet.get(netId);
     if (cached !== undefined) return cached;
@@ -263,7 +265,8 @@ export function createRuleResolver(
 
   const clearanceByNet = new Map<string, number>();
   const netClassClearanceMm = (netId: string | null): number => {
-    if (!netId) return 0;
+    // Copper without a net keeps the distance of a net without a class.
+    if (!netId) return board.netClasses[0]?.clearanceMm ?? 0;
     const cached = clearanceByNet.get(netId);
     if (cached !== undefined) return cached;
     const value = classById.get(netClassIdOf(netId))?.clearanceMm ?? 0;
@@ -296,6 +299,12 @@ export function createRuleResolver(
     return mask;
   };
 
+  const pairGaps = pairGapByNet(
+    board,
+    netNames,
+    (netId) => classById.get(netClassIdOf(netId)) ?? null,
+  );
+
   /**
    * The implicit tier of a pair, unfloored (§4 step 2). The ONE expression
    * `resolveWithMasks` falls back to and `clearanceBound` maxes over, so the
@@ -305,12 +314,17 @@ export function createRuleResolver(
     pairKind: DrcPairKind,
     aNetId: string | null,
     bNetId: string | null,
-  ): number =>
-    Math.max(
+  ): number => {
+    const mm = Math.max(
       boardClearance[pairKind] ?? 0,
       netClassClearanceMm(aNetId),
       netClassClearanceMm(bNetId),
     );
+    const pair = aNetId === null ? undefined : pairGaps.get(aNetId);
+    return pair !== undefined && pair.partnerNetId === bNetId && !POUR_KINDS.has(pairKind)
+      ? Math.min(mm, pair.gapMm)
+      : mm;
+  };
 
   // The board's voltage model (13 §2), built once beside the rule table.
   const voltages = buildVoltageModel(board, netClassIdOf);

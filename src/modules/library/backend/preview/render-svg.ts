@@ -312,7 +312,8 @@ function arcToSvgPath(
   const cross =
     (mid.x - start.x) * (end.y - start.y) -
     (mid.y - start.y) * (end.x - start.x);
-  const sweepFlag = cross > 0 ? 0 : 1;
+  // SVG's sweep flag is set where the angle grows in the coordinates of the path.
+  const sweepFlag = cross > 0 ? 1 : 0;
   // large-arc = does the arc through `mid` cover more than 180°?
   const angSE = signedAngle(c, start, end);
   const angSM = signedAngle(c, start, mid);

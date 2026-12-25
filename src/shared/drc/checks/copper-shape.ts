@@ -19,7 +19,10 @@ import {
   DEFAULT_SLIVER_MIN_LENGTH_MM,
   DEFAULT_SLIVER_WIDTH_MM,
   EROSION_MARGIN_MM,
+  type CopperNeck,
+  type CopperShapeBudgets,
   type CopperShapeItem,
+  type CopperSliver,
   type CopperUnit,
   type CopperUnitSkip,
   type ShapeTruncation,
@@ -29,6 +32,7 @@ import {
   buildTraceSegmentStadium,
   type ClipperRing,
 } from "../../rendering/copper-fill/copper-fill-trace-geometry";
+import { ContentCache } from "../../rendering/copper-fill/content-cache";
 import { ensureCcwRing } from "../../pcb-geometry/ring-utils";
 import { GEOM_EPS_MM } from "../../pcb-geometry/tolerance";
 import {
@@ -39,6 +43,7 @@ import {
 } from "../../pcb-geometry/segment-predicates";
 import { segmentClosestPoints } from "../../pcb-geometry/pcb-trace-geometry";
 import { pointInPolygon } from "../../pcb-geometry/pcb-clearance-geometry";
+import { traceArc } from "../../pcb-connectivity/trace-arc";
 import type { RingBounds } from "../../pcb-geometry/pad-outline";
 import type { DrcContext, DrcTrace } from "../drc-context";
 import type { DrcViolationDraft } from "../types";
@@ -67,17 +72,13 @@ import { anchorKey } from "../violation-id";
 export function checkCopperShape(ctx: DrcContext): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];
   const dfm = ctx.designRules.dfm;
-  // `w` is capped by the board's own minimum trace width (§5.1): a web as wide
-  // as the narrowest trace the board allows is never a neck, however small the
-  // configured sliver width is.
-  const w = Math.min(
-    optLength(dfm?.sliverWidthMm) ?? DEFAULT_SLIVER_WIDTH_MM,
-    ctx.designRules.minimums.traceWidthMm,
-  );
+  const w = webWidthMm(ctx);
   const radiusMm = w / 2 - EROSION_MARGIN_MM;
   if (radiusMm > 0) {
+    // Twice the width, so that the corner of a square pad is no sliver.
     const minLengthMm =
-      optLength(dfm?.sliverMinLengthMm) ?? DEFAULT_SLIVER_MIN_LENGTH_MM;
+      optLength(dfm?.sliverMinLengthMm) ??
+      Math.max(DEFAULT_SLIVER_MIN_LENGTH_MM, 2 * w);
     for (const draft of shapeDrafts(ctx, w, radiusMm, minLengthMm)) {
       out.push(draft);
     }
@@ -91,10 +92,41 @@ export function checkCopperShape(ctx: DrcContext): DrcViolationDraft[] {
       anchors: [{ kind: "boardEdge" }],
     });
   }
-  const limitDeg =
-    optAngleDeg(dfm?.acuteAngleDeg) ?? DEFAULT_ACUTE_ANGLE_DEG;
+  const limitDeg = optAngleDeg(dfm?.acuteAngleDeg) ?? DEFAULT_ACUTE_ANGLE_DEG;
   for (const draft of junctionDrafts(ctx, limitDeg)) out.push(draft);
   return out;
+}
+
+/**
+ * The `COPPER_CONNECTION_WIDTH` findings of the given nets alone: the autorouter
+ * asks after every refill whether its copper left a zone too narrow somewhere
+ * (contract 16 §5), and has no use for the rest of the check.
+ */
+export function copperNecks(
+  ctx: DrcContext,
+  netIds: ReadonlySet<string>,
+): DrcViolationDraft[] {
+  const w = webWidthMm(ctx);
+  const radiusMm = w / 2 - EROSION_MARGIN_MM;
+  if (radiusMm <= 0) return [];
+  return shapeDrafts(ctx, w, radiusMm, Infinity, netIds).filter(
+    (draft) => draft.code === "COPPER_CONNECTION_WIDTH",
+  );
+}
+
+/**
+ * The default width is capped by the board's own minimum trace width (§5.1): a
+ * web as wide as the narrowest trace the board allows is no neck, unless the
+ * board asks for more. A minimum of 0 (KiCad's default) caps nothing.
+ */
+function webWidthMm(ctx: DrcContext): number {
+  return (
+    optLength(ctx.designRules.dfm?.sliverWidthMm) ??
+    Math.min(
+      DEFAULT_SLIVER_WIDTH_MM,
+      optLength(ctx.designRules.minimums.traceWidthMm) ?? Infinity,
+    )
+  );
 }
 
 /**
@@ -122,6 +154,7 @@ function shapeDrafts(
   w: number,
   radiusMm: number,
   minLengthMm: number,
+  netIds?: ReadonlySet<string>,
 ): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];
   const budgets = ctx.copperShapeBudgets;
@@ -129,6 +162,11 @@ function shapeDrafts(
   const skipped: CopperUnitSkip[] = [];
   for (const layer of stackup(ctx)) {
     const { byNet, nullNet } = layerItems(ctx, layer);
+    if (netIds) {
+      for (const netId of byNet.keys()) {
+        if (!netIds.has(netId)) byNet.delete(netId);
+      }
+    }
     if (byNet.size === 0 && nullNet.length === 0) continue;
     const built = buildCopperUnits({
       layer,
@@ -200,29 +238,53 @@ function skipReason(
   return "the copper kernel refused the geometry";
 }
 
-function unitDrafts(
-  ctx: DrcContext,
+/** What was found in one unit: numbers and places, which its name does not change. */
+interface UnitFindings {
+  necks: CopperNeck[];
+  slivers: CopperSliver[];
+  unlocated: number;
+  lowerBound: boolean;
+  truncation: ShapeTruncation;
+  unexamined: number;
+  groupCount: number;
+}
+
+/**
+ * The erosions of a plane are the slowest part of a whole check, and an edit
+ * leaves most units as they were. The key is everything the search reads.
+ */
+const examined = new ContentCache<UnitFindings>({
+  maxBytes: 64 * 1024 * 1024,
+  minEntries: 32,
+});
+/** A finding with its place, roughly. */
+const BYTES_PER_FINDING = 128;
+
+function examineUnit(
   unit: CopperUnit,
-  w: number,
+  budgets: CopperShapeBudgets,
   radiusMm: number,
   minLengthMm: number,
   tick: () => void,
-): DrcViolationDraft[] {
-  const out: DrcViolationDraft[] = [];
-  const budgets = ctx.copperShapeBudgets;
+): UnitFindings {
+  const key = JSON.stringify([unit.paths, budgets, radiusMm, minLengthMm]);
+  const known = examined.get(key);
+  if (known) return known;
   // ONE erosion budget for the whole unit (§5.5), shared by every group.
   const budget = { remaining: budgets.maxErosionsPerUnit };
   // ONE geometric work allowance for the whole unit, like the erosions.
   const work = { remaining: budgets.maxEdgeComparisonsPerUnit, tick };
-  const label = unitLabel(ctx, unit.netId);
-  let unlocated = 0;
-  let lowerBound = false;
-  let truncation: ShapeTruncation = "none";
-  let unexamined = 0;
-  let groupCount = 0;
-
+  const out: UnitFindings = {
+    necks: [],
+    slivers: [],
+    unlocated: 0,
+    lowerBound: false,
+    truncation: "none",
+    unexamined: 0,
+    groupCount: 0,
+  };
   for (const group of groupComponents(unit.paths, work)) {
-    groupCount += 1;
+    out.groupCount += 1;
     const found = analyseGroup(group, radiusMm, {
       budgets,
       budget,
@@ -231,37 +293,59 @@ function unitDrafts(
       tick,
     });
     if (!found.examined) {
-      unexamined += 1;
+      out.unexamined += 1;
       continue;
     }
-    unlocated += found.unlocatedCount;
-    if (found.unlocatedIsLowerBound) lowerBound = true;
-    if (found.truncation !== "none" && truncation === "none") {
-      truncation = found.truncation;
-    }
-    for (const neck of found.necks) {
-      out.push({
-        code: "COPPER_CONNECTION_WIDTH",
-        message: `Copper on ${label} narrows to ≈${neck.widthMm.toFixed(3)} mm (< ${w.toFixed(3)} mm) at ${point(neck.locationMm)}`,
-        anchors: [unit.anchor],
-        locationMm: neck.locationMm,
-        layer: unit.layer,
-        measuredMm: neck.widthMm,
-        requiredMm: w,
-      });
-    }
-    for (const sliver of found.slivers) {
-      out.push({
-        code: "COPPER_SLIVER",
-        message: `Copper sliver on ${label}: ≈${sliver.thicknessMm.toFixed(3)} mm thick, ${sliver.lengthMm.toFixed(1)} mm long`,
-        anchors: [unit.anchor],
-        locationMm: sliver.locationMm,
-        layer: unit.layer,
-        measuredMm: sliver.thicknessMm,
-        requiredMm: w,
-      });
-    }
+    out.unlocated += found.unlocatedCount;
+    if (found.unlocatedIsLowerBound) out.lowerBound = true;
+    if (out.truncation === "none") out.truncation = found.truncation;
+    out.necks.push(...found.necks);
+    out.slivers.push(...found.slivers);
   }
+  const findings = out.necks.length + out.slivers.length;
+  examined.set(key, out, findings * BYTES_PER_FINDING);
+  return out;
+}
+
+function unitDrafts(
+  ctx: DrcContext,
+  unit: CopperUnit,
+  w: number,
+  radiusMm: number,
+  minLengthMm: number,
+  tick: () => void,
+): DrcViolationDraft[] {
+  const budgets = ctx.copperShapeBudgets;
+  const label = unitLabel(ctx, unit.netId);
+  const {
+    necks,
+    slivers,
+    unlocated,
+    lowerBound,
+    truncation,
+    unexamined,
+    groupCount,
+  } = examineUnit(unit, budgets, radiusMm, minLengthMm, tick);
+  const out: DrcViolationDraft[] = [
+    ...necks.map(({ widthMm, locationMm }) => ({
+      code: "COPPER_CONNECTION_WIDTH" as const,
+      message: `Copper on ${label} narrows to ≈${widthMm.toFixed(3)} mm (< ${w.toFixed(3)} mm) at ${point(locationMm)}`,
+      anchors: [unit.anchor],
+      locationMm,
+      layer: unit.layer,
+      measuredMm: widthMm,
+      requiredMm: w,
+    })),
+    ...slivers.map(({ thicknessMm, lengthMm, locationMm }) => ({
+      code: "COPPER_SLIVER" as const,
+      message: `Copper sliver on ${label}: ≈${thicknessMm.toFixed(3)} mm thick, ${lengthMm.toFixed(1)} mm long`,
+      anchors: [unit.anchor],
+      locationMm,
+      layer: unit.layer,
+      measuredMm: thicknessMm,
+      requiredMm: w,
+    })),
+  ];
 
   // Truncation is EXPLICIT, never a completeness claim (§5.5), and it NAMES
   // what stopped it (R2 #8): a neck cap drops a known number of located
@@ -362,7 +446,12 @@ function layerItems(ctx: DrcContext, layer: PcbCopperLayerId): LayerItems {
     }
     // A one-point trace still carries a cap's worth of copper.
     if (trace.pointsMm.length === 1) {
-      const ring = buildDiscRing(trace.pointsMm[0]!, trace.halfWidthMm, 32, true);
+      const ring = buildDiscRing(
+        trace.pointsMm[0]!,
+        trace.halfWidthMm,
+        32,
+        true,
+      );
       add(trace.netId, {
         key: `${key}|00000000`,
         anchor,
@@ -378,7 +467,13 @@ function layerItems(ctx: DrcContext, layer: PcbCopperLayerId): LayerItems {
     add(via.netId, {
       key: anchorKey(anchor),
       anchor,
-      rings: [ccw(fromClipperRing(buildDiscRing(via.center, via.radiusMm, undefined, true)))],
+      rings: [
+        ccw(
+          fromClipperRing(
+            buildDiscRing(via.center, via.radiusMm, undefined, true),
+          ),
+        ),
+      ],
     });
   }
 
@@ -446,10 +541,15 @@ interface JunctionEvent {
   angleDeg: number;
 }
 
-function junctionDrafts(ctx: DrcContext, limitDeg: number): DrcViolationDraft[] {
+function junctionDrafts(
+  ctx: DrcContext,
+  limitDeg: number,
+): DrcViolationDraft[] {
   const out: DrcViolationDraft[] = [];
   const cover = coverIndex(ctx);
-  const keys = ctx.traces.map((t) => anchorKey({ kind: "trace", traceId: t.id }));
+  const keys = ctx.traces.map((t) =>
+    anchorKey({ kind: "trace", traceId: t.id }),
+  );
 
   const emitAcute = (
     trace: DrcTrace,
@@ -474,7 +574,10 @@ function junctionDrafts(ctx: DrcContext, limitDeg: number): DrcViolationDraft[] 
     });
   };
 
-  const emitOverlap = (layer: PcbCopperLayerId, overlap: OverlapEvent): void => {
+  const emitOverlap = (
+    layer: PcbCopperLayerId,
+    overlap: OverlapEvent,
+  ): void => {
     out.push({
       code: "TRACE_OVERLAP",
       message: `Traces on ${layer} run over each other for ${overlap.lengthMm.toFixed(3)} mm at ${point(overlap.locationMm)}`,
@@ -505,7 +608,8 @@ function junctionDrafts(ctx: DrcContext, limitDeg: number): DrcViolationDraft[] 
       if (!netsCompatible(a.netId, b.netId)) continue;
       const nets = new Set<string | null>([a.netId, b.netId]);
       for (const event of pairWedges(a, b)) emitAcute(a, event, nets);
-      for (const overlap of collinearOverlaps(a, b)) emitOverlap(a.layer, overlap);
+      for (const overlap of collinearOverlaps(a, b))
+        emitOverlap(a.layer, overlap);
     }
   }
   return out;
@@ -561,10 +665,20 @@ function interiorWedges(trace: DrcTrace): JunctionEvent[] {
 function pairWedges(a: DrcTrace, b: DrcTrace): JunctionEvent[] {
   const out: JunctionEvent[] = [];
   const threshold = Math.min(a.halfWidthMm, b.halfWidthMm);
+  const endsA = endpoints(a);
+  const endsB = endpoints(b);
+  // Both ends of a short trace are in reach; the junction is at the nearer one.
+  const shortA = traceArc(a.pointsMm).lengthMm <= 2 * threshold;
+  const shortB = traceArc(b.pointsMm).lengthMm <= 2 * threshold;
 
-  for (const ea of endpoints(a)) {
-    for (const eb of endpoints(b)) {
-      if (distance(ea.point, eb.point) > threshold) continue;
+  for (const ea of endsA) {
+    for (const eb of endsB) {
+      const apart = distance(ea.point, eb.point);
+      if (apart > threshold) continue;
+      if (shortA && endsA.some((e) => distance(e.point, eb.point) < apart))
+        continue;
+      if (shortB && endsB.some((e) => distance(ea.point, e.point) < apart))
+        continue;
       const angleDeg = angleBetween(ea.direction, eb.direction);
       if (angleDeg === null) continue;
       out.push({
@@ -589,7 +703,8 @@ function pairWedges(a: DrcTrace, b: DrcTrace): JunctionEvent[] {
     const hostEnds = endpoints(host);
     for (const e of endpoints(end)) {
       // Already an endpoint-to-endpoint junction — case (b) owns it.
-      if (hostEnds.some((h) => distance(e.point, h.point) <= threshold)) continue;
+      if (hostEnds.some((h) => distance(e.point, h.point) <= threshold))
+        continue;
       // A T that lands on an INTERIOR VERTEX of the host meets two segments at
       // once. It is ONE wedge, not two (R2 #6): judge both and keep the
       // smaller angle, anchored on the host segment that forms it.
@@ -648,7 +763,10 @@ function pairWedges(a: DrcTrace, b: DrcTrace): JunctionEvent[] {
       const b1 = b.pointsMm[j]!;
       if (!segmentsCrossTransversally(a0, a1, b0, b1)) continue;
       const angleDeg = smallerAngle(
-        angleBetween({ x: a1.x - a0.x, y: a1.y - a0.y }, { x: b1.x - b0.x, y: b1.y - b0.y }),
+        angleBetween(
+          { x: a1.x - a0.x, y: a1.y - a0.y },
+          { x: b1.x - b0.x, y: b1.y - b0.y },
+        ),
       );
       if (angleDeg === null) continue;
       // Transversal ⇒ the closest points coincide at the crossing.
@@ -901,7 +1019,8 @@ function coverIndex(
     for (const island of ensureIslands()) {
       if (island.layer !== layer || !nets.has(island.netId)) continue;
       const b = island.bounds;
-      if (p.x < b.minX || p.x > b.maxX || p.y < b.minY || p.y > b.maxY) continue;
+      if (p.x < b.minX || p.x > b.maxX || p.y < b.minY || p.y > b.maxY)
+        continue;
       if (!pointInPolygon(p, island.rings[0]!)) continue;
       let inHole = false;
       for (let k = 1; k < island.rings.length; k += 1) {

@@ -10,6 +10,7 @@ import {
   getNumberValue,
   getStringValue,
 } from "@openpcb/kicad-parsers";
+import { arcSegmentCount } from "../../../../../../shared/pcb-geometry/arc-chords";
 
 export interface KicadPointMm {
   xMm: number;
@@ -124,8 +125,9 @@ export function mod2pi(theta: number): number {
 
 /**
  * Chord points of a KiCad three-point arc (start, mid, end): the circumcircle,
- * walked through the side containing `mid`, up to `chordsPerNinety` chords per
- * 90° of sweep. Collinear points degrade to the straight chord.
+ * walked through the side containing `mid`, in `chordsPerNinety` chords per 90°
+ * of sweep, or more where a wide arc needs them to stay within the one chord
+ * tolerance. Collinear points degrade to the straight chord.
  */
 export function tessellateArcChords(
   start: KicadPointMm,
@@ -160,8 +162,8 @@ export function tessellateArcChords(
   const goesCcw = ccwToMid <= ccwToEnd;
   const sweep = goesCcw ? ccwToEnd : 2 * Math.PI - ccwToEnd;
   const chords = Math.max(
-    1,
     Math.ceil((Math.abs(sweep) / (Math.PI / 2)) * chordsPerNinety),
+    arcSegmentCount(r, sweep),
   );
   const out: KicadPointMm[] = [start];
   for (let i = 1; i <= chords; i += 1) {
@@ -174,4 +176,10 @@ export function tessellateArcChords(
     );
   }
   return out;
+}
+
+/** A pad or via without a ring on layers where nothing joins it; the bare token means yes. */
+export function removesUnusedLayers(node: SExpr[]): boolean {
+  const flag = findNode(node, "remove_unused_layers");
+  return !!flag && flag[1] !== "no";
 }

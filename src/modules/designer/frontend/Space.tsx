@@ -11,7 +11,7 @@ import {
 } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { RealtimeChannel } from "@supabase/supabase-js";
-import { Bot, HardDrive, PanelRight } from "lucide-react";
+import { HardDrive, PanelRight } from "lucide-react";
 import { useNavigationStore } from "@/stores/navigation-store";
 import { useWindowTitleStore } from "@/stores/window-title-store";
 import { useAuth } from "@/cloud/AuthProvider";
@@ -35,8 +35,8 @@ import { markNoConnect } from "./lib/open-pins";
 import { DesignerStatusBar } from "./components/DesignerStatusBar";
 import { DesignerSidebar } from "./components/DesignerSidebar";
 import { DesignerRightDock } from "./components/DesignerRightDock";
-import { useDrcStore } from "./pcb/drc/drc-store";
-import { usePcbViewStore } from "./pcb/pcb-view-store";
+import { isDrcRunActive, useDrcStore } from "./pcb/drc/drc-store";
+import { NetIdentityActivityBadge } from "./net-identity/NetIdentityActivityBadge";
 import { boardSizeOf } from "./pcb/board-size-of";
 import { setPcbCursorPoint } from "./pcb/pcb-cursor-store";
 import { setSchematicCursorPoint } from "./stores/schematic-cursor-store";
@@ -79,8 +79,7 @@ import type {
 import type { DesignerWorkspaceState } from "./hooks/useDesignerWorkspace";
 import type { ModuleSpaceProps, ViewportState } from "./types";
 import { isShortcutBlocked } from "@shared/frontend/keyboard/shortcut-guard";
-import { matchesShortcut } from "@shared/frontend/ui/shortcut";
-import type { PcbLayerId } from "../../../sdks";
+import { formatShortcut, matchesShortcut } from "@shared/frontend/ui/shortcut";
 import { IconButton } from "@shared/frontend/ui/icon-button";
 import { TooltipProvider } from "@shared/frontend/ui/tooltip";
 import type { DockTabItem } from "@shared/frontend/ui/dock-tabs";
@@ -185,8 +184,8 @@ function SelectionInspectorMount({
   setError,
   onClose,
   onOpenInLibrary,
-  onCrossProbePcb,
   onChangeFootprint,
+  onReplace,
 }: {
   projection: NonNullable<DesignerWorkspaceState["projection"]>;
   state: DesignerWorkspaceState;
@@ -199,8 +198,8 @@ function SelectionInspectorMount({
   setError: ReturnType<typeof useDesignerWorkspace>["actions"]["setError"];
   onClose(): void;
   onOpenInLibrary(componentId: string): void;
-  onCrossProbePcb?(part: DesignerPlacedPart): void;
   onChangeFootprint?(part: DesignerPlacedPart): void;
+  onReplace?(part: DesignerPlacedPart): void;
 }): ReactElement {
   const selectedIds = useMemo(() => {
     if (state.selectedPartIds.size > 0) {
@@ -297,8 +296,8 @@ function SelectionInspectorMount({
       setError={setError}
       onClose={onClose}
       onOpenInLibrary={onOpenInLibrary}
-      onCrossProbePcb={onCrossProbePcb}
       onChangeFootprint={onChangeFootprint}
+      onReplace={onReplace}
     />
   );
 }
@@ -466,11 +465,6 @@ function DesignerSpaceInner({
     setPcbRefreshToken((token) => token + 1);
     await Promise.all([actions.refreshProjection(), actions.refreshHistory()]);
   }, [actions, state.commandScope]);
-  // The PCB canvas shows every refusal itself, so a refused edit pauses nothing.
-  const dispatchPcbCommand = useCallback<typeof actions.dispatchCommand>(
-    (command) => actions.dispatchCommand(command, { refusalShown: true }),
-    [actions],
-  );
 
   const openChangeFootprint = useCallback(
     (partId: string) => {
@@ -488,11 +482,15 @@ function DesignerSpaceInner({
     [state.projection?.parts],
   );
   const refreshFootprints = useCallback(
-    async (partIds: string[]) => {
+    async (partIds: string[], footprintId?: string) => {
       try {
         await actions.dispatchCommand({
           type: "refresh_part_footprint",
           partIds,
+          // Named, because a part with a footprint of its own keeps that one otherwise.
+          ...(footprintId
+            ? { footprintIds: Object.fromEntries(partIds.map((id) => [id, footprintId])) }
+            : {}),
         });
         setPcbRefreshToken((tick) => tick + 1);
       } catch (error) {
@@ -505,10 +503,10 @@ function DesignerSpaceInner({
     },
     [actions],
   );
-  const handleFootprintChanged = useCallback(async () => {
+  const handleFootprintChanged = useCallback(async (footprintId: string) => {
     const fix = footprintFix;
     setFootprintFix(null);
-    if (fix) await refreshFootprints(fix.partIds);
+    if (fix) await refreshFootprints(fix.partIds, footprintId);
   }, [footprintFix, refreshFootprints]);
 
   // Mirror the focused tab to the backend so external MCP clients can default
@@ -524,6 +522,8 @@ function DesignerSpaceInner({
   const [dockTab, setDockTab] = useState<DockTab>(initialDockPrefs.tab);
   const [zoomPercent, setZoomPercent] = useState(20);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // The part that the next choice in the component palette replaces.
+  const [replacing, setReplacing] = useState<DesignerPlacedPart | null>(null);
   // Live in-progress-trace DRC conflict count while routing; `null` when idle so
   // the PCB status-bar chip falls back to the full-board batch count.
   const [pcbLiveDrc, setPcbLiveDrc] = useState<number | null>(null);
@@ -542,7 +542,6 @@ function DesignerSpaceInner({
   } | null>(null);
   const [pcbSelectionRequest, setPcbSelectionRequest] = useState<{
     placementIds: string[];
-    references?: string[];
     frame?: boolean;
     nonce: number;
   } | null>(null);
@@ -588,8 +587,6 @@ function DesignerSpaceInner({
     useState("No selection");
   const [pcbComponentCount, setPcbComponentCount] = useState(0);
   const [threeDSlot, setThreeDSlot] = useState<HTMLDivElement | null>(null);
-  const [pcbActiveLayer, setPcbActiveLayer] = useState<PcbLayerId | null>(null);
-  const pcbViewSide = usePcbViewStore((s) => s.viewState.viewSide);
   const canvasRef = useRef<SchematicCanvasHandle | null>(null);
   const viewportRef = useRef<Map<string, ViewportState>>(new Map());
   const designsLoadedRef = useRef(false);
@@ -782,6 +779,25 @@ function DesignerSpaceInner({
       }
     },
     [actions.resolvePlacement, addToast],
+  );
+
+  const handleReplace = useCallback(
+    async (componentId: string) => {
+      if (!replacing) return;
+      setReplacing(null);
+      try {
+        await actions.dispatchCommand({
+          type: "replace_part",
+          replacements: [{ partId: replacing.id, componentId }],
+        });
+        setPcbRefreshToken((tick) => tick + 1);
+      } catch (error) {
+        actions.setError(
+          error instanceof Error ? error.message : "Failed to replace component",
+        );
+      }
+    },
+    [actions, replacing],
   );
 
   const searchPaletteComponents = useCallback(
@@ -982,20 +998,19 @@ function DesignerSpaceInner({
     [actions, addToast],
   );
 
-  const handleCrossProbePcb = useCallback(
-    (part: DesignerPlacedPart) => {
-      // Resolve the PCB placement by reference designator inside PcbCanvas once
-      // its projection loads; if the part isn't placed yet, the view still
-      // switches with an empty selection.
-      setPcbSelectionRequest((current) => ({
-        placementIds: [],
-        references: [part.reference],
-        nonce: (current?.nonce ?? 0) + 1,
-      }));
-      actions.setActiveView("pcb");
+  const handlePcbPartsSelected = useCallback(
+    (partIds: Set<string>) => {
+      actions.setSelectedPartIds(partIds);
+      actions.setSelectedPartId([...partIds][0] ?? null);
     },
     [actions],
   );
+  // A request is for the editor it was made for. Left standing, it would replace the
+  // shared selection each time that editor opens.
+  useEffect(() => {
+    if (state.activeView !== "schem") setSchematicSelectionRequest(null);
+    if (state.activeView !== "pcb") setPcbSelectionRequest(null);
+  }, [state.activeView]);
 
   const noTabsOpen = openDesignIds.length === 0;
   const activeDesign = useMemo(
@@ -1008,8 +1023,9 @@ function DesignerSpaceInner({
   const drcIssueCount = drcSummary
     ? drcSummary.errors + drcSummary.warnings
     : 0;
-  // Undefined until a report exists: "0" would read as "checked, clean".
-  const drcStatusCount = drcSummary ? drcIssueCount : undefined;
+  const drcStatusCount = drcSummary ? drcIssueCount : null;
+  const drcRunning = useDrcStore((s) => isDrcRunActive(s.run));
+  const ercRunning = useErcStore((s) => s.running);
   const drcSeverity = drcSummary?.errors ? "error" : "warning";
   const ercSeverity = ercReport?.summary.errors ? "error" : "warning";
 
@@ -1081,15 +1097,25 @@ function DesignerSpaceInner({
     state.activeView,
   ]);
 
-  // The persisted tab may not exist in this view (e.g. DRC while on 3D).
-  const activeDockTab: DockTab =
-    dockTabs.find((tab) => tab.id === dockTab)?.id ??
-    dockTabs[0]?.id ??
-    "properties";
-  const dockVisible = dockOpen && dockTabs.length > 0;
+  // A view without the chosen tab shows Properties; without that one too
+  // (3D, BOM, DRC) the dock stays away until the user asks for it.
+  const shownDockTab =
+    dockTabs.find((tab) => tab.id === dockTab) ??
+    dockTabs.find((tab) => tab.id === "properties");
+  const activeDockTab: DockTab = shownDockTab?.id ?? "properties";
+  const dockVisible = dockOpen && shownDockTab !== undefined;
+  const toggleDock = useCallback(() => {
+    const first = dockTabs[0];
+    if (dockVisible || !first) {
+      setDockOpen(false);
+      return;
+    }
+    setDockOpen(true);
+    if (!shownDockTab) setDockTab(first.id);
+  }, [dockTabs, dockVisible, shownDockTab]);
 
-  // The DRC dock request lives in the shared DRC store (PCB toolbar button,
-  // status-bar counter, cross-view jumps). Mirror it onto the dock in both
+  // The DRC dock request lives in the shared DRC store (status-bar counter,
+  // cross-view jumps). Mirror it onto the dock in both
   // directions, edge-triggered so the two never ping-pong.
   const drcRequestPrevRef = useRef(drcPanelOpen);
   useEffect(() => {
@@ -1106,7 +1132,7 @@ function DesignerSpaceInner({
   const drcDockShown =
     dockVisible && activeDockTab === "drc" && state.activeView === "pcb";
   // Seeded false so a dock that restores onto the DRC tab pushes the store
-  // open on mount (keeping the toolbar button's pressed state honest).
+  // open on mount.
   const drcShownPrevRef = useRef(false);
   useEffect(() => {
     if (drcShownPrevRef.current === drcDockShown) return;
@@ -1115,48 +1141,38 @@ function DesignerSpaceInner({
     setDrcPanelOpen(drcDockShown);
   }, [drcDockShown, setDrcPanelOpen]);
 
-  const ercDockShown =
-    dockVisible && activeDockTab === "erc" && state.activeView === "schem";
-
-  /** Schematic toolbar ERC button + status-bar chip: toggle the dock's ERC tab. */
-  const handleToggleErcDock = useCallback(() => {
-    if (ercDockShown) {
-      setDockOpen(false);
-      return;
-    }
-    setDockOpen(true);
-    setDockTab("erc");
-  }, [ercDockShown]);
-
   // Selecting on the PCB canvas surfaces the Properties tab. A closed dock is
   // opened (the retired floating inspector appeared unconditionally, and free
   // holes/pads/text have no other editor), but an Assistant conversation is
   // never interrupted — unmounting the chat would drop its draft and run state.
-  const pcbSelectionPrevRef = useRef(pcbSelectionCount);
+  // Parts that were already selected in the schematic are no click on the board.
+  const { selectedPartIds } = state;
+  const pcbSelectionPrevRef = useRef({ pcbSelectionCount, selectedPartIds });
   useEffect(() => {
     const previous = pcbSelectionPrevRef.current;
-    pcbSelectionPrevRef.current = pcbSelectionCount;
-    if (previous !== 0 || pcbSelectionCount === 0) return;
+    pcbSelectionPrevRef.current = { pcbSelectionCount, selectedPartIds };
+    if (previous.pcbSelectionCount !== 0 || pcbSelectionCount === 0) return;
+    if (selectedPartIds.size > 0 && selectedPartIds === previous.selectedPartIds)
+      return;
     if (!dockOpen) {
       setDockOpen(true);
       setDockTab("properties");
     } else if (dockTab !== "assistant") {
       setDockTab("properties");
     }
-  }, [dockOpen, dockTab, pcbSelectionCount]);
+  }, [dockOpen, dockTab, pcbSelectionCount, selectedPartIds]);
 
   useEffect(() => {
     writeDockPrefs({ open: dockOpen, width: dockWidth, tab: dockTab });
   }, [dockOpen, dockWidth, dockTab]);
 
-  /** Open the right dock on the Assistant tab (⌘/Ctrl+I and the header button). */
+  /** Open the right dock on the Assistant tab. */
   const openAssistantDock = useCallback(() => {
     setDockOpen(true);
     setDockTab("assistant");
   }, []);
 
-  // Cmd/Ctrl+I opens the dock on Assistant (was: toggle chat dock);
-  // Cmd/Ctrl+. toggles the dock (was: toggle inspector dock).
+  // Cmd/Ctrl+I opens the dock on Assistant; Cmd/Ctrl+. toggles the dock.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (isShortcutBlocked(event)) return;
@@ -1165,12 +1181,12 @@ function DesignerSpaceInner({
         openAssistantDock();
       } else if (matchesShortcut(event, "Mod+.")) {
         event.preventDefault();
-        setDockOpen((value) => !value);
+        toggleDock();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [openAssistantDock]);
+  }, [openAssistantDock, toggleDock]);
 
   const startDockResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -1244,13 +1260,11 @@ function DesignerSpaceInner({
       <SchematicCanvas
         ref={canvasRef}
         projection={state.projection}
-        selectedPartId={state.selectedPartId}
+        selectedPartIds={state.selectedPartIds}
         selectedPinId={state.selectedPinId}
         selectedLabelId={state.selectedLabelId}
         selectionRequest={schematicSelectionRequest}
         wireSourcePinId={state.wireSourcePinId}
-        canUndo={state.canUndo}
-        canRedo={state.canRedo}
         draggingComponentId={state.draggingComponentId}
         dragPlacementLoading={state.dragPlacementLoading}
         dragPlacementDetail={state.dragPlacementDetail}
@@ -1354,24 +1368,24 @@ function DesignerSpaceInner({
               </span>
             )}
             <span aria-hidden="true" className="h-4 w-px bg-divider" />
-            <button
-              type="button"
-              onClick={openAssistantDock}
-              disabled={dockTabs.length === 0}
-              title="Open the assistant (⌘/Ctrl+I)"
-              className="inline-flex h-6 cursor-pointer items-center gap-1.5 px-2 text-xs text-text-tertiary transition-colors hover:text-text-strong disabled:cursor-default disabled:opacity-50 disabled:hover:text-text-tertiary"
-            >
-              <Bot aria-hidden="true" className="h-3.5 w-3.5" />
-              Assistant
-              {state.selectedDesignId ? <PendingApprovalsBadge designId={state.selectedDesignId} /> : null}
-            </button>
+            {/* Only there while the assistant waits for an answer. */}
+            {state.selectedDesignId && dockTabs.length > 0 ? (
+              <button
+                type="button"
+                onClick={openAssistantDock}
+                title={`Open the assistant (${formatShortcut("Mod+I")})`}
+                className="inline-flex h-6 cursor-pointer items-center px-1 empty:hidden"
+              >
+                <PendingApprovalsBadge designId={state.selectedDesignId} />
+              </button>
+            ) : null}
             <IconButton
               label="Toggle side panel"
               variant="ghost"
               size="sm"
               active={dockVisible}
               disabled={dockTabs.length === 0}
-              onClick={() => setDockOpen((value) => !value)}
+              onClick={toggleDock}
             >
               <PanelRight />
             </IconButton>
@@ -1436,9 +1450,6 @@ function DesignerSpaceInner({
           onFit={() => canvasRef.current?.fit()}
           onZoomToSelection={() => canvasRef.current?.frameSelection()}
           canZoomToSelection={hasSchematicSelection}
-          onOpenErc={handleToggleErcDock}
-          ercCount={ercReport ? ercCount : undefined}
-          ercPanelOpen={ercDockShown}
           onPlaceComponent={openComponentPalette}
           onPlaceGnd={() => canvasRef.current?.armPrimitive("gnd")}
           onPlacePwr={() => canvasRef.current?.armPrimitive("pwr")}
@@ -1513,8 +1524,8 @@ function DesignerSpaceInner({
                   autoLayoutEnabled={autoLayoutEnabled}
                   autoLayoutSignedIn={autoLayoutSignedIn}
                   commandRevision={state.commandQueue?.revision}
-                  commandScope={state.commandScope}
-                  dispatchCommand={dispatchPcbCommand}
+                  dispatchCommand={actions.dispatchCommand}
+                  settled={actions.settled}
                   runHistory={actions.runHistory}
                   notifyExternalRevisionBump={
                     actions.notifyExternalRevisionBump
@@ -1528,6 +1539,8 @@ function DesignerSpaceInner({
                   refreshToken={pcbRefreshToken}
                   boardSizeToken={boardSizeToken}
                   onSelectionCountChange={setPcbSelectionCount}
+                  selectedPartIds={state.selectedPartIds}
+                  onSelectedPartsChange={handlePcbPartsSelected}
                   commentThreads={comments.threads}
                   activeCommentThreadId={comments.activeThreadId}
                   commentMode={comments.commentMode}
@@ -1567,7 +1580,6 @@ function DesignerSpaceInner({
                   layerStripTarget={pcbLayerStripSlot}
                   propertiesTarget={pcbPropertiesSlot}
                   onCursorChange={setPcbCursorPoint}
-                  onActiveLayerChange={setPcbActiveLayer}
                   onHintChange={setPcbHint}
                   onSelectionSummaryChange={setPcbSelectionSummary}
                   onPlacementCountChange={setPcbComponentCount}
@@ -1644,8 +1656,8 @@ function DesignerSpaceInner({
                 resolvePlacement={actions.resolvePlacement}
                 dispatchCommand={actions.dispatchCommand}
                 setError={actions.setError}
-                onCrossProbePcb={handleCrossProbePcb}
                 onChangeFootprint={(part) => openChangeFootprint(part.id)}
+                onReplace={setReplacing}
                 onClose={() => {
                   actions.setSelectedPartId(null);
                   actions.setSelectedPartIds(new Set<string>());
@@ -1707,11 +1719,17 @@ function DesignerSpaceInner({
           showCursor
           zoom={zoomPercent}
           gridEditor="pcb"
-          activeLayer={pcbActiveLayer}
           hint={pcbHint}
           selection={pcbSelectionSummary}
-          drcCount={pcbLiveDrc ?? drcStatusCount}
-          drcSeverity={pcbLiveDrc !== null ? "error" : drcSeverity}
+          drcCount={pcbLiveDrc || drcStatusCount}
+          drcSeverity={pcbLiveDrc ? "error" : drcSeverity}
+          drcRunning={drcRunning}
+          drcNews={
+            <NetIdentityActivityBadge
+              scope={state.commandScope}
+              designId={state.selectedDesignId}
+            />
+          }
           onDrcClick={() => setDrcPanelOpen(true)}
           unresolvedFootprintCount={pcbUnresolvedFootprints.length}
           onUnresolvedFootprintsClick={() => {
@@ -1723,7 +1741,6 @@ function DesignerSpaceInner({
               nonce: (current?.nonce ?? 0) + 1,
             }));
           }}
-          viewSide={pcbViewSide}
         />
       ) : null}
       {!noTabsOpen && state.activeView === "drc" ? (
@@ -1733,6 +1750,7 @@ function DesignerSpaceInner({
           selection="—"
           drcCount={drcStatusCount}
           drcSeverity={drcSeverity}
+          drcRunning={drcRunning}
           onDrcClick={() => {
             actions.setActiveView("pcb");
             setDrcPanelOpen(true);
@@ -1748,18 +1766,26 @@ function DesignerSpaceInner({
           zoom={zoomPercent}
           hint={schemHint}
           selection={selectionSummary}
-          drcCount={ercReport ? ercCount : undefined}
+          drcCount={ercReport ? ercCount : null}
           drcSeverity={ercSeverity}
+          drcRunning={ercRunning}
           drcLabel="ERC"
-          drcTitle="Electrical rule violations"
-          onDrcClick={handleToggleErcDock}
+          onDrcClick={() => {
+            setDockOpen(true);
+            setDockTab("erc");
+          }}
         />
       ) : null}
 
       <ComponentCommandPalette
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        onSelect={handlePaletteSelect}
+        open={paletteOpen || replacing !== null}
+        onOpenChange={(open) => {
+          setPaletteOpen(open);
+          if (!open) setReplacing(null);
+        }}
+        onSelect={replacing ? handleReplace : handlePaletteSelect}
+        focusCanvas={() => canvasRef.current?.focus()}
+        replacing={replacing?.reference}
         searchComponents={searchPaletteComponents}
         loadDefaultComponents={loadPaletteDefaults}
         fetchPlacementDetail={actions.resolvePlacement}
@@ -1773,7 +1799,7 @@ function DesignerSpaceInner({
           componentId={footprintFix.componentId}
           symbolPinNumbers={footprintFix.pinNumbers}
           onCancel={() => setFootprintFix(null)}
-          onDone={() => void handleFootprintChanged()}
+          onDone={(footprintId) => void handleFootprintChanged(footprintId)}
         />
       ) : null}
 

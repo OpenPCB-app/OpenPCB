@@ -1,5 +1,11 @@
-import type { PcbFabricatorId, PcbViaType } from "../../sdks/designer";
+import type {
+  PcbBoardSettings,
+  PcbCopperLayerId,
+  PcbFabricatorId,
+  PcbViaType,
+} from "../../sdks/designer";
 import { below } from "../pcb-geometry/tolerance";
+import { isInternalCopperLayer } from "./ipc2221-spacing";
 
 /**
  * Manufacturer capability minimums. JLCPCB values refreshed 2026-07-11 from
@@ -81,14 +87,26 @@ export interface PcbFabPreset {
   holeToHoleViaMm: number;
   /** Minimum hole-edge-to-hole-edge spacing involving PTH/NPTH drills (mm). */
   holeToHolePthMm: number;
+  /**
+   * Minimum distance (mm) from a drill wall to copper of another net: via hole,
+   * plated component hole, non-plated hole. JLCPCB 0.20 / 0.28 / 0.20 ("Via hole
+   * / PTH / NPTH to track"). SECONDARY source: the PCB_Parts DFM guide, which
+   * quotes jlcpcb.com/capabilities/pcb-capabilities as read 2026-11-03. The page
+   * itself could not be opened to check it. No PCBWay figure was found, so the
+   * fields are ABSENT there and no verdict is reached.
+   */
+  minViaHoleToCopperMm?: number;
+  minPthToCopperMm?: number;
+  minNpthToCopperMm?: number;
   /** Copper-to-board-edge minimums (mm): routed edge / V-cut edge. */
   boardEdgeRoutedMm: number;
   boardEdgeVcutMm: number;
   /**
    * Minimum solder-mask dam between openings (mm).
    * JLCPCB "Min. Solder Mask Dam 0.10mm" for green / red / yellow / blue /
-   * purple at 1 oz — the page states 0.13 mm for black / white and 0.20 mm at
-   * 2 oz, neither of which this preset models (DFM contract 11 §10); PCBWay
+   * purple at 1 oz — the page states 0.13 mm for black / white, which this
+   * preset does not model (DFM contract 11 §10), and 0.20 mm at 2 oz (`twoOz`);
+   * PCBWay
    * "Min. solder mask bridge 4mil (0.1016mm)" (green, < 2 oz, normal
    * difficulty) — today's 0.1 was unsourced. Fetched 2026-09-10.
    */
@@ -123,6 +141,23 @@ export interface PcbFabPreset {
    */
   minInternalRadiusMm: number;
   minSlotWidthMm: number;
+  /**
+   * Inner copper weight (oz) the fabricator builds when the order names none.
+   * JLCPCB capabilities page: "Finished copper weight of inner layer is 0.5oz by
+   * default" (fetched 2026-09-18, `docs/pcb-hardening/sources/` §3). ABSENT where
+   * no default was found.
+   */
+  defaultInnerCopperOz?: number;
+  /**
+   * The rows that grow with 2 oz copper. JLCPCB trace / space 0.16 mm (2-layer),
+   * 0.15 mm (multilayer): jlcpcb.com/help/article/jlcpcb-copper-weight, quoted by
+   * the PCB_Parts DFM guide (read 2026-11-03), a SECONDARY source; the page
+   * itself could not be opened. The dam is the capabilities page's 2 oz value
+   * (see `maskDamMm`). No figures were found for PCBWay or above 2 oz.
+   */
+  twoOz?: Readonly<
+    Pick<PcbFabPreset, "minTraceWidthMm" | "minClearanceMm" | "maskDamMm">
+  >;
 }
 
 export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
@@ -143,6 +178,9 @@ export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
     viaTypes: new Set<PcbViaType>(["through"]),
     holeToHoleViaMm: 0.2,
     holeToHolePthMm: 0.45,
+    minViaHoleToCopperMm: 0.2,
+    minPthToCopperMm: 0.28,
+    minNpthToCopperMm: 0.2,
     boardEdgeRoutedMm: 0.2,
     boardEdgeVcutMm: 0.4,
     maskDamMm: 0.1,
@@ -152,6 +190,7 @@ export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
     maskToCopperMm: 0.09,
     minInternalRadiusMm: 0.8,
     minSlotWidthMm: 1.0,
+    twoOz: { minTraceWidthMm: 0.16, minClearanceMm: 0.16, maskDamMm: 0.2 },
   },
   jlcpcb_4l: {
     id: "jlcpcb_4l",
@@ -170,6 +209,9 @@ export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
     viaTypes: new Set<PcbViaType>(["through"]),
     holeToHoleViaMm: 0.2,
     holeToHolePthMm: 0.45,
+    minViaHoleToCopperMm: 0.2,
+    minPthToCopperMm: 0.28,
+    minNpthToCopperMm: 0.2,
     boardEdgeRoutedMm: 0.2,
     boardEdgeVcutMm: 0.4,
     maskDamMm: 0.1,
@@ -179,6 +221,8 @@ export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
     maskToCopperMm: 0.09,
     minInternalRadiusMm: 0.8,
     minSlotWidthMm: 1.0,
+    defaultInnerCopperOz: 0.5,
+    twoOz: { minTraceWidthMm: 0.15, minClearanceMm: 0.15, maskDamMm: 0.2 },
   },
   // PCBWay rows: previous-generation values; re-fetch pending (P8 follow-up).
   pcbway_std: {
@@ -230,6 +274,46 @@ export const FAB_PRESETS: Record<PcbFabPreset["id"], PcbFabPreset> = {
     minSlotWidthMm: 0.8,
   },
 };
+
+type CopperBoard = Pick<PcbBoardSettings, "fabricator" | "designRules">;
+
+/**
+ * Copper weight (oz) of a layer: as the board declares it, else what the
+ * fabricator builds by default, else 1 oz. Inner copper never follows the outer
+ * weight: 2 oz outside says nothing about the core (electrical contract 13 §5).
+ */
+export function copperWeightOn(
+  layer: PcbCopperLayerId,
+  board: CopperBoard,
+): { oz: number; declared: boolean } {
+  const { copperWeightOz, innerCopperWeightOz } =
+    board.designRules.electrical ?? {};
+  const inner = isInternalCopperLayer(layer);
+  const declared = inner ? innerCopperWeightOz : copperWeightOz;
+  if (declared !== undefined) return { oz: declared, declared: true };
+  const byDefault =
+    inner && board.fabricator !== "custom"
+      ? FAB_PRESETS[board.fabricator]?.defaultInnerCopperOz
+      : undefined;
+  return { oz: byDefault ?? 1, declared: false };
+}
+
+/**
+ * The fabricator's limits for the copper of one layer, or null for `custom`.
+ * Copper above 1 oz takes the 2 oz rows where the fabricator states them; above
+ * 2 oz they are a lower bound, because no heavier row was found.
+ */
+export function fabPresetOn(
+  layer: PcbCopperLayerId,
+  board: CopperBoard,
+): PcbFabPreset | null {
+  if (board.fabricator === "custom") return null;
+  const preset = FAB_PRESETS[board.fabricator];
+  if (!preset) return null;
+  return preset.twoOz && copperWeightOn(layer, board).oz > 1
+    ? { ...preset, ...preset.twoOz, name: `${preset.name}, 2 oz copper` }
+    : preset;
+}
 
 export interface FabRuleViolation {
   /** The preset FIELD that was compared — the caller maps it to a rule code. */
@@ -291,11 +375,10 @@ export function validateViaAgainstFab(
 }
 
 export function validateTraceAgainstFab(
-  trace: { widthMm: number },
-  fabId: PcbFabricatorId,
+  trace: { widthMm: number; layer: PcbCopperLayerId },
+  board: CopperBoard,
 ): FabRuleViolation[] {
-  if (fabId === "custom") return [];
-  const preset = FAB_PRESETS[fabId];
+  const preset = fabPresetOn(trace.layer, board);
   if (!preset) return [];
   const violations: FabRuleViolation[] = [];
   if (below(trace.widthMm, preset.minTraceWidthMm)) {

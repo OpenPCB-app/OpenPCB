@@ -15,6 +15,10 @@ import {
 } from "./electron-docs-fixtures";
 
 const modifier = process.platform === "darwin" ? "Meta" : "Control";
+// Ctrl+Arrow moves one word on Windows and Linux. This selection starts
+// at the beginning of the line regardless of where the editor was clicked.
+const lineStart = process.platform === "darwin" ? "Meta+ArrowLeft" : "Home";
+const lineEnd = process.platform === "darwin" ? "Meta+ArrowRight" : "End";
 
 async function replaceTitleWithoutBlur(
   session: NativeSession,
@@ -139,7 +143,7 @@ export function registerNativeDocsAcceptanceTests(
       exact: true,
     });
     await editor(current).click();
-    await current.page.keyboard.press(`${modifier}+ArrowLeft`);
+    await current.page.keyboard.press(lineStart);
     for (let i = 0; i < 6; i++) await current.page.keyboard.press("ArrowRight");
     for (let i = 0; i < 4; i++)
       await current.page.keyboard.press("Shift+ArrowRight");
@@ -149,7 +153,9 @@ export function registerNativeDocsAcceptanceTests(
       timeout: 250,
     });
     await expect(undo).toBeEnabled({ timeout: 250 });
-    await current.page.keyboard.press(`${modifier}+ArrowLeft`);
+    // TipTap returns focus from the toolbar on the next animation frame.
+    await expect(editor(current)).toBeFocused();
+    await current.page.keyboard.press(lineStart);
     await expect(bold).toHaveAttribute("aria-pressed", "false", {
       timeout: 250,
     });
@@ -159,7 +165,7 @@ export function registerNativeDocsAcceptanceTests(
     await current.page.keyboard.press(`${modifier}+Shift+Z`);
     await expect(undo).toBeEnabled({ timeout: 250 });
     await expect(redo).toBeDisabled({ timeout: 250 });
-    await current.page.keyboard.press(`${modifier}+ArrowRight`);
+    await current.page.keyboard.press(lineEnd);
     for (const digit of ["1", "2", "3", "4"]) {
       await current.page.keyboard.type(digit);
       // Separate real native history groups; assertions below precede autosave.

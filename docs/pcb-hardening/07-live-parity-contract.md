@@ -89,7 +89,7 @@ never expects a live id to match a batch id, a waiver or a marker.
   closure). `checkClearance(ctx)` keeps its six loops unchanged and calls the bodies;
   `judgeCopperPairs(ctx, subjects, others, opts)` enumerates on its own, reproducing the eight
   pair filters exactly: `i<j` when `subjects ≡ others`; shared layers; `sameNet`; `farApart`;
-  the intra-footprint `exactShape` skip; `shortTierOnly` inside a footprint; a hole's own-pad
+  the intra-footprint `exactShape` skip; `sameFootprint` (no board clearance tier, 06 §4); a hole's own-pad
   self-skip; coincident same-net drills. Batch is **not** redefined as a special case of the
   general form — both are defined by the shared bodies. The same shape for
   `copperToHolePairs(ctx, copper, holes)`, `boardItems(ctx, items)` + `holePairs(ctx, subjects,
@@ -104,10 +104,10 @@ never expects a live id to match a batch id, a waiver or a marker.
 
 | Group | Codes | Form |
 |---|---|---|
-| Copper pairs | `NET_SHORT_CIRCUIT`, `TRACE_TO_TRACE_CLEARANCE`, `TRACE_TO_PAD_CLEARANCE`, `TRACE_TO_VIA_CLEARANCE`, `VIA_TO_VIA_CLEARANCE`, `PAD_TO_PAD_CLEARANCE`, `PAD_TO_VIA_CLEARANCE`, `FAB_CLEARANCE` | `judgeCopperPairs` |
-| Copper ↔ NPTH | `COPPER_TO_HOLE` | `copperToHolePairs` |
+| Copper pairs | `NET_SHORT_CIRCUIT`, `TRACE_TO_TRACE_CLEARANCE`, `TRACE_TO_PAD_CLEARANCE`, `TRACE_TO_VIA_CLEARANCE`, `VIA_TO_VIA_CLEARANCE`, `PAD_TO_PAD_CLEARANCE`, `PAD_TO_VIA_CLEARANCE`, `FAB_CLEARANCE`, `FAB_HOLE_TO_COPPER` (plated drills) | `judgeCopperPairs` |
+| Copper ↔ NPTH | `COPPER_TO_HOLE`, `FAB_HOLE_TO_COPPER` | `copperToHolePairs` |
 | Board | `COPPER_TO_BOARD_EDGE`, `COPPER_OFF_BOARD`, `HOLE_TO_BOARD_EDGE`, `HOLE_OFF_BOARD` | `boardItems` |
-| Hole pairs | `HOLE_TO_HOLE`, `FAB_HOLE_TO_HOLE` | `holePairs` |
+| Hole pairs | `HOLE_TO_HOLE`, `FAB_HOLE_TO_HOLE`, `HOLES_CO_LOCATED` | `holePairs` |
 | Areas | `KEEPOUT_VIOLATION` | `keepoutItems` |
 | Per item | `TRACE_LAYER_MISMATCH`, `VIA_LAYER_SPAN`, `TRACE_WIDTH_MIN`, `VIA_DIAMETER_MIN`, `VIA_DRILL_MIN`, `DRILL_SIZE_MIN`, `ANNULAR_RING_MIN`, `VIA_ASPECT_RATIO`, `FAB_TRACE_WIDTH`, `FAB_DRILL`, `FAB_ANNULAR_RING`, `FAB_PAD` (a via's pad diameter against the fab minimum), `NETCLASS_TRACE_WIDTH`, `NETCLASS_VIA_DIAMETER`, `NETCLASS_VIA_DRILL`, `TRACE_CURRENT_WIDTH` | per-item scalars |
 | Electrical | `CREEPAGE_DISTANCE` | `judgeCopperPairs` (a resolver constituent, 13 §3) |
@@ -209,7 +209,12 @@ BOUND row — the same `netName` → `netId` binding the context's board side we
 imported trace is never judged against its own net, R1 #1). There is NO truncation exemption: a vertex
 subsequence is not a copper subset (dropping an interior vertex draws a new segment), and even a
 genuine prefix / suffix cut can move a surviving violation's hotspot into a different location
-bucket, past its waiver (Astra run 1 #2, #3) — every geometry update is judged. The gate runs on the
+bucket, past its waiver (Astra run 1 #2, #3) — every geometry update is judged. `pcb_update_trace`
+(width, layer, net) and `pcb_update_via` (size, span, protection, net) are gated the same way, with
+`replaces` naming the edited row. A change of `netId` is judged with the net and net class it sets;
+`null` takes the net away. Neighbouring edits of tracks and vias in a `batch_commands` are ONE
+subject set, judged once in the state they leave behind (`batch.ts` `groupSteps`), so copper that
+touches can change its net together and a large selection costs one context. The gate runs on the
 **built** items (assigned ids; a width the trace builder upgraded to the class default — a
 declared live/server divergence the client sees as a refusal detail) after structural validation
 and before any insert; `buildPcbViaForInsert` resolves its minimums through the context's
@@ -217,7 +222,7 @@ resolver (one compile per envelope). Not gated, recorded: `pcb_apply_autolayout_
 (placements are written after the copper is built, so a gate here would judge the wrong board —
 filed), part moves / rotations / flips, free pads / holes.
 
-**`legality` (command field, parsed for the six commands).** `"refuse"` (default) — any
+**`legality` (command field, parsed for every gated command).** `"refuse"` (default) — any
 violation in the refuse set → `{ ok: false, code: "PCB_COPPER_ILLEGAL", violations, refusedCount,
 detail }`, nothing persisted (`violations` is capped at the first 50 in canonical order and
 `refusedCount` is the total — an unbounded refusal would be persisted verbatim in the command

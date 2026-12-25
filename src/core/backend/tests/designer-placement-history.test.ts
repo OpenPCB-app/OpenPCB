@@ -219,15 +219,18 @@ describe("one placement per part", () => {
   test("stored duplicates are healed: the row on the board wins over the staged one", async () => {
     for (const ghostFirst of [true, false]) {
       const { designId, parts, laidOut } = await layout(1);
-      const staged = { ...laidOut, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
+      // Projection substitutes the part value. The row retains the library label.
+      const stored = storedRows(designId)[0]!;
+      expect(stored.id).toBe(laidOut.id);
+      const staged = { ...stored, id: crypto.randomUUID(), positionMm: { x: 200, y: 30 } };
       if (ghostFirst) {
         getSharedSqlite().query("DELETE FROM designer_pcb_entities WHERE id = ?").run(laidOut.id);
         insertRow(designId, staged);
-        insertRow(designId, laidOut);
+        insertRow(designId, stored);
       } else insertRow(designId, staged);
       const p = await board(designId);
       expect(p.placements).toEqual([laidOut]);
-      expect(storedRows(designId)).toEqual([laidOut]);
+      expect(storedRows(designId)).toEqual([stored]);
       expect(placementOf(p, parts[0]!)!.id).toBe(laidOut.id);
     }
   });
@@ -268,6 +271,31 @@ describe("pcb_delete_placement", () => {
       placementId: laidOut.id,
       detail: `Delete ${laidOut.reference} in the schematic`,
     });
+    expect((await board(designId)).placements).toEqual([laidOut]);
+  });
+});
+
+describe("a position no board reaches", () => {
+  test("is refused, alone or among others, and nothing moves", async () => {
+    const { designId, laidOut } = await layout(1);
+    const far = { x: 5_000_000, y: 0 };
+    for (const command of [
+      { type: "pcb_move_placement", placementId: laidOut.id, positionMm: far },
+      {
+        type: "pcb_move_placements",
+        updates: [
+          { placementId: laidOut.id, positionMm: { x: 1, y: 1 } },
+          { placementId: laidOut.id, positionMm: far },
+        ],
+      },
+    ] as DesignerCommand[]) {
+      expect(await send(designId, command, PCB_SESSION)).toEqual({
+        ok: false,
+        code: "INVALID_PART_POSITION",
+        partId: laidOut.partId,
+        detail: `${laidOut.reference} cannot stand at 5000000, 0 mm: a board reaches 10000 mm from the origin at most. Give positions in millimetres.`,
+      });
+    }
     expect((await board(designId)).placements).toEqual([laidOut]);
   });
 });

@@ -1,48 +1,67 @@
 /**
  * Insert schematic entities for a KiCad project import.
  *
- * Inputs: parsed schematic sheets (flattened across hierarchical sheets) +
- * componentId-by-refdes map produced by ingest-library.
+ * Inputs: the sheet instances and the parts of the project, with the library
+ * placement detail of each part.
  *
  * Inserts directly into the designer schema (`schematicParts`, `schematicPins`,
  * `schematicLabels`, `schematicWires`, `schematicPrimitives`). The caller wraps
  * this in the same transaction as the design-head insert so failures roll back.
  *
- * Wire endpoints are matched to pin world positions; when both endpoints map
- * to known pins, a wire row is written. Otherwise the wire is dropped with a
- * warning. Every KiCad position goes through the import's one
- * `KicadBoardFrame` (KF1), which turns its Y-down mm into Y-up nm.
+ * `resolveSheetNets` says what KiCad connects; labels, sheet pins and power
+ * symbols get the names it gives. Every KiCad position goes through the
+ * import's one `KicadBoardFrame` (KF1), which turns its Y-down mm into Y-up nm.
  */
 
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
   DesignerPin,
   DesignerPrimitive,
+  DesignerSchematicProjection,
   KicadProjectImportWarning,
 } from "../../../../../sdks/designer";
 import type {
   LibraryComponentPlacementDetail,
-  LibrarySymbolPinSnapshot,
+  LibraryUnitPlacement,
 } from "../../../../../sdks/library";
+import { SegmentGrid } from "../../../../../shared/schematic-routing/segment-grid";
 import { insertPart, insertWire } from "../../command-executor";
 import {
+  buildPins,
   normalizeRotationDeg,
-  recomputePinWorldPositions,
   transformLocalPointNm,
 } from "../../commands/place-part";
 import { insertPrimitiveRow, primitivePinId } from "../../primitive-store";
 import { schematicLabels } from "../../schema";
-import type {
-  ParsedKicadSchematic,
-  ParsedKicadSchPowerSymbol,
-} from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
 import type { PersistedPartPayload } from "../../payload-types";
 import { KICAD_CANONICAL_FRAME_V1, type KicadBoardFrame } from "./kicad-frame";
+import { kicadImportWarning } from "./report";
+import {
+  type KicadComponent,
+  type KicadSymbolUnit,
+  type SheetInstance,
+  librarySymbols,
+  readSymbolPins,
+} from "./sheet-instances";
+import {
+  isOnLine,
+  type Line,
+  lineFinder,
+  type NetNameSource,
+  resolveSheetNets,
+} from "./sheet-nets";
 
-/** Library symbols are already Y-up, so pin positions only change unit. */
 const NM_PER_MM = 1_000_000;
 
+/**
+ * Up to this file version, KiCad 7.0's, a power symbol names its net after its
+ * pin; from KiCad 8 on after its value, which the user can edit.
+ */
+const LAST_VERSION_WITH_POWER_BY_PIN = 20230121;
+
 type DbClient = BetterSQLite3Database<Record<string, unknown>>;
+type PointNm = { x: number; y: number };
+type RotationDeg = PersistedPartPayload["rotationDeg"] & (0 | 90 | 180 | 270);
 
 export interface SchematicInsertResult {
   partsInserted: number;
@@ -53,26 +72,144 @@ export interface SchematicInsertResult {
   warnings: KicadProjectImportWarning[];
   /** Map of refdes → inserted partId (used by the PCB insert phase). */
   partIdByRefdes: Map<string, string>;
-  /** Map of (xNm,yNm) → pinId for wire matching + PCB pad correlation. */
-  pinIdByWorldKey: Map<string, string>;
+  /** KiCad's net of every inserted pin; equal for connected pins. */
+  kicadNetByPinId: Map<string, string>;
+  /** By KiCad's net, the name it has there; none where no label names it. */
+  kicadNames: ReadonlyMap<string, string>;
 }
 
 export interface SchematicInsertOptions {
   designId: string;
-  schematics: ParsedKicadSchematic[];
-  /** Resolved componentId for each schematic refdes (from ingest-library). */
-  componentByRefdes: Map<string, string>;
+  sheets: readonly SheetInstance[];
+  components: readonly KicadComponent[];
   /**
-   * Pre-resolved placement details (symbol + footprint + pins) keyed by
-   * componentId. The caller fetches these from LibrarySDK outside the
-   * transaction so this inserter can stay fully synchronous.
+   * Resolved placement detail (symbol + footprint + pins) of each part, with
+   * its units where `placeUnits` puts them. The caller fetches these from
+   * LibrarySDK outside the transaction so this inserter can stay synchronous.
    */
-  placementDetailByComponentId: Map<
-    string,
-    LibraryComponentPlacementDetail | null
-  >;
+  detailByRefdes: ReadonlyMap<string, LibraryComponentPlacementDetail>;
   /** The import's one KiCad → OpenPCB frame. */
   frame?: KicadBoardFrame;
+}
+
+interface PlacedUnits {
+  positionNm: PointNm;
+  rotationDeg: RotationDeg;
+  mirrored: boolean;
+  /** Relative to the part, the one with the shared pins first. */
+  units: LibraryUnitPlacement[];
+}
+
+function schPoint(frame: KicadBoardFrame, sheet: SheetInstance) {
+  return (point: { xMm: number; yMm: number }): PointNm =>
+    frame.schPoint({ ...point, xMm: point.xMm + sheet.offsetXMm });
+}
+
+const pointKey = ({ x, y }: PointNm) => `${x}:${y}`;
+
+function groupBy<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
+}
+
+/** Where a unit's symbol stands on OpenPCB's sheet. */
+function unitPose({ sheet, symbol }: KicadSymbolUnit, frame: KicadBoardFrame) {
+  const { rotationDeg, mirrored } = frame.schSymbolTransform(
+    symbol.rotationDeg,
+    symbol.mirror,
+  );
+  const positionNm = schPoint(frame, sheet)(symbol.at);
+  // OpenPCB stores 0|90|180|270, the only angles KiCad symbols have.
+  const turn = normalizeRotationDeg(rotationDeg);
+  return {
+    positionNm,
+    rotationDeg: turn,
+    mirrored,
+    toWorld: (atMm: PointNm): PointNm => {
+      const at = transformLocalPointNm(
+        {
+          x: Math.round(atMm.x * NM_PER_MM),
+          y: Math.round(atMm.y * NM_PER_MM),
+        },
+        turn,
+        mirrored,
+      );
+      return { x: positionNm.x + at.x, y: positionNm.y + at.y };
+    },
+  };
+}
+
+/** The points of a sheet at which a wire ends or a label sits. */
+function wiredPoints(sheet: SheetInstance, frame: KicadBoardFrame): Set<string> {
+  const { wires, labels, globalLabels, hierarchicalLabels } = sheet.schematic;
+  return new Set(
+    [
+      ...wires.flatMap((wire) => wire.points),
+      ...[...labels, ...globalLabels, ...hierarchicalLabels].map(
+        (label) => label.at,
+      ),
+    ].map((point) => pointKey(schPoint(frame, sheet)(point))),
+  );
+}
+
+/**
+ * A KiCad schematic places the units of a part one by one; here they are one
+ * part, so every unit gets its place relative to the first. A pin that all
+ * units share is drawn on each of them in KiCad and once here: on the unit
+ * where it is wired.
+ */
+export function placeUnits(
+  { units, symbolNode }: KicadComponent,
+  frame: KicadBoardFrame,
+): PlacedUnits {
+  const shared = symbolNode
+    ? readSymbolPins(symbolNode).filter((pin) => pin.unit === 0)
+    : [];
+  const wiredShared = (unit: KicadSymbolUnit) => {
+    const wired = wiredPoints(unit.sheet, frame);
+    const { toWorld } = unitPose(unit, frame);
+    return shared.filter((pin) => wired.has(pointKey(toWorld(pin.atMm)))).length;
+  };
+  const ordered =
+    units.length > 1 && shared.length > 0
+      ? [...units].sort((a, b) => wiredShared(b) - wiredShared(a))
+      : units;
+  const base = unitPose(ordered[0]!, frame);
+  return {
+    positionNm: base.positionNm,
+    rotationDeg: base.rotationDeg,
+    mirrored: base.mirrored,
+    units: ordered.map((unit) => {
+      const pose = unitPose(unit, frame);
+      const offset = transformLocalPointNm(
+        {
+          x: pose.positionNm.x - base.positionNm.x,
+          y: pose.positionNm.y - base.positionNm.y,
+        },
+        normalizeRotationDeg(-base.rotationDeg),
+        false,
+      );
+      const turn = pose.rotationDeg - base.rotationDeg;
+      return {
+        unit: unit.symbol.unit,
+        positionMm: {
+          x: (base.mirrored ? -offset.x : offset.x) / NM_PER_MM,
+          y: offset.y / NM_PER_MM,
+        },
+        rotationDeg: normalizeRotationDeg(base.mirrored ? -turn : turn),
+        mirrored: pose.mirrored !== base.mirrored,
+      };
+    }),
+  };
 }
 
 export function insertSchematicEntities(
@@ -80,6 +217,7 @@ export function insertSchematicEntities(
   options: SchematicInsertOptions,
   timestamp: string,
 ): SchematicInsertResult {
+  const { designId, sheets } = options;
   const frame = options.frame ?? KICAD_CANONICAL_FRAME_V1;
   const result: SchematicInsertResult = {
     partsInserted: 0,
@@ -89,365 +227,479 @@ export function insertSchematicEntities(
     primitivesInserted: 0,
     warnings: [],
     partIdByRefdes: new Map(),
-    pinIdByWorldKey: new Map(),
+    kicadNetByPinId: new Map(),
+    kicadNames: new Map(),
   };
-
-  // Cache LibraryComponentPlacementDetail per componentId; lookup is async and
-  // we may have multiple part instances of the same component.
-  const detailCache = new Map<string, LibraryComponentPlacementDetail>();
-
-  // Position indexes for the wire-stitching resolver below.
-  const labelTextByWorldKey = new Map<string, string>();
-  const junctionWorldKeys = new Set<string>();
-
-  // Count instances per refdes — used to detect multi-unit symbols so we can
-  // suffix the secondary units' refdes (e.g. U1, U1B, U1C, U1D for an LM324).
-  // KiCad allows `(property "Reference" "U1")` on every unit instance, which
-  // would violate OpenPCB's UNIQUE(designId, reference) — disambiguate here.
-  const refdesInstanceCount = new Map<string, number>();
-  for (const sheet of options.schematics) {
-    for (const symbol of sheet.symbols) {
-      refdesInstanceCount.set(
-        symbol.reference,
-        (refdesInstanceCount.get(symbol.reference) ?? 0) + 1,
-      );
-    }
-  }
-  const refdesAssignedCount = new Map<string, number>();
+  const warn = (
+    code: Parameters<typeof kicadImportWarning>[0],
+    items: readonly string[],
+  ) => {
+    if (items.length === 0) return;
+    result.warnings.push(
+      kicadImportWarning(code, { details: { items: [...items] } }),
+    );
+  };
+  const wired = new Map(sheets.map((sheet) => [sheet, wiredPoints(sheet, frame)]));
 
   // ─── Parts + pins ───
-  for (const sheet of options.schematics) {
-    for (const symbol of sheet.symbols) {
-      const componentId = options.componentByRefdes.get(symbol.reference);
-      if (!componentId) {
-        result.warnings.push({
-          code: "schematic_part_skipped_no_component",
-          severity: "warning",
-          message: `Skipped symbol ${symbol.reference} (${symbol.libId}): no library component resolved.`,
-        });
-        continue;
-      }
-      let detail = detailCache.get(componentId);
-      if (!detail) {
-        const resolved =
-          options.placementDetailByComponentId.get(componentId) ?? null;
-        if (!resolved) {
-          result.warnings.push({
-            code: "schematic_part_detail_unavailable",
-            severity: "warning",
-            message: `Library component ${componentId} for ${symbol.reference} returned no placement detail.`,
-          });
-          continue;
-        }
-        detail = resolved;
-        detailCache.set(componentId, resolved);
-      }
+  const parts: PersistedPartPayload[] = [];
+  const pins: Array<{ sheet: SheetInstance; pin: DesignerPin }> = [];
+  const sources: NetNameSource[] = [];
+  const turnOf = new Map<NetNameSource, RotationDeg>();
+  const unplacedUnits: string[] = [];
+  const offBoard: string[] = [];
+  /** Where KiCad draws a shared pin once more, on another unit. */
+  const repeats: Array<{
+    sheet: SheetInstance;
+    at: PointNm;
+    pinId: string;
+    name: string;
+  }> = [];
+  for (const component of options.components) {
+    const { reference, units, symbolNode } = component;
+    const detail = options.detailByRefdes.get(reference);
+    if (!detail) continue;
+    const partId = crypto.randomUUID();
+    const pose = placeUnits(component, frame);
+    const { symbol } = units[0]!;
+    const partPins = buildPins(
+      partId,
+      detail,
+      pose.positionNm,
+      pose.rotationDeg,
+      pose.mirrored,
+    );
+    parts.push({
+      id: partId,
+      componentId: detail.component.id,
+      reference,
+      value: symbol.value ?? "",
+      rotationDeg: pose.rotationDeg,
+      mirrored: pose.mirrored,
+      positionNm: pose.positionNm,
+      symbol: detail.symbol,
+      footprint: detail.footprint,
+      pins: partPins,
+      propertiesJson: JSON.stringify({
+        ...symbol.properties,
+        ...(symbol.dnp && { dnp: true }),
+        ...(!symbol.inBom && { excludeFromBom: true }),
+      }),
+    });
+    result.partIdByRefdes.set(reference, partId);
+    if (!symbol.onBoard) offBoard.push(reference);
 
-      const partId = crypto.randomUUID();
-      const positionNm = frame.schPoint(symbol.at);
-      const transform = frame.schSymbolTransform(
-        symbol.rotationDeg,
-        symbol.mirror,
-      );
-      // OpenPCB stores 0|90|180|270, the only angles KiCad symbols have.
-      const rotationDeg = normalizeRotationDeg(transform.rotationDeg);
-      const mirrored = transform.mirrored;
-
-      // Multi-unit handling: filter library pins to those belonging to this
-      // instance's unit (and any always-shared unit 0). If the library only
-      // has unit-1 pins (single-unit symbol) the filter falls back to all
-      // pins — preserving v1 behavior for non-multi-unit parts.
-      const availableUnits = new Set(detail.symbol.pins.map((p) => p.unit));
-      const isMultiUnit = availableUnits.size > 1;
-      const filteredPins = isMultiUnit
-        ? detail.symbol.pins.filter(
-            (p) => p.unit === symbol.unit || p.unit === 0,
-          )
-        : detail.symbol.pins;
-
-      const pins: DesignerPin[] = filteredPins.map(
-        (pin: LibrarySymbolPinSnapshot) => {
-          const localXNm = Math.round(pin.localPositionMm.x * NM_PER_MM);
-          const localYNm = Math.round(pin.localPositionMm.y * NM_PER_MM);
-          const transformed = transformLocalPointNm(
-            { x: localXNm, y: localYNm },
-            rotationDeg,
-            mirrored,
-          );
-          const pinId = `${partId}:${pin.originPinKey}`;
-          const worldX = positionNm.x + transformed.x;
-          const worldY = positionNm.y + transformed.y;
-          result.pinIdByWorldKey.set(worldKey(worldX, worldY), pinId);
-          return {
-            id: pinId,
-            originPinKey: pin.originPinKey,
-            number: pin.number,
-            name: pin.name,
-            electricalType: pin.electricalType,
-            unit: pin.unit,
-            localPositionNm: { x: localXNm, y: localYNm },
-            worldPositionNm: { x: worldX, y: worldY },
-          };
-        },
-      );
-
-      // Disambiguate refdes for multi-unit instances. KLC-style unit suffix:
-      // unit 1 → no suffix, 2 → "B", 3 → "C", … up to 26 → "Z". Beyond Z we
-      // fall back to numeric "_U27" suffixes (extremely rare).
-      const totalInstances = refdesInstanceCount.get(symbol.reference) ?? 1;
-      const seenIdx = refdesAssignedCount.get(symbol.reference) ?? 0;
-      refdesAssignedCount.set(symbol.reference, seenIdx + 1);
-      const needsUnitSuffix = isMultiUnit && totalInstances > 1;
-      const effectiveReference = needsUnitSuffix
-        ? unitSuffixed(symbol.reference, symbol.unit)
-        : symbol.reference;
-
-      const payload: PersistedPartPayload = {
-        id: partId,
-        componentId,
-        reference: effectiveReference,
-        value: symbol.value ?? "",
-        rotationDeg,
-        mirrored,
-        positionNm,
-        symbol: detail.symbol,
-        footprint: detail.footprint,
-        pins,
-        propertiesJson: JSON.stringify(symbol.properties ?? {}),
-      };
-      insertPart(tx, options.designId, payload, timestamp);
-      result.partsInserted += 1;
-      // PCB inserter matches placements by the original (KiCad) refdes; both
-      // the bare refdes and the unit-suffixed effective reference map to the
-      // first inserted partId so refdes lookups stay deterministic.
-      if (!result.partIdByRefdes.has(symbol.reference)) {
-        result.partIdByRefdes.set(symbol.reference, partId);
-      }
-      result.partIdByRefdes.set(effectiveReference, partId);
+    const owner = pose.units[0]!.unit;
+    const sheetOfUnit = new Map(
+      units.map((unit) => [unit.symbol.unit, unit.sheet]),
+    );
+    for (const pin of partPins) {
+      const sheet =
+        sheetOfUnit.get(pin.unit) ?? sheetOfUnit.get(owner) ?? units[0]!.sheet;
+      pins.push({ sheet, pin });
     }
 
-    // ─── Labels ───
-    // Hierarchical labels behave like global labels for cross-sheet net
-    // continuity (KiCad spec — string equality on net name). Include them
-    // here so the inserter and wire-stitching resolver pick them up.
-    const hierarchical = sheet.hierarchicalLabels ?? [];
-    // Index labels by world position so wire endpoints can anchor against
-    // them in the multi-step resolver below.
-    for (const label of [
-      ...sheet.labels,
-      ...sheet.globalLabels,
-      ...hierarchical,
-    ]) {
-      if (!label.text.trim()) continue;
-      const positionNm = frame.schPoint(label.at);
+    const symbolPins = symbolNode ? readSymbolPins(symbolNode) : [];
+    const missing = new Set(symbolPins.map((pin) => pin.unit));
+    for (const { symbol: placed } of units) missing.delete(placed.unit);
+    missing.delete(0);
+    if (missing.size > 0) {
+      unplacedUnits.push(`${reference} (unit ${[...missing].join(", ")})`);
+    }
+    for (const unit of units) {
+      const { toWorld } = unitPose(unit, frame);
+      for (const pin of symbolPins) {
+        if (pin.unit !== 0 && pin.unit !== unit.symbol.unit) continue;
+        const at = toWorld(pin.atMm);
+        const isRepeat = pin.unit === 0 && unit.symbol.unit !== owner;
+        const drawn = partPins.find((each) => each.number === pin.number);
+        if (isRepeat && drawn) {
+          const name = `${reference}.${pin.number} (unit ${unit.symbol.unit})`;
+          repeats.push({ sheet: unit.sheet, at, pinId: drawn.id, name });
+        }
+        if (!pin.isGlobalPower || pin.name === "" || pin.name === "~") continue;
+        if (!isRepeat || wired.get(unit.sheet)!.has(pointKey(at))) {
+          sources.push({ kind: "power", sheet: unit.sheet, text: pin.name, at });
+        }
+      }
+    }
+  }
+  warn("schematic_unit_not_placed", unplacedUnits);
+  warn("schematic_symbol_not_on_board", offBoard);
+
+  // ─── Names: labels, sheet pins, power symbols ───
+  const powerFlags: Array<{ sheet: SheetInstance; at: PointNm; name: string }> =
+    [];
+  const sheetByPath = new Map(sheets.map((sheet) => [sheet.path, sheet]));
+  for (const sheet of sheets) {
+    const { schematic } = sheet;
+    const toNm = schPoint(frame, sheet);
+    for (const [kind, labels] of [
+      ["local", schematic.labels],
+      ["global", schematic.globalLabels],
+      ["hierarchical", schematic.hierarchicalLabels],
+    ] as const) {
+      for (const { text, at } of labels) {
+        if (text.trim()) sources.push({ kind, sheet, text, at: toNm(at) });
+      }
+    }
+    for (const child of schematic.hierarchicalSheets) {
+      for (const { name, at, electricalType } of child.pins) {
+        sources.push({
+          kind: "sheetPin",
+          sheet,
+          text: name,
+          at: toNm(at),
+          isOutput: electricalType === "output",
+          child: sheetByPath.get(`${sheet.path}/${child.uuid}`) ?? null,
+        });
+      }
+    }
+    const nodes = librarySymbols(schematic);
+    for (const power of schematic.powerSymbols) {
+      const { symbol } = power;
+      const node = nodes.get(symbol.libName ?? symbol.libId);
+      const { toWorld, rotationDeg } = unitPose({ sheet, symbol }, frame);
+      const isFlag = power.libId === "power:PWR_FLAG";
+      const symbolPins = node
+        ? readSymbolPins(node)
+        : [
+            {
+              name: "",
+              number: "",
+              atMm: { x: 0, y: 0 },
+              type: isFlag ? "power_out" : "power_in",
+              isGlobalPower: !isFlag,
+            },
+          ];
+      for (const pin of symbolPins) {
+        const at = toWorld(pin.atMm);
+        if (pin.isGlobalPower) {
+          const byPin =
+            (schematic.version ?? 0) <= LAST_VERSION_WITH_POWER_BY_PIN &&
+            pin.name !== "" &&
+            pin.name !== "~";
+          const text = byPin ? pin.name : power.netName;
+          const source = { kind: "power", sheet, text, at } as const;
+          sources.push(source);
+          // A primitive has no mirror flag; the power glyphs are symmetric about it.
+          turnOf.set(source, rotationDeg);
+        } else if (pin.type === "power_out") {
+          powerFlags.push({ sheet, at, name: power.reference });
+        }
+      }
+    }
+  }
+  const nets = resolveSheetNets(sheets, sources, (sheet, point) =>
+    schPoint(frame, sheet)(point),
+  );
+  result.kicadNames = nets.kicadNames;
+  warn("label_scoped", nets.renamed);
+  warn("hierarchical_pin_unmatched", nets.unmatched);
+
+  // ─── Pin intent: no-connect markers and power flags ───
+  for (const { sheet, pin } of pins) {
+    result.kicadNetByPinId.set(pin.id, nets.netAt(sheet, pin.worldPositionNm));
+  }
+  const placedPins = pins.map(({ pin }) => pin);
+  const pinsByKey = groupBy(placedPins, (pin) => pointKey(pin.worldPositionNm));
+  const pinsByNet = groupBy(
+    placedPins,
+    (pin) => result.kicadNetByPinId.get(pin.id)!,
+  );
+  const undrawn = repeats.map(({ at }) => at);
+  const namedNets = new Set(sources.map(({ sheet, at }) => nets.netAt(sheet, at)));
+  const looseMarkers: string[] = [];
+  for (const sheet of sheets) {
+    let loose = 0;
+    for (const marker of sheet.schematic.noConnects) {
+      const at = schPoint(frame, sheet)(marker);
+      const net = nets.netAt(sheet, at);
+      let marked = pinsByKey.get(pointKey(at));
+      if (!marked && !namedNets.has(net)) {
+        // On a wire the marker means the pins the wire leads to.
+        marked = pinsByNet.get(net);
+        undrawn.push(at);
+      }
+      if (!marked) loose += 1;
+      for (const pin of marked ?? []) pin.electricalIntent = "no_connect";
+    }
+    if (loose > 0) looseMarkers.push(`${loose} on ${sheet.name}`);
+  }
+  warn("no_connect_without_pin", looseMarkers);
+  const skippedFlags: string[] = [];
+  for (const { sheet, at, name } of powerFlags) {
+    // The flag says that its net is supplied; the pin next to it carries that.
+    const distance = ({ worldPositionNm: p }: DesignerPin) =>
+      Math.hypot(p.x - at.x, p.y - at.y);
+    const [nearest] = (pinsByNet.get(nets.netAt(sheet, at)) ?? [])
+      .filter(
+        (pin) =>
+          pin.electricalType !== "no_connect" &&
+          pin.electricalIntent !== "no_connect",
+      )
+      .sort((a, b) => distance(a) - distance(b));
+    if (nearest) {
+      nearest.electricalIntent = "power_source";
+      undrawn.push(at);
+    } else {
+      skippedFlags.push(name);
+    }
+  }
+  warn("erc_flag_skipped", skippedFlags);
+
+  // KiCad wants every drawing of a shared pin on one net; here it is one pin.
+  const named = new Set(sources.map(({ at }) => pointKey(at)));
+  warn(
+    "schematic_nets_differ",
+    repeats
+      .filter(
+        ({ sheet, at, pinId }) =>
+          (named.has(pointKey(at)) || wired.get(sheet)!.has(pointKey(at))) &&
+          nets.netAt(sheet, at) !== result.kicadNetByPinId.get(pinId),
+      )
+      .map(({ name }) => name),
+  );
+
+  const hasPin = (key: string) => pinsByKey.has(key);
+  const all: SchematicDrawing = {
+    wires: [
+      ...sheets.flatMap((sheet) =>
+        sheet.schematic.wires.map((wire) =>
+          wire.points.map(schPoint(frame, sheet)),
+        ),
+      ),
+      ...nets.entryWires,
+    ],
+    sources: sources.filter((source) => !nets.busLabels.has(source)),
+  };
+  labelOpenEnds(all, hasPin);
+  const drawing = dropStubs(all, undrawn.map(pointKey), hasPin);
+
+  for (const part of parts) {
+    insertPart(tx, designId, part, timestamp);
+    result.partsInserted += 1;
+  }
+
+  // ─── Labels and power symbols ───
+  const anchors = new Map<string, string>(
+    pins.map(({ pin }) => [pointKey(pin.worldPositionNm), pin.id]),
+  );
+  const insertPrimitive = (primitive: DesignerPrimitive) => {
+    insertPrimitiveRow(tx, designId, primitive, timestamp);
+    result.primitivesInserted += 1;
+    anchors.set(
+      pointKey(primitive.positionNm),
+      primitivePinId(primitive.id),
+    );
+  };
+  const drawn = new Set<string>();
+  // Power symbols first: one that shares its point with a label of its name has
+  // to stay, because it names the net before every label.
+  const isPower = ({ kind }: NetNameSource) => Number(kind === "power");
+  for (const source of [...drawing.sources].sort(
+    (a, b) => isPower(b) - isPower(a),
+  )) {
+    const text = nets.nameOf(source);
+    const key = pointKey(source.at);
+    // Pins can be stacked, and a sheet pin can lie on a label of its net.
+    if (drawn.has(`${key} ${text}`)) continue;
+    if (source.kind === "power") {
+      const base = {
+        id: crypto.randomUUID(),
+        positionNm: source.at,
+        rotationDeg: turnOf.get(source) ?? 0,
+      };
+      // Only the exact name: GNDA, and gnd beside GND, are nets of their own.
+      insertPrimitive(
+        text === "GND"
+          ? { ...base, kind: "gnd" }
+          : { ...base, kind: "pwr", railText: text },
+      );
+    } else {
+      // The sheet box is not drawn, so an unwired pin of it names nothing.
+      if (
+        source.kind === "sheetPin" &&
+        !wired.get(source.sheet)!.has(key) &&
+        !anchors.has(key)
+      ) {
+        continue;
+      }
       tx.insert(schematicLabels)
         .values({
           id: crypto.randomUUID(),
-          designId: options.designId,
-          text: label.text,
-          xNm: positionNm.x,
-          yNm: positionNm.y,
+          designId,
+          text,
+          xNm: source.at.x,
+          yNm: source.at.y,
           createdAt: timestamp,
           updatedAt: timestamp,
         })
         .run();
       result.labelsInserted += 1;
-      labelTextByWorldKey.set(worldKey(positionNm.x, positionNm.y), label.text);
     }
-
-    // ─── Junctions ───
-    for (const junction of sheet.junctions) {
-      const positionNm = frame.schPoint(junction.at);
-      junctionWorldKeys.add(worldKey(positionNm.x, positionNm.y));
-    }
-
-    // ─── Power symbols → primitives ───
-    for (const power of sheet.powerSymbols) {
-      const primitive = powerSymbolToPrimitive(power, frame);
-      if (!primitive) continue;
-      insertPrimitiveRow(tx, options.designId, primitive, timestamp);
-      result.primitivesInserted += 1;
-      // Power symbols are pin-bearing primitives too; let wires anchor to
-      // them by world position (they are net sources for GND / VCC / etc.).
-      result.pinIdByWorldKey.set(
-        worldKey(primitive.positionNm.x, primitive.positionNm.y),
-        primitivePinId(primitive.id),
-      );
-    }
+    drawn.add(`${key} ${text}`);
   }
 
   // ─── Wires ───
-  //
-  // Multi-step endpoint resolver: pin world match → label position → junction
-  // position → other wire's endpoint → synthetic net_portal anchor. Each
-  // synthetic anchor is materialized as a `net_portal` primitive carrying any
-  // co-located label text so the projection's net extractor names the net
-  // correctly. Goal: zero wires dropped on real-world projects.
-  const anchorByKey = new Map<string, string>(result.pinIdByWorldKey);
-  const synthesizedAnchors: { reason: string; count: number }[] = [
-    { reason: "label", count: 0 },
-    { reason: "junction", count: 0 },
-    { reason: "wire-joint", count: 0 },
-    { reason: "floating", count: 0 },
-  ];
-
-  // Pre-index wire endpoints across sheets so a single synthetic anchor can
-  // serve multiple wire ends sharing a coordinate (T-joints).
-  const allWireEndpointsKey = new Set<string>();
-  for (const sheet of options.schematics) {
-    for (const wire of sheet.wires) {
-      if (wire.points.length < 2) continue;
-      const s = frame.schPoint(wire.points[0]!);
-      const t = frame.schPoint(wire.points[wire.points.length - 1]!);
-      allWireEndpointsKey.add(worldKey(s.x, s.y));
-      allWireEndpointsKey.add(worldKey(t.x, t.y));
-    }
-  }
-
-  function resolveOrCreateAnchor(pointNm: { x: number; y: number }): {
-    pinId: string;
-    reason: "pin" | "label" | "junction" | "wire-joint" | "floating";
-  } {
-    const key = worldKey(pointNm.x, pointNm.y);
-    const cached = anchorByKey.get(key);
-    if (cached) {
-      return { pinId: cached, reason: "pin" };
-    }
-    const labelText = labelTextByWorldKey.get(key);
-    const isJunction = junctionWorldKeys.has(key);
-    const isWireJoint = allWireEndpointsKey.has(key);
-
-    // Choose category for the synthetic anchor (used for portalText + stats).
-    const reason: "label" | "junction" | "wire-joint" | "floating" = labelText
-      ? "label"
-      : isJunction
-        ? "junction"
-        : isWireJoint
-          ? "wire-joint"
-          : "floating";
-
-    const primitive = {
+  // A wire ends on a pin; where KiCad has none, an unseen junction node holds it.
+  const anchorAt = (positionNm: PointNm): string => {
+    const known = anchors.get(pointKey(positionNm));
+    if (known) return known;
+    insertPrimitive({
       id: crypto.randomUUID(),
-      kind: "net_portal" as const,
-      positionNm: pointNm,
-      rotationDeg: 0 as 0 | 90 | 180 | 270,
-      portalText: labelText ?? "",
-    };
-    insertPrimitiveRow(tx, options.designId, primitive, timestamp);
-    result.primitivesInserted += 1;
-    const pinId = primitivePinId(primitive.id);
-    anchorByKey.set(key, pinId);
-    const slot = synthesizedAnchors.find((s) => s.reason === reason)!;
-    slot.count += 1;
-    return { pinId, reason };
-  }
-
-  for (const sheet of options.schematics) {
-    for (const wire of sheet.wires) {
-      if (wire.points.length < 2) {
-        result.wiresDropped += 1;
-        continue;
-      }
-      const pointsNm = wire.points.map(frame.schPoint);
-      const sourceAnchor = resolveOrCreateAnchor(pointsNm[0]!);
-      const targetAnchor = resolveOrCreateAnchor(
-        pointsNm[pointsNm.length - 1]!,
-      );
-      // Degenerate self-loop (source == target after anchor resolve) — skip
-      // so we don't violate any future cycle-detection in net extraction.
-      if (sourceAnchor.pinId === targetAnchor.pinId) {
-        result.wiresDropped += 1;
-        continue;
-      }
-      insertWire(
-        tx,
-        options.designId,
-        {
-          id: crypto.randomUUID(),
-          sourcePinId: sourceAnchor.pinId,
-          targetPinId: targetAnchor.pinId,
-          pointsNm,
-        },
-        timestamp,
-      );
-      result.wiresInserted += 1;
+      kind: "junction",
+      positionNm,
+      rotationDeg: 0,
+    });
+    return anchors.get(pointKey(positionNm))!;
+  };
+  for (const pointsNm of drawing.wires) {
+    const [first, last] = [pointsNm[0]!, pointsNm.at(-1)!];
+    if (pointKey(first) === pointKey(last)) {
+      result.wiresDropped += 1;
+      continue;
     }
-  }
-  for (const slot of synthesizedAnchors) {
-    if (slot.count > 0) {
-      result.warnings.push({
-        code: `wire_anchor_synthesized_${slot.reason}`,
-        severity: slot.reason === "floating" ? "warning" : "info",
-        message: `Created ${slot.count} synthetic net_portal anchor(s) for wire endpoints anchored to ${slot.reason}.`,
-      });
-    }
+    insertWire(
+      tx,
+      designId,
+      {
+        id: crypto.randomUUID(),
+        sourcePinId: anchorAt(first),
+        targetPinId: anchorAt(last),
+        pointsNm,
+      },
+      timestamp,
+    );
+    result.wiresInserted += 1;
   }
   if (result.wiresDropped > 0) {
-    result.warnings.push({
-      code: "wires_dropped_degenerate",
-      severity: "warning",
-      message: `Dropped ${result.wiresDropped} degenerate wire(s) (zero points or self-loop after anchor resolution).`,
-    });
+    warn("wires_dropped_degenerate", [`${result.wiresDropped} of them`]);
   }
-
-  // Silence unused-export hint; recomputePinWorldPositions is reserved for a
-  // future refactor that re-uses the existing helper rather than the local
-  // transform call above.
-  void recomputePinWorldPositions;
-
   return result;
 }
 
-function unitSuffixed(reference: string, unit: number): string {
-  // KLC S3.8: unit 1 = no suffix, unit 2 = "B", unit 3 = "C", … unit 26 = "Z".
-  // Fall back to "_U<n>" for the rare >26-unit case.
-  if (unit <= 1) return reference;
-  if (unit <= 26) {
-    const suffix = String.fromCharCode(65 + (unit - 1)); // 65 = 'A'
-    return `${reference}${suffix}`;
+interface SchematicDrawing {
+  wires: PointNm[][];
+  sources: NetNameSource[];
+}
+
+const endsOf = (wire: PointNm[]): [PointNm, PointNm] => [wire[0]!, wire.at(-1)!];
+
+/**
+ * In KiCad a label can sit anywhere on a wire that leads nowhere else, or only
+ * to a bus, which is not drawn. Here a wire ends at something, so the label goes
+ * to the open end.
+ */
+function labelOpenEnds(
+  { wires, sources }: SchematicDrawing,
+  hasPin: (key: string) => boolean,
+): void {
+  const lines = wires.map(endsOf);
+  const grid = new SegmentGrid<Line>();
+  for (const line of lines) grid.add(line[0], line[1], line);
+  const endsAt = groupBy(lines.flat(), pointKey);
+  const taken = new Set(sources.map(({ at }) => pointKey(at)));
+  const isOpen = (end: PointNm) =>
+    endsAt.get(pointKey(end))!.length === 1 &&
+    !hasPin(pointKey(end)) &&
+    !taken.has(pointKey(end)) &&
+    grid.near(end).filter((line) => isOnLine(line, end)).length === 1;
+  const stubs = lines
+    .flatMap(([from, to]): Array<[PointNm, PointNm]> => [[from, to], [to, from]])
+    .filter(([, end]) => isOpen(end));
+  const stubAt = lineFinder(stubs);
+  for (const source of sources) {
+    if (source.kind === "power" || source.kind === "sheetPin") continue;
+    const stub = stubAt(source.at);
+    if (!stub || taken.has(pointKey(stub[1]))) continue;
+    taken.add(pointKey(stub[1]));
+    source.at = stub[1];
   }
-  return `${reference}_U${unit}`;
 }
 
-function worldKey(xNm: number, yNm: number): string {
-  // Quantize to 0.1 mm (100_000 nm). KiCad coords are exact mm; OpenPCB pins
-  // come from float mm and may have rounding noise → loose tolerance.
-  const grain = 100_000;
-  const qx = Math.round(xNm / grain) * grain;
-  const qy = Math.round(yNm / grain) * grain;
-  return `${qx},${qy}`;
-}
-
-function powerSymbolToPrimitive(
-  power: ParsedKicadSchPowerSymbol,
-  frame: KicadBoardFrame,
-): DesignerPrimitive | null {
-  // Inspect surfaces the parser's omission warning. A flag asserts a local
-  // source; naming a rail after its Value would short unrelated supplies.
-  if (power.libId === "power:PWR_FLAG") return null;
-  const positionNm = frame.schPoint(power.at);
-  // A primitive has no mirror flag; the power glyphs are symmetric about it.
-  const rotationDeg = normalizeRotationDeg(
-    frame.schSymbolTransform(power.rotationDeg, power.symbol.mirror).rotationDeg,
+/**
+ * A wire that only leads to something not drawn here, a power flag or a pin
+ * that another unit has already, would end in nothing, and a power symbol there
+ * would touch nothing. They are left out with it.
+ */
+function dropStubs(
+  { wires, sources }: SchematicDrawing,
+  undrawn: readonly string[],
+  hasPin: (key: string) => boolean,
+): SchematicDrawing {
+  const [keptWires, keptSources] = [new Set(wires), new Set(sources)];
+  const endKeys = (wire: PointNm[]) => endsOf(wire).map(pointKey);
+  const wiresAt = groupBy(
+    wires.flatMap((wire) => endKeys(wire).map((key) => ({ key, wire }))),
+    ({ key }) => key,
   );
-  // Canonical ground only. Variants like GND1 / GNDA / GNDREF stay distinct
-  // nets (they fall through to a named PWR rail), since the projection now
-  // globally unions every "GND" port into a single net.
-  const lowerName = power.netName.trim().toLowerCase();
-  const isGnd = lowerName === "gnd" || lowerName === "ground";
-  if (isGnd) {
-    return {
-      id: crypto.randomUUID(),
-      kind: "gnd",
-      positionNm,
-      rotationDeg,
-    };
+  const sourcesAt = groupBy(sources, ({ at }) => pointKey(at));
+  const open = [...undrawn];
+  for (const key of open) {
+    if (hasPin(key)) continue;
+    const names = sourcesAt.get(key) ?? [];
+    const lines = (wiresAt.get(key) ?? []).filter(({ wire }) =>
+      keptWires.has(wire),
+    );
+    if (lines.length === 0) {
+      if (names.every(({ kind }) => kind === "power")) {
+        for (const name of names) keptSources.delete(name);
+      }
+      continue;
+    }
+    const { wire } = lines[0]!;
+    if (lines.length > 1 || names.length > 0) continue;
+    const segments = wire
+      .slice(1)
+      .map((end, i): [PointNm, PointNm] => [wire[i]!, end]);
+    const isNamed = sources.some(
+      ({ at }) =>
+        !endKeys(wire).includes(pointKey(at)) &&
+        segments.some((segment) => isOnLine(segment, at)),
+    );
+    if (isNamed) continue;
+    keptWires.delete(wire);
+    open.push(...endKeys(wire).filter((end) => end !== key));
   }
-  return {
-    id: crypto.randomUUID(),
-    kind: "pwr",
-    positionNm,
-    rotationDeg,
-    railText: power.netName,
-  };
+  return { wires: [...keptWires], sources: [...keptSources] };
+}
+
+/**
+ * Post-import check: the pins of the imported schematic must fall into the
+ * same nets as in KiCad. OpenPCB joins a wire end to the wire it touches, and
+ * KiCad only at a junction, so a schematic that KiCad itself would complain
+ * about can come out different.
+ */
+export function checkImportedNets(
+  { nets, parts }: Pick<DesignerSchematicProjection, "nets" | "parts">,
+  kicadNetByPinId: ReadonlyMap<string, string>,
+): KicadProjectImportWarning | null {
+  const labelOfPin = new Map(
+    parts.flatMap((part) =>
+      part.pins.map((pin) => [
+        pin.id,
+        `${part.reference}.${pin.number ?? pin.name}`,
+      ]),
+    ),
+  );
+  const importedByKicad = new Map<string, string>();
+  const wrong = new Set<string>();
+  for (const net of nets) {
+    const byKicad = new Map<string, string>();
+    for (const pinId of net.pinIds) {
+      const kicadNet = kicadNetByPinId.get(pinId);
+      if (kicadNet && !byKicad.has(kicadNet)) byKicad.set(kicadNet, pinId);
+    }
+    for (const [kicadNet, pinId] of byKicad) {
+      if (byKicad.size > 1 || importedByKicad.has(kicadNet)) {
+        wrong.add(`${labelOfPin.get(pinId)} (${net.name})`);
+      }
+      importedByKicad.set(kicadNet, net.id);
+    }
+  }
+  if (wrong.size === 0) return null;
+  return kicadImportWarning("schematic_nets_differ", {
+    details: { items: [...wrong] },
+  });
 }

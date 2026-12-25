@@ -102,6 +102,7 @@ describe("audit B1 — clearance engine", () => {
         board: boardWithRules({
           fabricator: "custom",
           clearance: { traceToTraceMm: 0.127 },
+          netClasses: [],
         }),
         traces: [
           trace("a", null, [[0, 0], [10, 0]], { netClassId: "nc-none" }),

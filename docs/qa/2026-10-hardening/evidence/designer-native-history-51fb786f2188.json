@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "scope": "Designer native keyboard, placement and history regressions for T-094 and T-200",
+  "evidenceRecordedAtHead": "51fb786f2188edb510775018ec9fb8f83135504a",
+  "regressionCommit": "51fb786f2188edb510775018ec9fb8f83135504a",
+  "recordedAt": "2026-12-25T21:59:58+00:00",
+  "environment": {
+    "platform": "Linux x86_64",
+    "node": "v22.24.0",
+    "electron": "41.10.6",
+    "playwright": "1.60.0",
+    "renderer": "npm run build --workspace src/core/frontend -- --outDir /workspace/scratch/dist5",
+    "server": "python -m http.server 1420 --bind 127.0.0.1 --directory /workspace/scratch/dist5",
+    "electronLauncher": "Local wrapper for electron/node_modules/electron/dist/electron with --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader on the isolated Xvfb display.",
+    "rendererIndexSha256": "39cbf7c51df266edf0f998c5a696df90bf19d2880eebc6e6b648a73aedbfd087",
+    "mainBundleSha256": "ee3f8de0de3d1ab124ad09ae0089afac8b1eda9d5e004c40f08d0e102f8d5cb0"
+  },
+  "sources": {
+    "tests/e2e/electron-designer-keyboard.spec.ts": "a8310dbcf089b1492ecfcbeb7e9a5ed0c897b4422ce0f7f33ea9bc4f1c0a8bee",
+    "tests/e2e/electron-designer-anchors.spec.ts": "b8d188341c999025cd1c2759688ebccd701943c31b4bcd37d028468cb45b3cc8",
+    "tests/e2e/electron-designer-hardening.spec.ts": "3f483993e574ea9d0e6c400975b8bae223d1e677a6eb38444d54fd0d8144d858"
+  },
+  "regressions": [
+    {
+      "tid": "T-094",
+      "path": "tests/e2e/electron-designer-keyboard.spec.ts",
+      "name": "Undo and Redo restore geometry while text fields and active placement keep their own keys"
+    },
+    {
+      "tid": "T-200",
+      "path": "tests/e2e/electron-designer-hardening.spec.ts",
+      "name": "rapid schematic actions use successive revisions and native Undo restores geometry"
+    }
+  ],
+  "checks": [
+    {
+      "command": "OPENPCB_E2E_NO_WEBSERVER=1 OPENPCB_CAPTURE=1 OPENPCB_CAPTURE_W=1440 OPENPCB_CAPTURE_H=900 OPENPCB_NATIVE_RENDERER_DIST=/workspace/scratch/dist5 ELECTRON_OVERRIDE_DIST_PATH=/workspace/scratch/sw xvfb-run -a -s '-screen 0 1600x1080x24 -nolisten tcp' npx --no-install playwright test --project=electron-desktop --workers=1 --output=/workspace/scratch/history6-result tests/e2e/electron-designer-keyboard.spec.ts tests/e2e/electron-designer-anchors.spec.ts tests/e2e/electron-designer-hardening.spec.ts",
+      "exitCode": 0,
+      "testsPassed": 11,
+      "passed": [
+        "renderer workers can read locally verified resident font blobs (11.8s)",
+        "rotated off-grid pins remain exact at two zoom levels and through Undo/reopen (19.4s)",
+        "library MIME drop commits the same grid coordinate as explicit command placement (13.3s)",
+        "drag snaps an off-grid origin; Undo restores it and Duplicate snaps only the copy (17.9s)",
+        "rapid schematic actions use successive revisions and native Undo restores geometry (9.1s)",
+        "PCB commands share ordering and preserve exact hole coordinates (11.2s)",
+        "schematic pointer placement uses the 1.27 mm grid independently of visibility (11.4s)",
+        "PCB pointer placement follows selectable grid and survives reopen (17.7s)",
+        "real revision conflict retains the edit until reviewed reapply (12.5s)",
+        "delayed native Undo refuses an intervening external revision (13.4s)",
+        "Undo and Redo restore geometry while text fields and active placement keep their own keys (10.4s)"
+      ]
+    }
+  ],
+  "limitations": [
+    "Development Electron with local renderer assets and isolated profiles. No packaged release or macOS qualification. The temporary paths describe this run and need a local build to reproduce."
+  ]
+}

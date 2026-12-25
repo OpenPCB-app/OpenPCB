@@ -7,8 +7,9 @@
  */
 import { Database } from "bun:sqlite";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DesignerSDK, LibraryFootprintPlacementSnapshot } from "../../../sdks";
+import { MODULE_SDK_TOKENS, type DesignerSDK, type LibraryFootprintPlacementSnapshot } from "../../../sdks";
 import { convertLegacyFootprintData } from "../../../modules/library/backend/builtins/footprint-frame-repair";
 import { classifyFootprintData } from "../../../modules/library/backend/import/footprint-frame-class";
 import { readAssetJson, readOpclibFromPath } from "../../../modules/library/backend/sync/opclib-reader";
@@ -115,6 +116,92 @@ describe("rows already in the database", () => {
     expect(rowData(SOIC8)).toEqual(converted);
   });
 
+  const addRow = (id: string, data: Data | string) =>
+    sqlite()
+      .prepare("INSERT INTO library_footprints (id, name, data_json, created_at, source_id) VALUES (?, ?, ?, '2026-01-01', 'user.local')")
+      .run(id, id, typeof data === "string" ? data : JSON.stringify(data));
+
+  test("a damaged row neither stops the start nor keeps the others mirrored", async () => {
+    await bootDesignerRuntime("frame-damaged");
+    const legacy = (await packFootprints()).get(SOIC8)!;
+    const damaged = structuredClone(legacy);
+    delete damaged.raw.rawSource;
+    delete damaged.normalized.preview.graphics;
+    addRow("damaged", damaged);
+    addRow("broken-json", "{not json");
+    addRow("intact", legacy);
+    const runtime = new ModuleRuntime({
+      moduleRegistry: new ModuleRouterRegistry(),
+      workspaceRoot: path.resolve(import.meta.dir, "../../.."),
+    });
+    await runtime.bootstrap();
+    expect(runtime.getSdkRegistry().has(MODULE_SDK_TOKENS.LIBRARY)).toBe(true);
+    expect(classifyFootprintData(rowData("intact")).frameClass).toBe("kicad-converted");
+    expect(rowData("damaged")).toEqual(damaged);
+  });
+
+  test("the database copy is complete before it gets its name", async () => {
+    await bootDesignerRuntime("frame-snapshot");
+    const target = `${process.env.OPENPCB_DB_PATH}.before-footprint-conversion`;
+    addRow("legacy", (await packFootprints()).get(SOIC8)!);
+    // What a start that was killed during the copy leaves behind.
+    writeFileSync(`${target}.partial`, "SQLite format 3");
+    writeFileSync(`${target}.partial-journal`, "x");
+    await reboot();
+    expect(classifyFootprintData(rowData("legacy")).frameClass).toBe("kicad-converted");
+    expect(existsSync(`${target}.partial`)).toBe(false);
+    const copy = new Database(target, { readonly: true });
+    expect(copy.prepare("SELECT count(*) AS n FROM library_footprints WHERE id = 'legacy'").get()).toEqual({ n: 1 });
+    copy.close();
+    const written = readFileSync(target);
+    addRow("later", (await packFootprints()).get(SOT23)!);
+    await reboot();
+    expect(readFileSync(target).equals(written)).toBe(true);
+  });
+
+  test("a user's copy of a SOT-23 transistor keeps base and emitter on their pads", async () => {
+    const { server } = await bootDesignerRuntime("frame-clone");
+    const clone = async (id: string) => {
+      const res = await server.fetch(
+        new Request(`http://localhost/api/modules/library/components/${id}/clone`, { method: "POST" }),
+      );
+      return ((await res.json()) as Data).data.componentId as string;
+    };
+    const copy = await clone(NPN);
+    const copyOfCopy = await clone(copy);
+    const shared = await clone(NPN);
+    const renamed = await clone(NPN);
+    const footprintOf = (id: string) =>
+      (sqlite().prepare("SELECT footprint_id AS f FROM library_components WHERE id = ?").get(id) as { f: string }).f;
+    // As older versions left them: Y-down footprint, pins 1-2-3 on pads 1-2-3.
+    const legacy = (await packFootprints()).get(SOT23)!;
+    const oldMap = JSON.stringify(["E", "B", "C"].map((pinName, i) => (
+      { pinNumber: `${i + 1}`, padNumber: `${i + 1}`, pinName }
+    )));
+    // The first releases let a copy share the pack's footprint row.
+    sqlite().prepare("UPDATE library_component_footprints SET footprint_id = ? WHERE component_id = ?").run(SOT23, shared);
+    sqlite().prepare("UPDATE library_components SET footprint_id = ? WHERE id = ?").run(SOT23, shared);
+    sqlite().prepare("UPDATE library_components SET name = 'My EBC part', description = 'mine' WHERE id = ?").run(renamed);
+    sqlite().prepare("UPDATE library_components SET name = 'NPN Transistor SOT-23 EBC (Copy)' WHERE id = ?").run(copy);
+    for (const id of [copy, copyOfCopy, shared, renamed]) {
+      writeRow(footprintOf(id), legacy, id === shared ? "openpcb.core" : "user.local");
+      sqlite().prepare("UPDATE library_component_footprints SET pinmap_json = ? WHERE component_id = ?").run(oldMap, id);
+    }
+    await reboot();
+    const row = (id: string) =>
+      sqlite().prepare(
+        `SELECT c.name, c.description, f.pinmap_json AS m FROM library_components c
+         JOIN library_component_footprints f ON f.component_id = c.id WHERE c.id = ?`,
+      ).get(id) as { name: string; description: string; m: string };
+    for (const id of [copy, copyOfCopy, shared, renamed]) {
+      expect(classifyFootprintData(rowData(footprintOf(id))).frameClass).toBe("kicad-converted");
+      const padOf = Object.fromEntries((JSON.parse(row(id).m) as Data[]).map((m) => [m.pinName, m.padNumber]));
+      expect(padOf).toEqual({ B: "1", E: "2", C: "3" });
+    }
+    expect(row(copy).name).toBe("NPN Transistor SOT-23 BEC (Copy)");
+    expect(row(renamed)).toMatchObject({ name: "My EBC part", description: "mine" });
+  });
+
   test("a row that does not match its KiCad source is left alone", async () => {
     await bootDesignerRuntime("frame-ambiguous");
     const edited = structuredClone((await packFootprints()).get(SOT23)!);
@@ -168,6 +255,65 @@ describe("designs that already placed a mirrored footprint", () => {
 
     await sdk.undo(designId, "designer-test-session");
     expect((await part()).footprintFrame).toBe("mirrored");
+  });
+
+  test("a part that was the right way round but lost its slots is offered the update", async () => {
+    const { sdk, server } = await bootDesignerRuntime("frame-slots");
+    const post = async (route: string, body: unknown) => {
+      const res = await server.fetch(
+        new Request(`http://localhost/api/modules/library/imports/${route}`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        }),
+      );
+      return ((await res.json()) as Data).data;
+    };
+    const JACK = `(footprint "JACK" (version 20240108) (generator "pcbnew") (layer "F.Cu")
+      (pad "1" thru_hole oval (at -3 0 90) (size 4 2) (drill oval 3 1) (layers "*.Cu" "*.Mask"))
+      (pad "2" thru_hole oval (at 3 0 90) (size 4 2) (drill oval 3 1) (layers "*.Cu" "*.Mask")))`;
+    const files = {
+      symbolLibrary: { fileName: "J.kicad_sym", content: `(kicad_symbol_lib (version 20231120) (symbol "J"
+        (property "Reference" "J" (at 0 0 0)) (property "Value" "J" (at 0 0 0)) (symbol "J_1_1"
+        (pin passive line (at -5.08 0 0) (length 1.27) (name "A") (number "1"))
+        (pin passive line (at 5.08 0 0) (length 1.27) (name "B") (number "2")))))` },
+      footprints: [{ fileName: "JACK.kicad_mod", content: JACK }],
+    };
+    const inspected = await post("kicad/inspect", files);
+    const { componentId } = await post("kicad", {
+      ...files,
+      selection: { symbolId: inspected.symbols[0].id, footprintId: inspected.footprints[0].id },
+      component: { name: "Jack", description: "" },
+    });
+    const design = await sdk.createDesign({ name: "jack" });
+    const placed = await dispatchOk(sdk, design.id, { type: "place_part", componentId, positionNm: { x: 0, y: 0 } });
+    const part = async () => (await sdk.getSchematicProjection(design.id))!.parts[0]!;
+    expect((await part()).footprintStale).toBe(false);
+
+    // The 0.1.2 importer dropped both the slot and the hole diameter for
+    // (drill oval ...). The current parser preserves both, so model that loss
+    // explicitly with the same pad centres, sizes and rotations.
+    const { frameClass: _new, ...snapshot } = (await part()).footprint;
+    const preview = snapshot.preview!;
+    expect(preview.pads).toMatchObject(
+      [1, 2].map(() => ({ drillSlotMm: { widthMm: 3, heightMm: 1 }, drillDiameterMm: 1 })),
+    );
+    const old = {
+      ...preview,
+      frame: undefined,
+      pads: preview.pads.map((pad) => ({
+        ...pad, drillSlotMm: undefined, drillDiameterMm: undefined,
+      })),
+    };
+    sqlite()
+      .prepare("UPDATE designer_schematic_parts SET footprint_snapshot_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ...snapshot, preview: old }), placed.createdEntityId!);
+    expect(await part()).toMatchObject({ footprintStale: true });
+    expect((await part()).footprintFrame).toBeUndefined();
+
+    await dispatchOk(sdk, design.id, { type: "refresh_part_footprint", partIds: [placed.createdEntityId!] });
+    expect((await part()).footprintStale).toBe(false);
+    expect((await part()).footprint.preview!.pads).toMatchObject(
+      [1, 2].map(() => ({ drillSlotMm: { widthMm: 3, heightMm: 1 } })),
+    );
   });
 
   test("Gerber: SOIC-8 pads run counter-clockwise from pin 1 top left", async () => {

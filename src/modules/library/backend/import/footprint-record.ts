@@ -11,6 +11,7 @@ import type {
 } from "../../../../shared/rendering/types";
 import { buildIdentityPinMapJson } from "./pinmap";
 import {
+  isBareHole,
   validateDrawnPads,
   validateFootprintPads,
   validateSymbolPinsCoverFootprintPads,
@@ -55,7 +56,10 @@ export function buildAuthoredFootprintRecord(params: {
   provenance?: Record<string, unknown>;
 }): AuthoredFootprintRecord {
   const { mode, source, metadata, symbol, footprintId, now } = params;
-  validateFootprintPads(source);
+  validateFootprintPads({
+    ...source,
+    pads: source.pads.filter((pad) => !isBareHole(pad)),
+  });
   if (mode === "drawn") validateDrawnPads(source.pads);
   validateSymbolPinsCoverFootprintPads(symbol, source);
   const model = buildFootprintRenderModel(source);

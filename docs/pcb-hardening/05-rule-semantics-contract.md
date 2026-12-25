@@ -137,7 +137,8 @@ every consumer:
    canvas' default-class lookup and `classIdForName` all call it). The stored array order is
    therefore semantic: the first class is the default, and no UI reorders classes.
 
-A null net has no class: `netClassIdOf(null) = ""`, class clearance 0, no scope matches.
+A null net has no class: `netClassIdOf(null) = ""`, no scope matches; its clearance is that of
+the default class (§4.5).
 
 The `netClassId` stored on a trace or via is a creation-time hint for the route tool's width /
 via defaults. **No legality consumer reads it** — batch DRC, live DRC, the router's clearance
@@ -148,6 +149,37 @@ S6: the pending trace's class for clearance is `netClassIdOf(session.netId)`, no
 `NETCLASS_TRACE_WIDTH` / `NETCLASS_VIA_*` keep their intent gate: they fire only for nets whose
 class came from step 1 or 2, never from the default class (a class's nominal width is not a
 minimum for an unclassed net).
+
+### 3.1 Necks at pads
+
+A fine-pitch pad can leave no room for the width of its net's class. The piece of track that leaves
+it is then thinner of necessity, and `NETCLASS_TRACE_WIDTH` does not report it. `pad-neck.ts` holds
+the one definition; the check, the live gate and the autorouter (16 §3) use it. A trace is a neck
+when all of this holds, with `W` the class width and `c` the clearance the resolver gives for the net
+against that neighbour (or the fabricator's, if larger):
+
+- One of its ends lies on a pad of its own net (tier net, 13 §4.2) on its layer.
+- That pad is crowded: the copper of a pad of another net is closer to it than `c + W/2`. Those pads
+  are its _neighbours_.
+- The trace is where `W` does not fit: its centreline comes closer than `c + W/2` to a neighbour.
+- It ends as soon as there is room: every point of the centreline lies in the pad or within `c + W` of
+  a neighbour, and none is further than that from the pad. `c + W` is how far a track of the full width
+  reaches that passes the neighbour at its clearance.
+
+So the extent follows from the pads on the board and the rules, and no length is a constant. The trace
+that goes on behind the neck is judged as any other: a track that stays thin is one trace that leaves
+the extent, or a second trace that touches no pad, and is reported.
+
+What a neck does not change: `TRACE_WIDTH_MIN` and `FAB_TRACE_WIDTH` hold for it, and so do scoped
+`trackWidth` rules. `TRACE_CURRENT_WIDTH` still reports it (13 §5). The track behind it counts as copper
+that enters the pad, so the mask opening of that pad may show it (11 §4). On a board that raises
+`NETCLASS_TRACE_WIDTH` to an error the class width is a minimum, and there are no necks.
+
+KiCad goes further: there a class width is only the preferred size. Its implicit rule sets the board's
+minimum track width as `Min` and the class width as `Opt` (`pcbnew/drc/drc_engine.cpp`,
+`loadImplicitRules`, KiCad 9.0), and `drc_test_provider_track_width.cpp` compares with `Min` and `Max`
+alone, so it reports no track for being thinner than its class. OpenPCB keeps that finding, because a
+power track that is thin all the way is a mistake worth seeing.
 
 ## 4. Clearance resolution
 
@@ -164,6 +196,8 @@ explicit := first rule r in ORDER(enabled clearance rules) such that
           and (no netClass scope  or class(a) ∈ r.netClassIds or class(b) ∈ r.netClassIds)
           and (no area scope      or inside(p_a, r.area) and inside(p_b, r.area))
 implicit := max(board[K], classClearance(a.net), classClearance(b.net))
+              and at most gap(a.net, b.net) when the two nets are a differential pair with a stated
+              gap (14 §4.2: its own, or the one both classes agree on) and K ∉ POUR_KINDS
 value    := explicit ? explicit.mm : implicit          // an explicit rule MAY relax
 ordinary := max(value, floor)                          // floor = minimums.clearanceMm ?? 0
 mm       := max(ordinary, voltage ?? 0)                // S13: the IPC-2221 term, never relaxable (13 §3.1)
@@ -272,8 +306,8 @@ resolution can return for that pair, so no candidate is discarded before evaluat
 ### 4.5 Null nets
 
 An item with a null net (unassigned pad, orphan trace) matches no `net` / `netClass` scope, has
-class clearance 0, and is still subject to the board rule, `layer` / `area` / `pairKind`
-scopes and the floor. The short tier is unchanged: it fires only between two different *known*
+the clearance of the default class like a net without a class (KiCad judges it the same way), and
+is still subject to the board rule, `layer` / `area` / `pairKind` scopes and the floor. The short tier is unchanged: it fires only between two different *known*
 nets. Since S13 the nets an item RESOLVES with are its tier nets (`13-electrical-contract.md`
 §4): unassigned copper whose connected component carries exactly one named net resolves as
 that net (class, net-scoped rules, voltage), while the short tier, the bridge record and every
@@ -352,8 +386,8 @@ c(M) = max( Z.clearanceMm ?? 0,                                       // the zon
 
 The zone tier's former board component `max(0.5, traceToTrace, traceToPad, padToPad,
 traceToVia)` becomes the per-kind implicit tier of §4.1 through `pourToCopperMm` (absent = 0.5 —
-the constant the kernel has always used; its provenance is KiCad's zone-clearance default,
-**needs verification**). NPTH and edge halos keep `copperToBoardEdgeMm` (S5 §5, S11).
+the constant the kernel has always used; KiCad 7.0.11 reads a zone without a clearance as
+0.5 mm). NPTH and edge halos keep `copperToBoardEdgeMm` (S5 §5, S11).
 
 Behaviour change (release note): today every obstacle gets the maximum over all four board
 clearances; per kind, a board whose `traceToPadMm` is below `traceToTraceMm` (both above 0.5)
@@ -468,9 +502,11 @@ anchor switch (`violation-id.ts` `anchorKey`, `drc-labels.ts` `resolveAnchorLabe
    (probe ladder P-A0..P-A2 re-run).
 4. **Reports agree across entry points** — the assistant's `run_drc` now honours
    `drcSeverityOverrides`.
-5. **Floor `minimums.clearanceMm = 0.1` on new boards** (`createDefaultPcbBoardSettings`);
-   existing boards, the golden fixtures and the DRC test fixtures keep the field absent (= 0).
-   The read path never invents it; the update path preserves it when a payload omits the key.
+5. **Floor `minimums.clearanceMm = 0.1` and `clearance.copperToHoleMm = 0.25` on new boards**
+   (`createDefaultPcbBoardSettings`; 0.25 is KiCad 9's `DEFAULT_HOLECLEARANCE`). Existing boards,
+   the golden fixtures and the DRC test fixtures keep the fields absent: no floor, and the edge
+   distance around a non-plated hole. The read path never invents them; the update path preserves
+   them when a payload omits the key.
 6. **`electrical` survives a design-rules dialog save** (it was reset to the defaults on every
    save); `pourToCopperMm`, `holeToBoardEdgeMm` and the floor are preserved the same way; `null`
    clears an optional key.
@@ -489,19 +525,24 @@ anchor switch (`violation-id.ts` `anchorKey`, `drc-labels.ts` `resolveAnchorLabe
 
 `board.design_settings.rules` → `min_clearance` → `minimums.clearanceMm` (KiCad's own default
 is 0); `min_track_width` → `minimums.traceWidthMm`; `min_via_diameter` →
-`minimums.viaDiameterMm`; `min_through_hole_diameter` → `minimums.drillSizeMm` and
+`minimums.viaDiameterMm`; `min_connection` → `dfm.sliverWidthMm`, `min_silk_clearance` →
+`silkscreen.silkToMaskClearanceMm` and the board file's `solder_mask_min_width` →
+`solderMask.minBridgeMm`, each unless it is 0; `min_through_hole_diameter` → `minimums.drillSizeMm` and
 `minimums.viaDrillMm` (KiCad has one drill minimum); `min_via_annular_width` →
 `minimums.annularRingMm`; `min_hole_to_hole` → `minimums.holeToHoleMm`;
 `min_copper_edge_clearance` → `clearance.copperToBoardEdgeMm`; `min_hole_clearance` →
 `clearance.copperToHoleMm`. A minimum the project leaves out takes KiCad's own default (from its
 source, 8.0 and 9.0), because that is what KiCad checks. The board gets the project's net classes
-only: OpenPCB's built-in Power and GND classes, which nets get by name, are not added. The board's per-kind clearances take the `Default`
-net class clearance (KiCad's working clearance for unclassed nets) — the floor stays the
-project's `min_clearance`, which reproduces KiCad's "class clearance, floored by the board
-minimum" semantics. Per-net assignments: `classes[].nets` (v6) and `netclass_patterns`
-(v7/8, `{ pattern, netclass }`, exact names only — a wildcard pattern warns
-`kicad_netclass_pattern_unsupported`) → `perNetClassAssignments` by net name after net
-creation; `netclass_assignments` (v9) is mapped when it is a plain `netName → className`
+only: OpenPCB's built-in Power and GND classes, which nets get by name, are not added. The board's per-kind clearances,
+`pourToCopperMm` included, take the smallest net class clearance and the floor stays the project's `min_clearance`:
+KiCad judges a pair by the larger clearance of its two classes, zones included, and here a class can only tighten the
+board's value (§4.1), so the `Default` clearance on the board would overrule every finer class. KiCad has no board-wide
+distance for zones beside that: each zone carries its own (03 §8). Per-net assignments:
+`classes[].nets` (v6) and `netclass_patterns` (v7/8, `{ pattern, netclass }`, exact names and the wildcards `*` and `?`
+over the board's net names, the first match counts; a pattern with special characters that matches nothing may be a
+regular expression and warns `kicad_netclass_pattern_unsupported`) → `perNetClassAssignments` by net name after net
+creation; `classes[].diff_pair_gap` → `netClasses[].diffPairGapMm` where it is below the class clearance: there it is
+KiCad's clearance inside a pair, a wider one only a value for its router; `netclass_assignments` (v9) is mapped when it is a plain `netName → className`
 object (**needs verification** — every v9 file in the corpus has it empty).
 
 ## 13. Stated limits
@@ -518,7 +559,8 @@ object (**needs verification** — every v9 file in the corpus has it empty).
 - The router's obstacle inflation is a heuristic (§9); the live gate covers the whole pending-item
   code set since S8 (07 §3).
 - Waiver drift within the 0.1 mm location bucket (§8).
-- No UI for scoped rules or severity overrides; no assistant rule tools.
+- No UI for scoped rules or severity overrides. An agent sets them with the MCP tool `pcb_set_rules`; the in-app
+  assistant has no such tool.
 - `padToVia` has no board field of its own.
 - Area scopes never relax a pour; an area tightening around an obstacle widens its whole halo
   (§6 rule 2) — the exact clipped-halo fill is filed.

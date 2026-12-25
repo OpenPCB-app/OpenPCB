@@ -72,10 +72,7 @@ export function manufacturabilityItems(
         requiredMm: width.mm,
       });
     }
-    for (const v of validateTraceAgainstFab(
-      { widthMm: t.widthMm },
-      ctx.fabricator,
-    )) {
+    for (const v of validateTraceAgainstFab(t, ctx.board)) {
       out.push({
         code: "FAB_TRACE_WIDTH",
         message: v.message,

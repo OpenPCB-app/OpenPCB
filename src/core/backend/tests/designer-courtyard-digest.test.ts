@@ -14,6 +14,8 @@ import type {
   DesignerPcbProjection,
   PcbPlacedPart,
   PcbPointMm,
+  PcbTrace,
+  PcbVia,
 } from "../../../sdks/designer";
 
 const TS = "2026-01-01T00:00:00.000Z";
@@ -296,25 +298,40 @@ describe("computeBoardContentDigest", () => {
     });
     expect(computeBoardContentDigest(flipped)).not.toBe(computeBoardContentDigest(base));
 
-    const routed = projection({
-      placements: [placement()],
-      traces: [
-        {
-          id: "t1",
-          layer: "F.Cu",
-          widthMm: 0.2,
-          netId: "n1",
-          netName: "GND",
-          netClassId: "default",
-          pointsNm: [
-            { x: 0, y: 0 },
-            { x: 1_000_000, y: 0 },
-          ],
-          segmentMode: "manhattan-45",
-        },
-      ] as never,
-    });
-    expect(computeBoardContentDigest(routed)).not.toBe(computeBoardContentDigest(base));
+    const trace: PcbTrace = {
+      id: "t1",
+      layer: "F.Cu",
+      widthMm: 0.2,
+      netId: "n1",
+      netName: null,
+      netClassId: "default",
+      pointsNm: [
+        { x: 0, y: 0 },
+        { x: 1_000_000, y: 0 },
+      ],
+      segmentMode: "manhattan-45",
+    };
+    const via: PcbVia = {
+      id: "v1",
+      netId: "n1",
+      netName: null,
+      netClassId: "default",
+      centerMm: { x: 1, y: 0 },
+      diameterMm: 0.6,
+      drillMm: 0.3,
+      fromLayer: "F.Cu",
+      toLayer: "B.Cu",
+      viaType: "through",
+      protection: "tented",
+      provenance: "manual",
+    };
+    const digestOf = (traces: PcbTrace[], vias: PcbVia[]) =>
+      computeBoardContentDigest(projection({ placements: [placement()], traces, vias }));
+    const routed = digestOf([trace], [via]);
+    expect(routed).not.toBe(computeBoardContentDigest(base));
+    // A net given in the inspector is stored as an id, without a name.
+    expect(digestOf([{ ...trace, netId: "n2" }], [via])).not.toBe(routed);
+    expect(digestOf([trace], [{ ...via, netId: null }])).not.toBe(routed);
 
     const ruled = projection({
       placements: [placement()],

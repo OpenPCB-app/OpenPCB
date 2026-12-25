@@ -19,9 +19,9 @@ carried no slot), B2-6 (annular ring from a bounding box), B2-7 (blind-via aspec
 (the Gerber flashed a non-orthogonally rotated pad un-rotated; an unequal `circle` had two
 interpretations).
 
-Out of scope, with the owning session: trapezoid / custom pad outlines (the importer degrades
-them to a rectangle with a warning at the source, so every consumer — DRC, connectivity, the
-pour, the artwork — sees the same rectangle; S12c owns fidelity (re-owned from S12 on 2026-09-10 and from S12b on 2026-09-11); polygon pads are therefore not an
+Out of scope, with the owning session: trapezoid / custom pad outlines (the importer stores the
+anchor and refuses a footprint whose copper leaves it, 06 §9, so every consumer — DRC, connectivity,
+the pour, the artwork — sees the same shape; S12c owns fidelity (re-owned from S12 on 2026-09-10 and from S12b on 2026-09-11); polygon pads are therefore not an
 export input in S11), 6+-layer Gerber inner layers (pre-existing export limit, filed; since S15 the export REFUSES
 `layerCount > 4` — contract 15 §7.1), slot
 authoring UI and `drillSlot` command parsing (TODO), canvas / 3D rendering of slots and non-plated
@@ -256,8 +256,8 @@ Fab tier (warnings), by hole kind and tool:
 | pth (plated) | `minDrillMm` | `minPlatedSlotWidthMm` |
 | npth | `minNpthDrillMm` | `minNpthSlotWidthMm` |
 
-Preset values (every number from the fabricator's own page; fetch date 2026-09-10; the page is the
-resolution rule of last resort — `OPEN_FINDINGS.md` §5.7; all diameters are finished hole
+Preset values (every number from the fabricator's own page, fetch date 2026-09-10, unless its row
+names another source; the page is the resolution rule of last resort — `OPEN_FINDINGS.md` §5.7; all diameters are finished hole
 sizes):
 
 | Field | JLCPCB 2L | JLCPCB 4L | PCBWay std | PCBWay adv | Source |
@@ -270,6 +270,16 @@ sizes):
 | `npthAnnularRingMm` | 0.45 | 0.45 | — | — | JLCPCB "NPTH Pad Annular Ring ≧0.45mm"; PCBWay not stated → absent → no check |
 | `maxAspectRatio` (through) | 10 | 10 | 8 | 10 | JLCPCB blog "Do not exceed 10:1 when plating through-holes" (Aspect Ratio = Board Thickness / Drilled Hole Diameter); PCBWay "Thickness to diameter ratio ≤8" standard, "8" and "10" medium / high difficulty |
 | `viaTypes` | {through} | {through} | {through} | {through} | JLCPCB "Not supported. Currently we don't support Blind/Buried Vias, only make through holes."; PCBWay lists blind / buried only under separately quoted HDI rows (§5.3) |
+| `minViaHoleToCopperMm` / `minPthToCopperMm` / `minNpthToCopperMm` | 0.20 / 0.28 / 0.20 | 0.20 / 0.28 / 0.20 | — | — | JLCPCB "Via hole / PTH / NPTH to track". SECONDARY: the PCB_Parts DFM guide, which quotes the capabilities page as read 2026-11-03; not checked on the page itself. No PCBWay figure found → absent → no check (06 §4) |
+| `defaultInnerCopperOz` | — | 0.5 | — | — | JLCPCB "Finished copper weight of inner layer is 0.5oz by default" (`sources/jlcpcb-stackup-2026-09-18.md` §3) |
+| `twoOz` track and gap | 0.16 | 0.15 | — | — | JLCPCB copper-weight help page. SECONDARY, as above |
+| `twoOz` mask dam | 0.2 | 0.2 | — | — | JLCPCB 2 oz row of the capabilities page (11 §10) |
+
+**Copper weight.** `fabPresetOn(layer, board)` gives the rows for one layer: copper above 1 oz
+(`copperWeightOn`, 13 §5) takes the `twoOz` rows where the preset has them. `FAB_TRACE_WIDTH`,
+`FAB_CLEARANCE` and `FAB_MASK_BRIDGE` read them, so 2 oz outside leaves 0.5 oz inner layers at the
+1 oz rows. A pair that shares several layers answers to the largest of their rows. Above 2 oz the
+`twoOz` rows are a lower bound: no heavier row was found.
 
 `minDrillMm`'s doc no longer claims NPTH. `custom` stays the opt-out for the FAB tier; §5.1
 applies to every fabricator.
@@ -416,11 +426,35 @@ warning. The Gerber writer is unchanged.
 | copper fill (NPTH halo) | every non-plated drill incl. footprint pads | `footprintPadDrill` |
 | Gerber copper / mask / paste | pad records (§6.1) + drilled objects for copper-less relief | `buildCopperRecords` once per export |
 | Excellon | hits (§6.3) | `footprintPadDrill`, `freePadDrill` |
-| export orchestrator | refusal on non-through vias (§5.1) | `projection.vias` |
+| export orchestrator | refusal on non-through vias (§5.1), and on pads whose copper is not complete (§8.1) | `projection.vias`, `export/pad-shape-gate.ts` |
 | job file | thickness (§5.4) | `boardThicknessMm` |
 | cloud snapshot | unplated footprint drills as `FreeHole` obstacles | `footprintPadDrill` |
 | `collectDrills` (2D board fill, 3D substrate, drill rings) | footprint slots, offsets and frames | `footprintPadDrill` (renderers still draw round drills — recorded) |
 | library queries | legacy plating (§2.2) | `withLegacyPlating` |
+
+### 8.1 What the export refuses, and what it says about the check
+
+- A placed footprint whose import lost copper of a pad (`footprint_pad_shape_degraded`: a custom pad
+  or a trapezoid that is stored as a rectangle) is refused with the pads named
+  (`PAD_SHAPE_UNSUPPORTED`), and so is a pad with a shape the writer has no aperture for. The code
+  is recorded only when copper is lost; a custom pad whose copper lies on its anchor (the disc or the
+  rectangle) is complete.
+- `Edge.Cuts` holds the outline and the cutouts of the board, and nothing else. The overlay commands
+  refuse the layer. A drawing or text stored there earlier is left out of the Profile, and the export
+  warns about it.
+- The export never runs or requires a DRC. It returns the state of the last one next to the files
+  (`DesignerExportSummary.drc`, in the ZIP response the header `X-OpenPCB-DRC`): `not_run`, `passed`,
+  `failed` with the counts, or `stale` when the design has a newer revision than the run, or a library
+  footprint or the engine changed (`backend/drc/stored-state.ts`). The revision decides, not only the
+  board digest: the DRC also reads the schematic nets, silkscreen and via protection, which it leaves out.
+  A changed board view is a new revision too, so it asks for one more run. Items that a run could not
+  check count as failed.
+- Two parts whose references differ only in letter case are written as two parts, and the export
+  warns that an assembly house reads them as one.
+
+The files of the tracked USB-to-UART board are compared with the ones KiCad 8.0.4 made of it
+(`designer-export-kicad-reference.test.ts`): pad centres, connected pins, drill hits, outline, and
+that the files are in register.
 
 ## 9. Tests
 
@@ -444,8 +478,8 @@ ring, a footprint slot, an offset drill, a 45° pad and a through-via aspect hit
 
 ## 10. Stated limits
 
-§0's out-of-scope list; renderers draw round drills; `trapezoid` / `custom` pads are rectangles
-at the source (import warning `footprint_pad_shape_degraded`); no scoped rule reaches the pad
+§0's out-of-scope list; renderers draw round drills; `trapezoid` / `custom` pads whose copper is not
+a stored shape are refused at import and at export (§8.1); no scoped rule reaches the pad
 ring, `drillSizeMm` or `copperToHoleMm`; the PCBWay HDI rows are not modelled; a negative
 annular value is a margin, not a measurement (§3.1); the artwork is not byte-stable under input
 reversal (§6.2); one drill file per plating — no per-span drills (§5.1); a roundrect macro at the

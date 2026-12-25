@@ -14,7 +14,7 @@ import {
   inferComponentClass,
   partValueLabel,
 } from "../../lib/outline-format";
-import { duplicateSchematicPositionNm } from "../../lib/grid";
+import { copyPositionsNm } from "../../lib/grid";
 import { useGridPreferences } from "../../stores/grid-prefs";
 import { classifyNet, isPowerNet } from "../../lib/net-class";
 import { ComponentClassIcon } from "../ComponentClassIcon";
@@ -273,15 +273,22 @@ export function OutlinePanel({
     }
   };
 
+  const copyPositionNm = (
+    item: { positionNm: { x: number; y: number } },
+    all: readonly { positionNm: { x: number; y: number } }[],
+  ) =>
+    copyPositionsNm(
+      [item.positionNm],
+      all.map(({ positionNm }) => positionNm),
+      useGridPreferences.getState().schematic.snap,
+    )[0]!;
+
   const duplicatePart = async (part: DesignerPlacedPart) => {
     try {
       await actions.dispatchCommand({
         type: "duplicate_part",
         partId: part.id,
-        positionNm: duplicateSchematicPositionNm(
-          part.positionNm,
-          useGridPreferences.getState().schematic.snap,
-        ),
+        positionNm: copyPositionNm(part, projection?.parts ?? []),
       });
     } catch (err) {
       actions.setError(
@@ -295,10 +302,7 @@ export function OutlinePanel({
       await actions.dispatchCommand({
         type: "upsert_label",
         text: label.text,
-        positionNm: duplicateSchematicPositionNm(
-          label.positionNm,
-          useGridPreferences.getState().schematic.snap,
-        ),
+        positionNm: copyPositionNm(label, labels),
       });
     } catch (err) {
       actions.setError(

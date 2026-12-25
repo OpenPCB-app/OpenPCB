@@ -6,6 +6,8 @@ import type {
   DesignerDispatchResult,
   DesignerPcbAddTraceCommand,
   DesignerPcbAddViaCommand,
+  DesignerPcbSetBoardSettingsCommand,
+  DesignerPcbMoveCopperCommand,
   DesignerPcbUpdateViaCommand,
   DesignerPin,
   DesignerPrimitive,
@@ -47,15 +49,19 @@ import { routeWireAvoidingNets } from "../../../shared/schematic-routing/wire-ob
 import { applyAutoArrange } from "./layout/arrange-schematic";
 import {
   executeBatchCommands,
+  isCopperEditCommand,
   isPlacementCommand,
+  type CopperEditCommand,
   type PlacementCommand,
 } from "./commands/batch";
 import { applyRefreshPartFootprint } from "./commands/refresh-footprint";
+import { applyReplaceParts } from "./commands/replace-part";
 import { settleJunctions } from "./commands/settle-junctions";
 import { applyPinElectricalIntent } from "./commands/pin-electrical-intent";
 import { planDuplicatePart } from "./commands/duplicate-part";
 import {
   buildPlacePartPayload,
+  insertPins,
   normalizeRotationDeg,
   recomputePinWorldPositions,
 } from "./commands/place-part";
@@ -114,6 +120,7 @@ import {
   deletePcbZone,
   ensurePcbBoardSettings,
   flipPcbPlacement,
+  setPcbReferenceText,
   insertPcbFreeHole,
   insertPcbFreePad,
   insertPcbKeepout,
@@ -124,18 +131,26 @@ import {
   insertPcbZone,
   loadPcbFreeHoleById,
   loadPcbFreePadById,
+  loadPcbFreePads,
   loadPcbKeepoutRowById,
+  loadPcbKeepouts,
   loadPcbOverlayShapeById,
   loadPcbOverlayTextById,
+  isPlaceable,
   loadPcbPlacementById,
+  loadPcbPlacements,
+  MAX_PLACEMENT_REACH_MM,
   upsertPcbPlacement,
   loadPcbTraceById,
+  loadPcbTraces,
   loadPcbViaById,
+  loadPcbVias,
   loadPcbZoneRowById,
+  loadPcbZones,
   movePcbPlacement,
   rotatePcbPlacement,
   updatePcbActiveLayer,
-  updatePcbBoardSize,
+  updatePcbBoardSettings,
   updatePcbBoardOutline,
   updatePcbFreeHole,
   updatePcbFreePad,
@@ -185,7 +200,9 @@ import { isTraceCoveredByPour } from "../../../shared/rendering/copper-fill/copp
 import { buildProjectionPours } from "../../../shared/rendering/copper-fill/projection-pours";
 import { overlayTextMirrorFor } from "../../../shared/rendering/pcb/artwork/overlay-text";
 import { zonePourNets } from "../../../shared/pcb-areas";
+import { layerCountChangeProblem } from "./pcb/layer-count-change";
 import {
+  FAB_PRESETS,
   validateTraceAgainstFab,
   validateViaAgainstFab,
 } from "./pcb/fab-presets";
@@ -196,6 +213,9 @@ import {
   copperLayerIndex,
   copperLayersForCount,
   isCopperLayerId,
+  MAX_PCB_LAYER_COUNT,
+  MIN_PCB_LAYER_COUNT,
+  parsePcbLayerCount,
   viaSpanLayers,
 } from "../../../sdks/designer";
 import { boardZoneId } from "../../../shared/pcb-areas/copper-zones";
@@ -245,10 +265,10 @@ export interface ExecuteDesignerCommandParams {
   identityMode: NetIdentityMode;
   placeComponentDetail: LibraryComponentPlacementDetail | null;
   /**
-   * `refresh_part_footprint` only: freshly resolved library detail per
-   * `componentId`, resolved by the store before the transaction opens.
+   * `refresh_part_footprint` and `replace_part` only: freshly resolved library
+   * detail per part id, resolved by the store before the transaction opens.
    */
-  refreshComponentDetails?: ReadonlyMap<
+  partComponentDetails?: ReadonlyMap<
     string,
     LibraryComponentPlacementDetail
   >;
@@ -264,6 +284,25 @@ function isFinitePoint(point: { x: number; y: number }): boolean {
 }
 
 const MAX_BOARD_DIM_MM = 2000;
+/** Not a fabricator's limit: beyond it the value is a slip of units, and the openings of a whole board run into each other. */
+const MAX_BOARD_EXPANSION_MM = 1;
+
+/** Why a part cannot be moved there, or null. */
+function placementRefusal(
+  tx: DbClient,
+  designId: string,
+  { placementId, positionMm }: { placementId: string; positionMm: PcbPointMm },
+): DesignerDispatchResult | null {
+  const placement = loadPcbPlacementById(tx, designId, placementId);
+  if (!placement) return pcbPlacementNotFound(placementId);
+  if (isPlaceable(positionMm)) return null;
+  return {
+    ok: false,
+    code: "INVALID_PART_POSITION",
+    partId: placement.partId,
+    detail: `${placement.reference} cannot stand at ${positionMm.x}, ${positionMm.y} mm: a board reaches ${MAX_PLACEMENT_REACH_MM} mm from the origin at most. Give positions in millimetres.`,
+  };
+}
 
 /** `""` is never a net id or net name (zone/keepout contract §3.2). */
 function emptyToNull(value: string | null): string | null {
@@ -385,6 +424,60 @@ function keepoutLayerError(
   return null;
 }
 
+/** Why a `pcb_set_board_settings` value cannot be stored, or null. */
+function boardSettingsError(
+  command: DesignerPcbSetBoardSettingsCommand,
+  outline: PcbBoardOutline,
+): string | null {
+  const { type: _type, ...fields } = command;
+  if (Object.values(fields).every((value) => value === undefined)) {
+    return "no board setting was given";
+  }
+  const { widthMm, heightMm, layerCount, fabricator, tracePresets } = command;
+  if (widthMm === undefined || heightMm === undefined) {
+    if (widthMm !== undefined || heightMm !== undefined || command.centerMm) {
+      return "board width and height must be given together";
+    }
+  } else {
+    if (!(widthMm > 0) || !(heightMm > 0)) {
+      return "board width and height must be positive";
+    }
+    if (widthMm > MAX_BOARD_DIM_MM || heightMm > MAX_BOARD_DIM_MM) {
+      return `board width and height must be <= ${MAX_BOARD_DIM_MM}mm`;
+    }
+    if (command.centerMm && !isFinitePoint(command.centerMm)) {
+      return "board center must be finite";
+    }
+    if (outline.kind === "polygon" || outline.kind === "contour") {
+      return "a drawn outline has no width and height to set — edit its shape, or reset it to a rectangle first";
+    }
+  }
+  // `parsePcbLayerCount` rounds; a count it would change was never a valid one.
+  if (layerCount !== undefined && parsePcbLayerCount(layerCount) !== layerCount) {
+    return `layerCount must be an even number from ${MIN_PCB_LAYER_COUNT} to ${MAX_PCB_LAYER_COUNT} (got ${layerCount})`;
+  }
+  if (
+    fabricator !== undefined &&
+    fabricator !== "custom" &&
+    !Object.hasOwn(FAB_PRESETS, fabricator)
+  ) {
+    return `fabricator must be one of custom, ${Object.keys(FAB_PRESETS).join(", ")} (got ${fabricator})`;
+  }
+  const expansions = {
+    "solder mask": command.solderMaskExpansionMm,
+    "solder paste": command.solderPasteExpansionMm,
+  };
+  for (const [name, expansion] of Object.entries(expansions)) {
+    if (expansion !== undefined && !(Math.abs(expansion) <= MAX_BOARD_EXPANSION_MM)) {
+      return `the ${name} expansion must be from -${MAX_BOARD_EXPANSION_MM} to ${MAX_BOARD_EXPANSION_MM} mm (got ${expansion})`;
+    }
+  }
+  if (tracePresets && !(tracePresets.length > 0 && tracePresets.every((width) => Number.isFinite(width) && width > 0))) {
+    return "tracePresets must list at least one width, and every width must be positive";
+  }
+  return null;
+}
+
 /**
  * Why a free pad cannot be drilled as described, or null. Its layer is checked
  * apart, so a stored pad that breaks one rule can still be edited to meet it.
@@ -400,6 +493,8 @@ function freePadDrillProblem(
     ? "the drill must be smaller than the pad"
     : null;
 }
+
+const DRILL_NEEDS_HOLE = "only a through-hole pad or a hole has a drill";
 
 function freePadIsDrilled(padType: PcbFreePad["padType"]): boolean {
   return padType === "hole" || padType === "std";
@@ -522,6 +617,26 @@ type PcbViaInput = Omit<DesignerPcbAddViaCommand, "type"> & {
 };
 
 /**
+ * What an edit of `netId` changes on a trace or via: the net, its class, and
+ * the importer's name hint, which would otherwise still name the old net.
+ */
+function copperNetPatch(
+  netId: string | null | undefined,
+  board: PcbBoardSettings,
+): Partial<Pick<PcbTrace, "netId" | "netName" | "netClassId">> {
+  if (netId === undefined) return {};
+  return {
+    netId,
+    netName: null,
+    netClassId: effectiveNetClassId(
+      board,
+      netId,
+      defaultNetClassId(board.netClasses),
+    ),
+  };
+}
+
+/**
  * Apply-at-creation safety net: when a trace/via is created on a net that has
  * an explicit class assignment but the request still carries the board's
  * default class (no deliberate choice), upgrade it to the assigned class. An
@@ -563,7 +678,7 @@ function buildPcbTraceForInsert(
     pointsNm: sanitized,
     segmentMode: input.segmentMode,
   };
-  const violations = validateTraceAgainstFab(trace, board.fabricator);
+  const violations = validateTraceAgainstFab(trace, board);
   if (violations.length > 0) {
     console.warn(
       `[fab-preset] trace ${trace.id}: ${violations
@@ -655,6 +770,9 @@ function ruleResolverFor(
   );
 }
 
+/** To the nanometre, so that a value just below a limit does not read as the limit. */
+const mmText = (valueMm: number): string => String(Number(valueMm.toFixed(6)));
+
 /**
  * A via's size against the board: positive, diameter over drill, and the
  * scoped `viaDiameter` / `viaDrill` / `annularRing` minimums. ONE check for the
@@ -682,6 +800,10 @@ function viaSizeError(
   if (diameterMm <= drillMm) {
     return invalidPcbVia("via diameter must exceed drill");
   }
+  const tooSmall = (what: string, valueMm: number, requiredMm: number) =>
+    invalidPcbVia(
+      `via ${what} is below board minimum: ${mmText(valueMm)} mm at [${mmText(via.centerMm.x)}, ${mmText(via.centerMm.y)}], needs ${mmText(requiredMm)} mm`,
+    );
   // Scope geometry for the resolver: the via's copper disc over its span.
   const scalarItem = {
     netId: via.netId,
@@ -697,19 +819,20 @@ function viaSizeError(
   // floored by the board minimum, so this can only ever be at least as strict.
   const requiredDiameterMm = resolver.scalar("viaDiameter", scalarItem).mm;
   if (below(diameterMm, requiredDiameterMm)) {
-    return invalidPcbVia("via diameter is below board minimum");
+    return tooSmall("diameter", diameterMm, requiredDiameterMm);
   }
-  const requiredDrillMm = resolver.scalar("viaDrill", scalarItem).mm;
   // `drillSizeMm` has no scalar rule kind and stays board-only (§5.1).
-  if (
-    below(drillMm, requiredDrillMm) ||
-    below(drillMm, board.designRules.minimums.drillSizeMm)
-  ) {
-    return invalidPcbVia("via drill is below board minimum");
+  const requiredDrillMm = Math.max(
+    resolver.scalar("viaDrill", scalarItem).mm,
+    board.designRules.minimums.drillSizeMm,
+  );
+  if (below(drillMm, requiredDrillMm)) {
+    return tooSmall("drill", drillMm, requiredDrillMm);
   }
   const requiredAnnularMm = resolver.scalar("annularRing", scalarItem).mm;
-  if (below((diameterMm - drillMm) / 2, requiredAnnularMm)) {
-    return invalidPcbVia("via annular ring is below board minimum");
+  const annularMm = (diameterMm - drillMm) / 2;
+  if (below(annularMm, requiredAnnularMm)) {
+    return tooSmall("annular ring", annularMm, requiredAnnularMm);
   }
   return null;
 }
@@ -837,27 +960,7 @@ export function insertPart(
     })
     .run();
 
-  for (const pin of payload.pins) {
-    tx.insert(schematicPins)
-      .values({
-        id: pin.id,
-        designId,
-        partId: payload.id,
-        originPinKey: pin.originPinKey,
-        number: pin.number,
-        name: pin.name,
-        electricalType: pin.electricalType,
-        electricalIntent: pin.electricalIntent ?? null,
-        unit: pin.unit,
-        localXNm: pin.localPositionNm.x,
-        localYNm: pin.localPositionNm.y,
-        worldXNm: pin.worldPositionNm.x,
-        worldYNm: pin.worldPositionNm.y,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      })
-      .run();
-  }
+  insertPins(tx, designId, payload.id, payload.pins, timestamp);
 }
 
 /**
@@ -1130,6 +1233,183 @@ function legalityCounts(
     : undefined;
 }
 
+type CopperChanges<Row> = Partial<Row> | { error: DesignerDispatchResult };
+
+/** An imported trace can run at any angle; moved as it is, it still may. */
+function movedPath(
+  existing: PcbTrace,
+  wanted: PcbTrace["pointsNm"],
+): CopperChanges<PcbTrace> {
+  const pointsNm = sanitizeTracePath(wanted);
+  if (pointsNm.length < 2) {
+    return { error: invalidPcbTrace("path must have at least 2 distinct points") };
+  }
+  const reason = validateTracePath(pointsNm, existing.segmentMode);
+  return reason && !validateTracePath(existing.pointsNm, existing.segmentMode)
+    ? { error: invalidPcbTrace(reason) }
+    : { pointsNm };
+}
+
+function traceChanges(
+  existing: PcbTrace,
+  command: Exclude<
+    CopperEditCommand,
+    DesignerPcbUpdateViaCommand | DesignerPcbMoveCopperCommand
+  >,
+  board: PcbBoardSettings,
+): CopperChanges<PcbTrace> {
+  if (command.type === "pcb_update_trace_geometry") {
+    const pointsNm = sanitizeTracePath(command.pointsNm);
+    if (pointsNm.length < 2) {
+      return { error: invalidPcbTrace("path must have at least 2 distinct points") };
+    }
+    const reason = validateTracePath(pointsNm, existing.segmentMode);
+    return reason ? { error: invalidPcbTrace(reason) } : { pointsNm };
+  }
+  const widthMm = command.widthMm ?? existing.widthMm;
+  if (!Number.isFinite(widthMm) || widthMm <= 0) {
+    return { error: invalidPcbTrace("trace width must be positive") };
+  }
+  const layer = command.layer ?? existing.layer;
+  if (copperLayerIndex(layer, board.layerCount) === null) {
+    return {
+      error: invalidPcbTrace(
+        `${layer} is not a copper layer of this ${board.layerCount}-layer board`,
+      ),
+    };
+  }
+  return { widthMm, layer, ...copperNetPatch(command.netId, board) };
+}
+
+function viaChanges(
+  existing: PcbVia,
+  command: DesignerPcbUpdateViaCommand,
+  board: PcbBoardSettings,
+  resolver: RuleResolver,
+): CopperChanges<PcbVia> {
+  const span = resolveUpdatedViaSpan(existing, command, board);
+  if ("error" in span) return span;
+  const changes = {
+    diameterMm: command.diameterMm ?? existing.diameterMm,
+    drillMm: command.drillMm ?? existing.drillMm,
+    ...span,
+    protection: command.protection ?? existing.protection,
+    ...copperNetPatch(command.netId, board),
+  };
+  const error = viaSizeError(
+    {
+      netId: command.netId === undefined ? existing.netId : command.netId,
+      centerMm: existing.centerMm,
+      diameterMm: changes.diameterMm,
+      drillMm: changes.drillMm,
+      layers: viaSpanLayers(span.fromLayer, span.toLayer, board.layerCount),
+    },
+    board,
+    resolver,
+  );
+  return error ? { error } : changes;
+}
+
+/**
+ * Edit any number of tracks and vias as ONE change: the gate judges all of them
+ * once, as they are when every edit is done (contract 07 §6). Taken one by one,
+ * touching copper that changes its net together would be a short halfway.
+ *
+ * No truncation exemption (Astra run 1 #2/#3): a vertex subsequence is not a
+ * copper subset, and even a genuine prefix cut can move a surviving violation's
+ * hotspot past its waiver.
+ */
+function executeCopperEdits(
+  params: Omit<ExecuteDesignerCommandParams, "command">,
+  commands: readonly [CopperEditCommand, ...CopperEditCommand[]],
+): DesignerDispatchResult {
+  const { tx, designId, revision, timestamp } = params;
+  const board = ensurePcbBoardSettings(tx, designId, timestamp);
+  const legality = commandLegality(commands[0]);
+  const gate = legalityFor({ ...params, command: commands[0] });
+  let resolver: RuleResolver | null = null;
+  // `judged` is the BOUND row (see `EnvelopeLegality.boundTrace`); `stored` is
+  // the raw one, which keeps its `netName` hint.
+  const traces = new Map<string, { stored: PcbTrace; judged: PcbTrace }>();
+  const vias = new Map<string, { stored: PcbVia; judged: PcbVia }>();
+  const editTrace = (
+    traceId: string,
+    changesOf: (stored: PcbTrace) => CopperChanges<PcbTrace>,
+  ): DesignerDispatchResult | null => {
+    const edited = traces.get(traceId);
+    const stored = edited?.stored ?? loadPcbTraceById(tx, designId, traceId);
+    if (!stored) return pcbTraceNotFound(traceId);
+    const changes = changesOf(stored);
+    if ("error" in changes) return changes.error;
+    const judged = edited?.judged ?? gate.boundTrace(traceId) ?? stored;
+    traces.set(traceId, {
+      stored: { ...stored, ...changes },
+      judged: { ...judged, ...changes },
+    });
+    return null;
+  };
+  const editVia = (
+    viaId: string,
+    changesOf: (stored: PcbVia) => CopperChanges<PcbVia>,
+  ): DesignerDispatchResult | null => {
+    const edited = vias.get(viaId);
+    const stored = edited?.stored ?? loadPcbViaById(tx, designId, viaId);
+    if (!stored) return pcbViaNotFound(viaId);
+    const changes = changesOf(stored);
+    if ("error" in changes) return changes.error;
+    const judged = edited?.judged ?? gate.boundVia(viaId) ?? stored;
+    vias.set(viaId, {
+      stored: { ...stored, ...changes },
+      judged: { ...judged, ...changes },
+    });
+    return null;
+  };
+  const edit = (command: CopperEditCommand): DesignerDispatchResult | null => {
+    if (command.type === "pcb_update_via") {
+      return editVia(command.viaId, (stored) => {
+        resolver ??= ruleResolverFor(tx, designId, board);
+        return viaChanges(stored, command, board, resolver);
+      });
+    }
+    if (command.type !== "pcb_move_copper") {
+      return editTrace(command.traceId, (stored) =>
+        traceChanges(stored, command, board),
+      );
+    }
+    for (const { traceId, pointsNm } of command.traces) {
+      const failure = editTrace(traceId, (stored) => movedPath(stored, pointsNm));
+      if (failure) return failure;
+    }
+    for (const { viaId, centerMm } of command.vias) {
+      const failure = editVia(viaId, () => ({ centerMm }));
+      if (failure) return failure;
+    }
+    return null;
+  };
+  for (const command of commands) {
+    const failure = edit(command);
+    if (failure) return failure;
+  }
+  const verdict = gateCopper(
+    gate.context(),
+    {
+      traces: [...traces.values()].map(({ judged }) => judged),
+      vias: [...vias.values()].map(({ judged }) => judged),
+    },
+    legality,
+    [...traces.keys(), ...vias.keys()],
+  );
+  const refusal = copperRefusal(verdict, legality);
+  if (refusal) return refusal;
+  for (const { stored } of traces.values()) updatePcbTrace(tx, stored, timestamp);
+  for (const { stored } of vias.values()) updatePcbVia(tx, stored, timestamp);
+  return okResult(
+    bumpRevision(tx, designId, revision, timestamp),
+    null,
+    legalityCounts(verdict),
+  );
+}
+
 export function executeDesignerCommand(
   params: ExecuteDesignerCommandParams,
 ): DesignerDispatchResult {
@@ -1142,7 +1422,7 @@ export function executeDesignerCommand(
     timestamp,
     identityMode,
     placeComponentDetail,
-    refreshComponentDetails,
+    partComponentDetails,
   } = params;
   if (originalCommand.type === "batch_commands") {
     return executeBatchCommands({
@@ -1167,6 +1447,15 @@ export function executeDesignerCommand(
         }),
       executePlacements: (group) =>
         executePlacementCommands({ ...group, designId, revision, timestamp }),
+      executeCopperEdits: ({ commands, ...group }) => {
+        for (const command of commands) {
+          const checked = normalizeCommandNetReferences({
+            command, projection: group.projection, tx: group.tx, designId, mode: identityMode,
+          });
+          if (!checked.ok) return checked.result;
+        }
+        return executeCopperEdits({ ...params, ...group }, commands);
+      },
       afterDeletes: (batchTx) =>
         settleJunctions({
           tx: batchTx,
@@ -1189,35 +1478,25 @@ export function executeDesignerCommand(
   }
   const gate = legalityFor({ ...params, command });
   if (command.type === "pcb_set_board_settings") {
-    const { kind } = ensurePcbBoardSettings(tx, designId, timestamp).outline;
-    if (kind === "polygon" || kind === "contour") {
-      return invalidPcbBoardSettings(
-        "a drawn outline has no width and height to set — edit its shape, or reset it to a rectangle first",
+    const board = ensurePcbBoardSettings(tx, designId, timestamp);
+    const problem = boardSettingsError(command, board.outline);
+    if (problem) return invalidPcbBoardSettings(problem);
+    if (command.layerCount !== undefined) {
+      const layerProblem = layerCountChangeProblem(
+        {
+          traces: loadPcbTraces(tx, designId),
+          vias: loadPcbVias(tx, designId),
+          placements: loadPcbPlacements(tx, designId),
+          freePads: loadPcbFreePads(tx, designId),
+          zones: loadPcbZones(tx, designId).zones,
+          keepouts: loadPcbKeepouts(tx, designId),
+        },
+        board.layerCount,
+        command.layerCount,
       );
+      if (layerProblem) return invalidPcbBoardSettings(layerProblem);
     }
-    if (command.widthMm <= 0 || command.heightMm <= 0) {
-      return invalidPcbBoardSettings("board width and height must be positive");
-    }
-    if (command.widthMm > 2000 || command.heightMm > 2000) {
-      return invalidPcbBoardSettings(
-        "board width and height must be <= 2000mm",
-      );
-    }
-    if (
-      command.centerMm &&
-      (!Number.isFinite(command.centerMm.x) ||
-        !Number.isFinite(command.centerMm.y))
-    ) {
-      return invalidPcbBoardSettings("board center must be finite");
-    }
-    updatePcbBoardSize({
-      db: tx,
-      designId,
-      widthMm: command.widthMm,
-      heightMm: command.heightMm,
-      ...(command.centerMm ? { centerMm: command.centerMm } : {}),
-      timestamp,
-    });
+    updatePcbBoardSettings({ db: tx, designId, patch: command, timestamp });
     return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }
 
@@ -1260,6 +1539,8 @@ export function executeDesignerCommand(
   }
 
   if (command.type === "pcb_move_placement") {
+    const refused = placementRefusal(tx, designId, command);
+    if (refused) return refused;
     const moved = movePcbPlacement({
       db: tx,
       designId,
@@ -1275,9 +1556,8 @@ export function executeDesignerCommand(
     // A returned refusal commits the command transaction, so validate all IDs
     // before the mutating move helper writes any placement.
     for (const update of command.updates) {
-      if (!loadPcbPlacementById(tx, designId, update.placementId)) {
-        return pcbPlacementNotFound(update.placementId);
-      }
+      const refused = placementRefusal(tx, designId, update);
+      if (refused) return refused;
     }
     for (const update of command.updates) {
       const moved = movePcbPlacement({
@@ -1330,6 +1610,18 @@ export function executeDesignerCommand(
         timestamp,
       });
       if (!flipped) return pcbPlacementNotFound(placementId);
+    }
+    return okResult(bumpRevision(tx, designId, revision, timestamp), null);
+  }
+
+  if (command.type === "pcb_set_reference_texts") {
+    for (const { placementId } of command.updates) {
+      if (!loadPcbPlacementById(tx, designId, placementId)) {
+        return pcbPlacementNotFound(placementId);
+      }
+    }
+    for (const { placementId, text } of command.updates) {
+      setPcbReferenceText({ db: tx, designId, placementId, text, timestamp });
     }
     return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }
@@ -1563,113 +1855,8 @@ export function executeDesignerCommand(
     return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }
 
-  if (command.type === "pcb_update_trace_geometry") {
-    const existing = loadPcbTraceById(tx, designId, command.traceId);
-    if (!existing) return pcbTraceNotFound(command.traceId);
-    const sanitized = sanitizeTracePath(command.pointsNm);
-    if (sanitized.length < 2) {
-      return invalidPcbTrace("path must have at least 2 distinct points");
-    }
-    const reason = validateTracePath(sanitized, existing.segmentMode);
-    if (reason) return invalidPcbTrace(reason);
-    // No truncation exemption (contract 07 §6, Astra run 1 #2/#3): a vertex
-    // subsequence is not a copper subset, and even a genuine prefix cut can
-    // move a surviving violation's hotspot past its waiver. `replaces` removes
-    // the trace's own row at enumeration, so it is not judged against itself.
-    // The JUDGED trace is the bound row (see `EnvelopeLegality.boundTrace`);
-    // the PERSISTED one is the raw row, which keeps its `netName` hint.
-    const legality = commandLegality(command);
-    const bound = gate.boundTrace(command.traceId) ?? existing;
-    const verdict = gateCopper(
-      gate.context(),
-      { traces: [{ ...bound, pointsNm: sanitized }], vias: [] },
-      legality,
-      [command.traceId],
-    );
-    const refusal = copperRefusal(verdict, legality);
-    if (refusal) return refusal;
-    updatePcbTrace(tx, { ...existing, pointsNm: sanitized }, timestamp);
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      null,
-      legalityCounts(verdict),
-    );
-  }
-
-  if (command.type === "pcb_update_trace") {
-    const existing = loadPcbTraceById(tx, designId, command.traceId);
-    if (!existing) return pcbTraceNotFound(command.traceId);
-    const board = ensurePcbBoardSettings(tx, designId, timestamp);
-    const widthMm = command.widthMm ?? existing.widthMm;
-    if (!Number.isFinite(widthMm) || widthMm <= 0) {
-      return invalidPcbTrace("trace width must be positive");
-    }
-    const layer = command.layer ?? existing.layer;
-    if (copperLayerIndex(layer, board.layerCount) === null) {
-      return invalidPcbTrace(
-        `${layer} is not a copper layer of this ${board.layerCount}-layer board`,
-      );
-    }
-    // Judged like a geometry edit: the BOUND row, its own board row replaced.
-    // A too-thin width is `TRACE_WIDTH_MIN`, in the gate's refuse set.
-    const legality = commandLegality(command);
-    const bound = gate.boundTrace(command.traceId) ?? existing;
-    const verdict = gateCopper(
-      gate.context(),
-      { traces: [{ ...bound, widthMm, layer }], vias: [] },
-      legality,
-      [command.traceId],
-    );
-    const refusal = copperRefusal(verdict, legality);
-    if (refusal) return refusal;
-    updatePcbTrace(tx, { ...existing, widthMm, layer }, timestamp);
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      null,
-      legalityCounts(verdict),
-    );
-  }
-
-  if (command.type === "pcb_update_via") {
-    const existing = loadPcbViaById(tx, designId, command.viaId);
-    if (!existing) return pcbViaNotFound(command.viaId);
-    const board = ensurePcbBoardSettings(tx, designId, timestamp);
-    const span = resolveUpdatedViaSpan(existing, command, board);
-    if ("error" in span) return span.error;
-    const changes = {
-      diameterMm: command.diameterMm ?? existing.diameterMm,
-      drillMm: command.drillMm ?? existing.drillMm,
-      ...span,
-      protection: command.protection ?? existing.protection,
-    };
-    const sizeError = viaSizeError(
-      {
-        netId: existing.netId,
-        centerMm: existing.centerMm,
-        diameterMm: changes.diameterMm,
-        drillMm: changes.drillMm,
-        layers: viaSpanLayers(span.fromLayer, span.toLayer, board.layerCount),
-      },
-      board,
-      ruleResolverFor(tx, designId, board),
-    );
-    if (sizeError) return sizeError;
-    const legality = commandLegality(command);
-    const bound = gate.boundVia(command.viaId) ?? existing;
-    const verdict = gateCopper(
-      gate.context(),
-      { traces: [], vias: [{ ...bound, ...changes }] },
-      legality,
-      [command.viaId],
-    );
-    const refusal = copperRefusal(verdict, legality);
-    if (refusal) return refusal;
-    updatePcbVia(tx, { ...existing, ...changes }, timestamp);
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      null,
-      legalityCounts(verdict),
-    );
+  if (isCopperEditCommand(command)) {
+    return executeCopperEdits(params, [command]);
   }
 
   if (command.type === "pcb_cleanup_pour_traces") {
@@ -2140,6 +2327,9 @@ export function executeDesignerCommand(
     if (!(command.widthMm > 0) || !(command.heightMm > 0)) {
       return invalidPcbFreePad("widthMm and heightMm must be positive");
     }
+    if (command.drillMm && !freePadIsDrilled(command.padType)) {
+      return invalidPcbFreePad(DRILL_NEEDS_HOLE);
+    }
     const pad = {
       id: crypto.randomUUID(),
       centerMm: command.centerMm,
@@ -2220,7 +2410,7 @@ export function executeDesignerCommand(
     if (next.shape === "circle") next.heightMm = next.widthMm;
     if (!freePadIsDrilled(next.padType)) {
       if (command.drillMm) {
-        return invalidPcbFreePad("only a through-hole pad or a hole has a drill");
+        return invalidPcbFreePad(DRILL_NEEDS_HOLE);
       }
       // A stored one-layer pad can have a probe hole; only a type change ends it.
       if (command.padType !== undefined) {
@@ -2278,6 +2468,18 @@ export function executeDesignerCommand(
       bumpRevision(tx, designId, revision, timestamp),
       via.id,
       legalityCounts(verdict),
+    );
+  }
+
+  if (
+    (command.type === "pcb_add_overlay_text" ||
+      command.type === "pcb_update_overlay_text" ||
+      command.type === "pcb_add_overlay_shape" ||
+      command.type === "pcb_update_overlay_shape") &&
+    command.layer === "Edge.Cuts"
+  ) {
+    return invalidPcbOverlay(
+      "Edge.Cuts holds the board outline and its cutouts. To cut the board, change the outline or add a cutout (pcb_set_board_outline). Drawings and texts go on a silkscreen, fab or courtyard layer.",
     );
   }
 
@@ -2466,61 +2668,39 @@ export function executeDesignerCommand(
     );
   }
 
-  if (command.type === "place_gnd_port") {
+  if (command.type === "place_gnd_port" || command.type === "place_pwr_port" || command.type === "place_net_portal") {
+    const what = command.type === "place_gnd_port" ? "GND port" : command.type === "place_pwr_port" ? "PWR port" : "Net portal";
     if (!isFinitePoint(command.positionNm)) {
-      return invalidPrimitive("GND port position must be finite numbers");
+      return invalidPrimitive(`${what} position must be finite numbers`);
     }
-    const primitive: DesignerPrimitive = {
+    const base = {
       id: crypto.randomUUID(),
-      kind: "gnd",
       positionNm: command.positionNm,
       rotationDeg: normalizeRotationDeg(command.rotationDeg ?? 0),
     };
+    let primitive: DesignerPrimitive;
+    if (command.type === "place_gnd_port") {
+      primitive = { ...base, kind: "gnd" };
+    } else if (command.type === "place_pwr_port") {
+      const railText = command.railText.trim();
+      if (!railText) return invalidPrimitive("PWR port requires a rail name");
+      primitive = { ...base, kind: "pwr", railText };
+    } else {
+      const portalText = command.portalText.trim();
+      if (!portalText) return invalidPrimitive("Net portal requires a name");
+      primitive = { ...base, kind: "net_portal", portalText };
+    }
+    // Checked before anything is written: a failed result does not roll back.
+    let lead: PersistedWirePayload | null = null;
+    if (command.lead) {
+      const pin = resolvePinAny(tx, designId, command.lead.pinId);
+      if (!pin) return pinNotFound(command.lead.pinId);
+      const built = buildCreateWirePayload(pin, primitiveAsPin(primitive), command.lead.pointsNm);
+      if (!built.payload) return invalidWirePath(built.invalidReason ?? "wire path is invalid");
+      lead = built.payload;
+    }
     insertPrimitiveRow(tx, designId, primitive, timestamp);
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      primitive.id,
-    );
-  }
-
-  if (command.type === "place_pwr_port") {
-    if (!isFinitePoint(command.positionNm)) {
-      return invalidPrimitive("PWR port position must be finite numbers");
-    }
-    const railText = command.railText.trim();
-    if (railText.length === 0) {
-      return invalidPrimitive("PWR port requires a rail name");
-    }
-    const primitive: DesignerPrimitive = {
-      id: crypto.randomUUID(),
-      kind: "pwr",
-      positionNm: command.positionNm,
-      rotationDeg: normalizeRotationDeg(command.rotationDeg ?? 0),
-      railText,
-    };
-    insertPrimitiveRow(tx, designId, primitive, timestamp);
-    return okResult(
-      bumpRevision(tx, designId, revision, timestamp),
-      primitive.id,
-    );
-  }
-
-  if (command.type === "place_net_portal") {
-    if (!isFinitePoint(command.positionNm)) {
-      return invalidPrimitive("Net portal position must be finite numbers");
-    }
-    const portalText = command.portalText.trim();
-    if (portalText.length === 0) {
-      return invalidPrimitive("Net portal requires a name");
-    }
-    const primitive: DesignerPrimitive = {
-      id: crypto.randomUUID(),
-      kind: "net_portal",
-      positionNm: command.positionNm,
-      rotationDeg: normalizeRotationDeg(command.rotationDeg ?? 0),
-      portalText,
-    };
-    insertPrimitiveRow(tx, designId, primitive, timestamp);
+    if (lead) insertWire(tx, designId, lead, timestamp);
     return okResult(
       bumpRevision(tx, designId, revision, timestamp),
       primitive.id,
@@ -2820,8 +3000,15 @@ export function executeDesignerCommand(
       updates.value = command.value;
     }
 
-    if (command.propertiesJson !== undefined) {
-      updates.propertiesJson = JSON.stringify(command.propertiesJson);
+    if (command.propertiesJson !== undefined || command.propertiesPatch !== undefined) {
+      const properties: Record<string, unknown> = {
+        ...(command.propertiesJson ?? JSON.parse(partRow.propertiesJson)),
+        ...command.propertiesPatch,
+      };
+      for (const [key, value] of Object.entries(properties)) {
+        if (value === null) delete properties[key];
+      }
+      updates.propertiesJson = JSON.stringify(properties);
     }
 
     tx.update(schematicParts)
@@ -2896,13 +3083,27 @@ export function executeDesignerCommand(
       timestamp,
       projection,
       partIds,
-      details: refreshComponentDetails ?? new Map(),
+      footprintIds: command.footprintIds,
+      details: partComponentDetails ?? new Map(),
     });
     if (refused) return refused;
     return okResult(
       bumpRevision(tx, designId, revision, timestamp),
       partIds[0] ?? null,
     );
+  }
+
+  if (command.type === "replace_part") {
+    const refused = applyReplaceParts({
+      tx,
+      designId,
+      timestamp,
+      projection,
+      command,
+      details: partComponentDetails ?? new Map(),
+    });
+    if (refused) return refused;
+    return okResult(bumpRevision(tx, designId, revision, timestamp), null);
   }
 
   if (command.type === "delete_entity") {

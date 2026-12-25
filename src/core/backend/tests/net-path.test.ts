@@ -374,6 +374,7 @@ describe("uniqueness and the measured subtree (§2.4)", () => {
     expect(s.paths.netPath(NET)).toEqual({
       kind: "undefined",
       reason: "loop",
+      locationMm: { x: expect.any(Number), y: expect.any(Number) },
     });
   });
 
@@ -420,6 +421,7 @@ describe("uniqueness and the measured subtree (§2.4)", () => {
     expect(s.paths.netPath(NET)).toEqual({
       kind: "undefined",
       reason: "loop",
+      locationMm: { x: expect.any(Number), y: expect.any(Number) },
     });
   });
 
@@ -831,6 +833,7 @@ describe("contact components (§1, as amended)", () => {
     expect(s.paths.netPath(NET)).toEqual({
       kind: "undefined",
       reason: "loop",
+      locationMm: { x: expect.any(Number), y: expect.any(Number) },
     });
   });
 

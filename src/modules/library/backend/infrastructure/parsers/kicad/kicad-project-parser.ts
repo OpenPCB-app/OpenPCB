@@ -57,6 +57,9 @@ export interface ParsedKicadProjectDesignRules {
   minCopperEdgeClearanceMm?: number;
   /** `min_hole_clearance` — copper edge to a (non-plated) drill wall. */
   minHoleClearanceMm?: number;
+  /** `min_connection` — the narrowest copper that joins two pieces of a net. */
+  minConnectionMm?: number;
+  minSilkClearanceMm?: number;
 }
 
 export interface ParsedKicadNetClass {
@@ -66,10 +69,12 @@ export interface ParsedKicadNetClass {
   trackWidthMm: number | null;
   viaDiameterMm: number | null;
   viaDrillMm: number | null;
+  /** `diff_pair_gap`: the least distance between the two nets of a pair. */
+  diffPairGapMm: number | null;
   /** `classes[].nets` (KiCad 6): exact net names assigned to this class. */
   nets: string[];
   /**
-   * Unknown / unsupported KiCad rules (diff pair gap, microvia, uvia, etc.)
+   * Unknown / unsupported KiCad rules (diff pair width, microvia, etc.)
    * kept as opaque metadata. v1 DRC does not consume these.
    */
   unknownRules: Record<string, unknown>;
@@ -97,6 +102,7 @@ const KNOWN_NET_CLASS_KEYS = new Set([
   "track_width",
   "via_diameter",
   "via_drill",
+  "diff_pair_gap",
   "nets",
   "priority",
   "schematic_color",
@@ -159,6 +165,8 @@ function extractProjectDesignRules(
   put("minHoleToHoleMm", rules.min_hole_to_hole);
   put("minCopperEdgeClearanceMm", rules.min_copper_edge_clearance);
   put("minHoleClearanceMm", rules.min_hole_clearance);
+  put("minConnectionMm", rules.min_connection);
+  put("minSilkClearanceMm", rules.min_silk_clearance);
   return out;
 }
 
@@ -282,6 +290,7 @@ function parseNetClass(
       trackWidthMm: null,
       viaDiameterMm: null,
       viaDrillMm: null,
+      diffPairGapMm: null,
       nets: [],
       unknownRules: {},
     };
@@ -305,6 +314,7 @@ function parseNetClass(
     trackWidthMm: numericOrNull(raw.track_width),
     viaDiameterMm: numericOrNull(raw.via_diameter),
     viaDrillMm: numericOrNull(raw.via_drill),
+    diffPairGapMm: numericOrNull(raw.diff_pair_gap),
     nets: Array.isArray(raw.nets)
       ? raw.nets.filter((n): n is string => typeof n === "string" && n.length > 0)
       : [],

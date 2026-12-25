@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Locator, Page, Route } from "@playwright/test";
 import type { DesignerCommand, DesignerPcbProjection, DesignerSchematicProjection } from "../../src/sdks";
 import { test, expect } from "./support/assistant-agentkit-fixture";
-import { expectCanvasGeometry } from "./support/offline-canvas";
+import { canvasFillsArea, expectCanvasGeometry } from "./support/offline-canvas";
 
 /*
  * OPENPCB-53 (H05) browser-mode acceptance on the isolated runtime. The fixture
@@ -53,10 +53,7 @@ async function openDesign(page: Page, origin: string, backend: string, component
 async function readyCanvas(page: Page, area: Locator): Promise<Locator> {
   const canvas = area.locator("canvas").first();
   // A new HTML canvas is visible at 300x150 before R3F measures its container.
-  await expect.poll(async () => {
-    const [actual, expected] = await Promise.all([canvas.boundingBox(), area.boundingBox()]);
-    return !!actual && !!expected && Math.abs(actual.width - expected.width) < 2 && Math.abs(actual.height - expected.height) < 2;
-  }, { timeout: 20_000 }).toBe(true);
+  await expect.poll(() => canvasFillsArea(area), { timeout: 20_000 }).toBe(true);
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
   return canvas;
 }

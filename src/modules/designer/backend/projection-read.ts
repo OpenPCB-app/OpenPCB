@@ -13,6 +13,8 @@ import type {
   LibraryComponentPlacementDetail,
 } from "../../../sdks";
 import { normalizeRotationDeg } from "./commands/place-part";
+import { storedDrcStaleReason } from "./drc/freshness";
+import { parseProvenance } from "./drc-results";
 import { loadPrimitives } from "./primitive-store";
 import { deriveNetComponents, deriveNetsAndJunctions } from "./projection-world";
 import { lazyCensus } from "./net-identity/census";
@@ -130,7 +132,14 @@ export function mapDesignSummary(
           errors: drcRow.errorCount,
           warnings: drcRow.warningCount,
           infos: drcRow.infoCount,
-          stale: drcRow.ranAtRevision !== row.revision,
+          stale:
+            storedDrcStaleReason(
+              {
+                ranAtRevision: drcRow.ranAtRevision,
+                provenance: parseProvenance(drcRow),
+              },
+              row.revision,
+            ) !== null,
         }
       : null,
   };

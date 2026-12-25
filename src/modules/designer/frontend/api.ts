@@ -10,6 +10,7 @@ import type {
   BomProjection,
   DesignerDesignSummary,
   DesignerDispatchResult,
+  DesignerExportSummary,
   DesignerHistoryActionResult,
   DesignerHistorySnapshot,
   DesignerNetIdentityStatus,
@@ -33,19 +34,7 @@ import type {
   SubmitRouteResponse,
 } from "../../../sdks";
 import { exportBundleName } from "../../../sdks";
-
-export interface ExportSummaryFile {
-  kind: string;
-  fileName: string;
-  bytes: number;
-}
-
-/** Lightweight export preview: file list + preflight warnings, no file text. */
-export interface ExportSummary {
-  bundleName: string;
-  warnings: string[];
-  files: ExportSummaryFile[];
-}
+import type { RouteProposal } from "../backend/routing/route-proposal";
 
 export interface GerberExportRequestOptions {
   includeBom?: boolean;
@@ -342,6 +331,27 @@ export function createDesignerApi(params: {
         ),
       );
       return data.report;
+    },
+
+    /** Works out a route and stores nothing; aborting `signal` stops the search. */
+    async proposeRoute(
+      designId: string,
+      request: { netIds?: string[]; mayRemove: boolean },
+      signal: AbortSignal,
+    ): Promise<RouteProposal> {
+      return fetchData<RouteProposal>(
+        buildModuleUrl(
+          backendURL,
+          moduleId,
+          `/designs/${encodeURIComponent(designId)}/pcb/route-proposal`,
+        ),
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(request),
+          signal,
+        },
+      );
     },
 
     /** Compute + persist DRC, returning the fresh report. */
@@ -724,8 +734,8 @@ export function createDesignerApi(params: {
     async fetchExportSummary(
       designId: string,
       options?: GerberExportRequestOptions,
-    ): Promise<ExportSummary> {
-      return fetchData<ExportSummary>(
+    ): Promise<DesignerExportSummary> {
+      return fetchData<DesignerExportSummary>(
         `${buildModuleUrl(
           backendURL,
           moduleId,

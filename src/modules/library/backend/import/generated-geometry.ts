@@ -12,12 +12,12 @@
 import type {
   PcbCopperLayerId,
   PcbLayerCount,
-  PcbPlacedPart,
 } from "../../../../sdks/designer";
 import {
   copperLayersForCount,
   MAX_PCB_LAYER_COUNT,
 } from "../../../../sdks/designer/stackup";
+import { FOOTPRINT_AT_ORIGIN, numbersOnSeparatePads } from "../../../../shared/pcb-geometry/footprint-pads";
 import {
   padOutlineWorldMm,
   padRoundedWorldMm,
@@ -50,25 +50,6 @@ export interface GeneratedGeometryDefect {
   readonly gapMm?: number;
 }
 
-/** Footprint-local frame: the pads exactly as the generator emitted them. */
-const IDENTITY: PcbPlacedPart = {
-  id: "generated-geometry",
-  partId: "",
-  componentId: "",
-  reference: "",
-  positionMm: { x: 0, y: 0 },
-  rotationDeg: 0,
-  mirrored: false,
-  layer: "F.Cu",
-  footprint: {
-    footprintId: "",
-    name: "",
-    mountType: null,
-    sourceHash: null,
-    preview: null,
-  },
-};
-
 const ALL_COPPER: ReadonlySet<PcbCopperLayerId> = new Set(
   copperLayersForCount(MAX_PCB_LAYER_COUNT as PcbLayerCount),
 );
@@ -93,7 +74,7 @@ function positiveSize(pad: FootprintRenderSourcePad): boolean {
 }
 
 function drillShape(pad: FootprintRenderSourcePad): PadGeometry["drill"] {
-  const drill = footprintPadDrill(pad, IDENTITY);
+  const drill = footprintPadDrill(pad, FOOTPRINT_AT_ORIGIN);
   if (!drill) return null;
   const r = drill.drillMm / 2;
   const shape = drill.slot
@@ -116,13 +97,13 @@ function analyse(pad: FootprintRenderSourcePad): PadGeometry {
   const number = typeof pad.number === "string" ? pad.number : "";
   const id = typeof pad.id === "string" ? pad.id : "";
   if (!positiveSize(pad)) return { id, number, copper: null, drill: null };
-  const ring = padOutlineWorldMm(IDENTITY, pad);
+  const ring = padOutlineWorldMm(FOOTPRINT_AT_ORIGIN, pad);
   return {
     id,
     number,
     copper: {
-      layers: resolvePadCopperLayers(pad, IDENTITY, ALL_COPPER),
-      shape: padRoundedWorldMm(IDENTITY, pad, ring),
+      layers: resolvePadCopperLayers(pad, FOOTPRINT_AT_ORIGIN, ALL_COPPER),
+      shape: padRoundedWorldMm(FOOTPRINT_AT_ORIGIN, pad, ring),
       // The ring circumscribes the exact shape, so disjoint ring bounds prove
       // a positive gap.
       bounds: ringBounds(ring),
@@ -168,41 +149,18 @@ function touching(gap: number | null): gap is number {
   return gap !== null && !(gap > GEOM_EPS_MM);
 }
 
-/** Same non-empty number on copper that does not connect: two pads, one pin. */
+/** One number on copper that does not connect: two pads, one pin. */
 function duplicateNumberDefects(
-  geometry: readonly PadGeometry[],
+  pads: readonly FootprintRenderSourcePad[],
 ): GeneratedGeometryDefect[] {
-  const groups = new Map<string, number[]>();
-  geometry.forEach((pad, index) => {
-    if (pad.number === "") return;
-    const group = groups.get(pad.number);
-    if (group) group.push(index);
-    else groups.set(pad.number, [index]);
-  });
-  const defects: GeneratedGeometryDefect[] = [];
-  for (const [number, members] of groups) {
-    if (members.length < 2) continue;
-    // A stack (KiCad EP sub-pads) is allowed: same-number pads whose copper
-    // touches form ONE pad. Union-find over touching members.
-    const parent = members.map((_, i) => i);
-    const find = (i: number): number => {
-      while (parent[i] !== i) i = parent[i] = parent[parent[i]!]!;
-      return i;
-    };
-    for (let i = 0; i < members.length; i += 1) {
-      for (let j = i + 1; j < members.length; j += 1) {
-        const gap = copperGap(geometry[members[i]!]!, geometry[members[j]!]!);
-        if (touching(gap)) parent[find(i)] = find(j);
-      }
-    }
-    if (new Set(members.map((_, i) => find(i))).size < 2) continue;
-    defects.push({
+  return numbersOnSeparatePads(pads).map((number) => {
+    const members = pads.filter((pad) => pad.number.trim() === number);
+    return {
       kind: "duplicate-pad-number",
-      padIds: members.map((index) => geometry[index]!.id),
+      padIds: members.map((pad) => pad.id),
       padNumbers: members.map(() => number),
-    });
-  }
-  return defects;
+    };
+  });
 }
 
 /**
@@ -221,7 +179,7 @@ export function generatedGeometryDefects(
       padIds: [pad.id],
       padNumbers: [pad.number],
     }));
-  defects.push(...duplicateNumberDefects(geometry));
+  defects.push(...duplicateNumberDefects(pads));
   for (let i = 0; i < geometry.length; i += 1) {
     const a = geometry[i]!;
     for (let j = i + 1; j < geometry.length; j += 1) {

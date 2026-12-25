@@ -18,8 +18,8 @@ export type DesignerPrimitiveKind = "gnd" | "pwr" | "net_portal" | "junction";
 
 /**
  * Compact DRC status for the design card. Sourced from the latest persisted
- * DRC run. `stale` = the design has been edited since DRC last ran
- * (`ranAtRevision !== design.revision`). Absent/null = DRC never run.
+ * DRC run. `stale` = the design has been edited since DRC last ran, or another
+ * version of the checks ran it. Absent/null = DRC never run.
  */
 export interface DesignerDrcStatus {
   ranAtRevision: number;
@@ -29,6 +29,15 @@ export interface DesignerDrcStatus {
   infos: number;
   stale: boolean;
 }
+
+/** `droppedWaivers`: findings of the design rule check that were waived in the original and are open again in the copy. */
+export type DesignerCopyDesignResult =
+  | { ok: true; design: DesignerDesignSummary; droppedWaivers: number }
+  | {
+      ok: false;
+      /** NETS_NEED_REPAIR: tracks without a durable net; MIRRORED_IMPORT: a KiCad import from before the importer turned it the right way. */
+      code: "DESIGN_NOT_FOUND" | "NETS_NEED_REPAIR" | "MIRRORED_IMPORT";
+    };
 
 export interface DesignerDesignSummary {
   id: string;
@@ -659,8 +668,8 @@ export interface PcbDesignRules {
     /** Nominal OUTER copper weight (oz/ft²). Absent reads as 1. */
     copperWeightOz?: number;
     /**
-     * Nominal INNER copper weight (oz/ft²) — inner layers are commonly half
-     * the outer weight. Absent falls back to `copperWeightOz`, then to 1.
+     * Nominal INNER copper weight (oz/ft²). Absent reads as the fabricator's
+     * default stack-up where one is known, else as 1; never as the outer weight.
      */
     innerCopperWeightOz?: number;
     /**
@@ -687,8 +696,8 @@ export interface PcbDesignRules {
   /** Solder-mask DFM parameters (§6). */
   solderMask?: {
     /**
-     * Minimum mask dam between two openings (mm). ABSENT means no design-rule
-     * verdict at all — only the fabricator row applies.
+     * Minimum mask dam between two openings (mm). ABSENT means that no width
+     * is judged but by the fabricator row; openings that merge are a bridge.
      */
     minBridgeMm?: number;
   };
@@ -797,7 +806,8 @@ export interface PcbNetClass {
   /**
    * Differential-pair edge-to-edge gap (mm) for nets in this class. Used by
    * bundle routing as the default pitch for detected `_P/_N` / `+/-` pairs.
-   * Optional — absent falls back to the class clearance.
+   * Optional — absent falls back to the class clearance. One below the class
+   * clearance is what the two nets of a pair have to keep from each other.
    */
   diffPairGapMm?: number;
   /**
@@ -846,7 +856,10 @@ export interface PcbDiffPair {
   name: string;
   pNetId: string;
   nNetId: string;
-  /** Target edge-to-edge coupled gap (mm); falls back to class diffPairGapMm. */
+  /**
+   * Target edge-to-edge coupled gap (mm); falls back to class diffPairGapMm.
+   * One below the clearance is what the two nets have to keep from each other.
+   */
   gapMm?: number;
   /** Allowed gap deviation (mm); default 0.05. */
   gapTolMm?: number;
@@ -989,7 +1002,20 @@ export interface PcbPlacedPart {
   rotationDeg: number;
   mirrored: boolean;
   layer: PcbLayerId;
+  /** In a projection, `referenceText` is already applied to the labels of `preview`. */
   footprint: LibraryFootprintPlacementSnapshot;
+  referenceText?: PcbReferenceText;
+}
+
+/** Where one part's reference name is printed, when that differs from the library footprint. */
+export interface PcbReferenceText {
+  /** Centre of the name in the footprint's own frame: it turns, flips and moves with the part. */
+  atMm: PcbPointMm;
+  /** Relative to the part. The name is still kept upright, as a library name is. */
+  rotationDeg: number;
+  /** Cap height; without it, the footprint's. */
+  heightMm?: number;
+  hidden?: boolean;
 }
 
 export interface PcbTrace {
@@ -1110,7 +1136,7 @@ export type PcbZoneRegion =
 /**
  * Same-net pad connection inside a zone. `"solid"` floods the pad,
  * `"thermal"` leaves an IPC-2221 relief crossed by spokes, `"thruHoleThermal"`
- * is thermal for drilled pads and `"none"` for undrilled ones, and `"none"`
+ * is thermal for drilled pads and `"solid"` for undrilled ones, and `"none"`
  * treats same-net pads as different-net copper (excluded with clearance).
  */
 export type PcbZonePadConnection =
@@ -1121,7 +1147,8 @@ export type PcbZonePadConnection =
 
 /**
  * What happens to a fill island that no same-net object anchors: keep every
- * island, drop every unanchored one, or keep the ones at least `minAreaMm2`.
+ * island, drop every unanchored one (none, where no island is anchored), or keep
+ * the ones at least `minAreaMm2`.
  */
 export type PcbZoneIslandRemoval =
   | "always"
@@ -1594,6 +1621,11 @@ export interface DesignerCreateWireCommand {
     x: number;
     y: number;
   }>;
+  /**
+   * `false`: refuse with NET_MERGE_REQUIRES_CONFIRM when the wire would join two
+   * named nets. Absent: a wire someone drew joins what it is drawn between.
+   */
+  confirmMerge?: boolean;
 }
 
 export interface DesignerCreateWireJunctionCommand {
@@ -1654,7 +1686,10 @@ export interface DesignerUpdatePartPropertiesCommand {
   partId: string;
   reference?: string;
   value?: string;
+  /** Replaces every property. */
   propertiesJson?: PartPropertiesJson;
+  /** Changes only the properties named here; null removes one. */
+  propertiesPatch?: Record<string, unknown>;
 }
 
 export interface DesignerUpdatePartsPropertiesCommand {
@@ -1665,14 +1700,39 @@ export interface DesignerUpdatePartsPropertiesCommand {
 }
 
 /**
- * Re-snapshot the library's CURRENT default footprint onto the parts (PCB
- * placement position is kept; pads follow through the PCB sync). Undoable.
+ * Re-snapshot the library's CURRENT footprint onto the parts (PCB placement
+ * position is kept; pads follow through the PCB sync). Undoable.
  * Refused with `FOOTPRINT_PIN_MISMATCH` when a net-connected pin of any part
  * has no matching pad in the new footprint.
  */
 export interface DesignerRefreshPartFootprintCommand {
   type: "refresh_part_footprint";
   partIds: string[];
+  /**
+   * Part id to another footprint of its component, e.g. 0402 instead of 0603.
+   * A part without an entry keeps the footprint chosen for it earlier, else
+   * takes the component's default.
+   */
+  footprintIds?: Record<string, string>;
+}
+
+/**
+ * Put another library component where a part stands. The part keeps its
+ * reference, value, position, rotation, nets and PCB placement. Undoable.
+ * Refused with `INVALID_PIN_MAP` when a connected pin has no counterpart, and
+ * with `FOOTPRINT_PIN_MISMATCH` when it has no pad in the new footprint.
+ */
+export interface DesignerReplacePartCommand {
+  type: "replace_part";
+  replacements: Array<{
+    partId: string;
+    componentId: string;
+    /**
+     * Old pin to new pin, each by number or by a name that occurs once. The
+     * others are matched by name, else by number (`shared/domain/pin-match`).
+     */
+    pinMap?: Record<string, string>;
+  }>;
 }
 
 export interface DesignerDeleteEntityCommand {
@@ -1693,10 +1753,21 @@ export interface DesignerUpsertLabelCommand {
   confirmMerge?: boolean;
 }
 
+/**
+ * Wires a new port to a pin in the same step. Without a path the lead is
+ * straight, or has one bend; it is not routed around anything.
+ */
+export interface DesignerPortLead {
+  pinId: string;
+  /** From the pin to the port, along X and Y. */
+  pointsNm?: Array<{ x: number; y: number }>;
+}
+
 export interface DesignerPlaceGndPortCommand {
   type: "place_gnd_port";
   positionNm: { x: number; y: number };
   rotationDeg?: 0 | 90 | 180 | 270;
+  lead?: DesignerPortLead;
   confirmMerge?: boolean;
 }
 
@@ -1705,6 +1776,7 @@ export interface DesignerPlacePwrPortCommand {
   positionNm: { x: number; y: number };
   rotationDeg?: 0 | 90 | 180 | 270;
   railText: string;
+  lead?: DesignerPortLead;
   confirmMerge?: boolean;
 }
 
@@ -1713,6 +1785,7 @@ export interface DesignerPlaceNetPortalCommand {
   positionNm: { x: number; y: number };
   rotationDeg?: 0 | 90 | 180 | 270;
   portalText: string;
+  lead?: DesignerPortLead;
   confirmMerge?: boolean;
 }
 
@@ -1754,19 +1827,36 @@ export interface DesignerAutoArrangeSchematicCommand {
   confirmMerge?: boolean;
 }
 
+/**
+ * Set the plain board settings: size, copper layer count, fabricator, mask and
+ * paste expansion, trace-width presets. Omitted fields keep their value; at
+ * least one is needed. One undo step. Refused whole
+ * (`INVALID_PCB_BOARD_SETTINGS`) when a value is invalid, or when the new layer
+ * count would strand copper, a zone or a keepout on a layer that goes away.
+ */
 export interface DesignerPcbSetBoardSettingsCommand {
   type: "pcb_set_board_settings";
-  widthMm: number;
-  heightMm: number;
-  /** Optional new board center. When omitted, the existing center is kept
-   * (symmetric resize). Set by drag-resize to keep the opposite edge fixed. */
+  /** Width and height belong together: send both or neither. */
+  widthMm?: number;
+  heightMm?: number;
+  /** Optional new board center, only with a size. When omitted, the existing
+   * center is kept (symmetric resize). Set by drag-resize to keep the opposite
+   * edge fixed. */
   centerMm?: PcbPointMm;
+  /** Even, 2 to 32. */
+  layerCount?: PcbLayerCount;
+  /** Which fab capabilities DRC warns against. The board's own design rules stay as they are. */
+  fabricator?: PcbFabricatorId;
+  solderMaskExpansionMm?: number;
+  solderPasteExpansionMm?: number;
+  /** The whole list; at least one width. */
+  tracePresets?: number[];
 }
 
 /**
  * General board-geometry command — sets the full outline shape (any kind) and,
  * optionally, the internal cutouts. Used by the shape picker, drag handles for
- * non-rect shapes, the polygon draw tool, import, and templates. The legacy
+ * non-rect shapes, the polygon draw tool, import, and templates.
  * `pcb_set_board_settings` remains for the simple rect width/height path.
  */
 export interface DesignerPcbSetBoardOutlineCommand {
@@ -1801,6 +1891,12 @@ export interface DesignerPcbFlipPlacementCommand {
 export interface DesignerPcbFlipPlacementsCommand {
   type: "pcb_flip_placements";
   placementIds: ReadonlyArray<string>;
+}
+
+/** `text: null` prints the name where the library footprint has it. */
+export interface DesignerPcbSetReferenceTextsCommand {
+  type: "pcb_set_reference_texts";
+  updates: ReadonlyArray<{ placementId: string; text: PcbReferenceText | null }>;
 }
 
 export interface DesignerPcbSetActiveLayerCommand {
@@ -1942,6 +2038,18 @@ export interface DesignerPcbUpdateTraceGeometryCommand {
   type: "pcb_update_trace_geometry";
   traceId: string;
   pointsNm: Array<{ x: number; y: number }>;
+  legality?: PcbCommitLegality;
+}
+
+/**
+ * Put existing traces and vias at new places as ONE piece of copper: they keep
+ * their ids, nets, layers and sizes, and the commit gate judges them together,
+ * so copper that is legal at the end is not refused for a state on the way.
+ */
+export interface DesignerPcbMoveCopperCommand {
+  type: "pcb_move_copper";
+  traces: Array<{ traceId: string; pointsNm: Array<{ x: number; y: number }> }>;
+  vias: Array<{ viaId: string; centerMm: PcbPointMm }>;
   legality?: PcbCommitLegality;
 }
 
@@ -2251,7 +2359,8 @@ export interface DesignerPcbDeleteKeepoutCommand {
  * selection on a mid-loop failure).
  *
  * Sub-commands run in order inside one transaction; each sees the state the
- * previous one left. The first failing sub-command fails the whole batch with
+ * previous one left. Neighbouring edits of tracks and vias are judged once,
+ * together. The first failing sub-command fails the whole batch with
  * ITS result (codes as for a single command) and nothing is persisted. A
  * `delete_entity` whose target an earlier sub-command already removed (a
  * part's attached wires) is a no-op, not a failure. At most
@@ -2277,6 +2386,7 @@ export type DesignerBatchableCommand = Exclude<
   | DesignerPcbSetViewStateCommand
   | DesignerPcbApplyAutolayoutCandidateCommand
   | DesignerRefreshPartFootprintCommand
+  | DesignerReplacePartCommand
   | DesignerPcbRebindNetReferencesCommand
 >;
 
@@ -2286,14 +2396,17 @@ export const DESIGNER_BATCH_MAX_COMMANDS = 5000;
  * Patch a trace from the inspector (T-174) — only provided fields change.
  * `widthMm` is validated like a new trace's and against the resolved
  * `trackWidth` minimum; the result is judged by the copper commit gate like
- * `pcb_update_trace_geometry` (`legality`, default `refuse`). The net is not
- * editable: a trace's net is what its copper touches.
+ * `pcb_update_trace_geometry` (`legality`, default `refuse`). A new `netId`
+ * brings the net class of that net and is judged the same way, so a net that
+ * its pads and copper do not carry is refused as a short.
  */
 export interface DesignerPcbUpdateTraceCommand {
   type: "pcb_update_trace";
   traceId: string;
   widthMm?: number;
   layer?: PcbCopperLayerId;
+  /** null takes the net away. */
+  netId?: string | null;
   legality?: PcbCommitLegality;
 }
 
@@ -2305,7 +2418,7 @@ export interface DesignerPcbUpdateTraceCommand {
  * F.Cu→B.Cu (layers may be omitted). A non-through type or span is accepted
  * only behind `pcb.advancedVias`, as on insert; an unchanged existing
  * non-through via stays editable without it. Judged by the copper commit gate
- * (`legality`, default `refuse`). The net is not editable.
+ * (`legality`, default `refuse`). `netId` as in `pcb_update_trace`.
  */
 export interface DesignerPcbUpdateViaCommand {
   type: "pcb_update_via";
@@ -2316,6 +2429,8 @@ export interface DesignerPcbUpdateViaCommand {
   fromLayer?: PcbCopperLayerId;
   toLayer?: PcbCopperLayerId;
   protection?: PcbViaProtection;
+  /** null takes the net away. */
+  netId?: string | null;
   legality?: PcbCommitLegality;
 }
 
@@ -2339,6 +2454,7 @@ export type DesignerCommand =
   | DesignerUpdatePartPropertiesCommand
   | DesignerUpdatePartsPropertiesCommand
   | DesignerRefreshPartFootprintCommand
+  | DesignerReplacePartCommand
   | DesignerDeleteEntityCommand
   | DesignerUpsertLabelCommand
   | DesignerPlaceGndPortCommand
@@ -2355,6 +2471,7 @@ export type DesignerCommand =
   | DesignerPcbRotatePlacementCommand
   | DesignerPcbFlipPlacementCommand
   | DesignerPcbFlipPlacementsCommand
+  | DesignerPcbSetReferenceTextsCommand
   | DesignerPcbSetActiveLayerCommand
   | DesignerPcbSetVisibleLayersCommand
   | DesignerPcbAddTraceCommand
@@ -2365,6 +2482,7 @@ export type DesignerCommand =
   | DesignerPcbDeleteTraceCommand
   | DesignerPcbDeleteViaCommand
   | DesignerPcbUpdateTraceGeometryCommand
+  | DesignerPcbMoveCopperCommand
   | DesignerPcbCleanupPourTracesCommand
   | DesignerPcbSetViewStateCommand
   | DesignerPcbSetDesignRulesCommand
@@ -2557,6 +2675,8 @@ export type DesignerDispatchResult =
       nets: { name: string | null; pinCount: number }[];
     }
   | { ok: false; code: "OPERATION_IDENTITY_CONFLICT"; commandId: string }
+  /** The command threw and was rolled back; `detail` says what the error was. */
+  | { ok: false; code: "COMMAND_FAILED"; detail: string }
   | {
       ok: false;
       code: "PCB_COPPER_ILLEGAL";
@@ -2597,6 +2717,19 @@ export type DesignerDispatchResult =
       partId: string;
       /** Pin numbers of net-connected pins that have no pad in the new footprint. */
       missingPinNumbers: string[];
+    }
+  | {
+      ok: false;
+      code: "FOOTPRINT_NOT_AVAILABLE";
+      partId: string;
+      /** Not a footprint of the part's component. */
+      footprintId: string;
+    }
+  | {
+      ok: false;
+      code: "INVALID_PIN_MAP";
+      partId: string;
+      detail: string;
     }
   | {
       ok: false;
@@ -2911,6 +3044,9 @@ export type DrcRuleCode =
   | "FAB_ANNULAR_RING"
   | "FAB_DRILL"
   | "FAB_HOLE_TO_HOLE"
+  // Copper of another net closer to a drill wall than the fabricator allows:
+  // the drill can wander into it (batch-DRC contract 06 §4).
+  | "FAB_HOLE_TO_COPPER"
   | "FAB_PAD"
   // --- Length matching (pcb.lengthTuning) ---
   | "NET_LENGTH_OUT_OF_RANGE"
@@ -2924,6 +3060,9 @@ export type DrcRuleCode =
   | "PAD_TO_VIA_CLEARANCE"
   | "COPPER_TO_BOARD_EDGE"
   | "HOLE_TO_HOLE"
+  // Two holes of one net drilled at the same point: the second drill meets an
+  // open hole (batch-DRC contract 06 §4).
+  | "HOLES_CO_LOCATED"
   // Copper (trace / pad / via) too close to a NON-PLATED drill wall —
   // the pair kind the pour has always cleared and DRC never judged
   // (batch-DRC contract 06 §4).
@@ -2946,6 +3085,9 @@ export type DrcRuleCode =
   // The fill kernel bailed on a zone (copper-pour contract §8/§10): the zone
   // ships NO copper for a reason that is not its geometry.
   | "ZONE_FILL_FAILED"
+  // A thermal pad the final fill reaches by too few spokes (copper-pour
+  // contract 04 §6).
+  | "STARVED_THERMAL"
   // --- Rule validity (rule-semantics contract §2.1, §10) ---
   // A persisted rule row that cannot be applied at all; excluded from
   // resolution. Non-overridable: a dropped tightening rule is fail-open.
@@ -3047,7 +3189,19 @@ export interface DrcReport {
   countsByCode: Partial<Record<DrcRuleCode, number>>;
   /** Batch execution evidence; absent on older or live/pending reports. */
   evidence?: DrcRunEvidence;
+  /** Why a stored report no longer describes the design; absent when it does. */
+  staleReason?: DrcStaleReason;
 }
+
+/** Why a stored DRC result is out of date, in the order they are tested. */
+export type DrcStaleReason =
+  | "revision"
+  /** Stored without a record of what it was computed over. */
+  | "legacy-result"
+  | "engine-changed"
+  | "content-changed"
+  | "options-changed"
+  | "library-changed";
 
 /** Records execution and requested suppressions, not full standards coverage. */
 export interface DrcRunEvidence {
@@ -3181,7 +3335,7 @@ export type KicadImportSubjectKind =
 
 /**
  * Severity-tagged warning shared by the inspect + commit responses. A code is a
- * stable, machine-readable identifier (`zones_dropped`, `hierarchical_sheets_flattened`,
+ * stable, machine-readable identifier (`zones_dropped`, `sheet_file_missing`,
  * `wire_diagonal`, `footprint_missing_lib_id`, …). The message is user-facing
  * English suitable for the import wizard; the wizard shows it, never `code`,
  * by default. Codes, groups and blocker classes come from the backend catalog
@@ -3334,6 +3488,10 @@ export interface KicadProjectImportDesignRules {
    * to `clearance.copperToHoleMm` (batch-DRC contract 06 §4).
    */
   minHoleClearanceMm?: number;
+  /** `min_connection` — commits to `dfm.sliverWidthMm`. */
+  minConnectionMm?: number;
+  /** `min_silk_clearance` — commits to `silkscreen.silkToMaskClearanceMm`. */
+  minSilkClearanceMm?: number;
 }
 
 export interface KicadProjectImportComponentRow {
@@ -3370,7 +3528,9 @@ export interface KicadProjectImportNetClass {
   trackWidthMm: number | null;
   viaDiameterMm: number | null;
   viaDrillMm: number | null;
-  /** Unknown / opaque rules (diff pair gap, microvia, uvia, …) preserved verbatim. */
+  /** The least distance between the two nets of a differential pair. */
+  diffPairGapMm: number | null;
+  /** Unknown / opaque rules (diff pair width, microvia, …) preserved verbatim. */
   unknownRules: Record<string, unknown>;
 }
 
@@ -3502,6 +3662,16 @@ export interface ManufacturingDrcEvidence {
   ruleSeverities: Array<{ ruleId: string; severity: DrcSeverity }>;
   engineVersion: string;
 }
+
+/**
+ * The last stored DRC run, judged against the board as it is now. `stale`: the
+ * design, its library footprints or OpenPCB changed since that run, so its
+ * counts say nothing about this board. `failed` also covers checks that
+ * did not finish (`unchecked`).
+ */
+export type DesignerStoredDrcState =
+  | { state: "not_run" }
+  | ({ state: "passed" | "failed" | "stale" } & ManufacturingDrcEvidence);
 
 export interface BomRow {
   refdesList: string;

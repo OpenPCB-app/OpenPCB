@@ -24,7 +24,7 @@ import {
   buildPadShapeIndex,
 } from "../../../../../shared/rendering/pcb/artwork/mask-artwork";
 import {
-  closedPadOpenings,
+  padOpenings,
   padOpeningKey,
   placementPasteWindows,
 } from "../../../../../shared/rendering/pcb/artwork/pad-openings";
@@ -619,7 +619,7 @@ function emitMask(
   for (const warning of new Set(ctx.maskWarnings)) ctx.warnings.push(warning);
   for (const opening of ctx.maskOpenings) {
     if (opening.face !== side) continue;
-    const code = apers.allocate(opening.shape, "SolderMask");
+    const code = apers.allocate(opening.shape);
     out.push(`D${code}*`);
     out.push(`${xyOperand(opening.centerMm.x, opening.centerMm.y)}D03*`);
   }
@@ -642,22 +642,24 @@ function emitPaste(
   const boardExpansion = ctx.proj.board.solderPasteExpansionMm ?? 0;
   // Paste applies to SMD records only (contract §6.4): a record carrying a
   // drill — or an unplated one — is never stencilled, whatever else it is.
-  const closed = closedPadOpenings(ctx.proj.placements, "Paste");
+  const { closed, margins } = padOpenings(ctx.proj.placements, "Paste");
   const flash = (
     base: ApertureShape,
     center: PcbPointMm,
     expansionMm: number,
+    ratio = 0,
   ): void => {
-    const aperShape = expandPaste(base, expansionMm);
+    const aperShape = expandPaste(base, expansionMm, ratio);
     if (!aperShape) return;
-    out.push(`D${apers.allocate(aperShape, "SolderPaste")}*`);
+    out.push(`D${apers.allocate(aperShape)}*`);
     out.push(`${xyOperand(center.x, center.y)}D03*`);
   };
   for (const record of ctx.records.pads) {
     if (record.drillMm > 0 || !record.plated) continue;
     if (!record.resolvedLayers.includes(layer)) continue;
     if (closed.has(padOpeningKey(side, recordKey(record)))) continue;
-    let expansion = boardExpansion;
+    const local = margins.get(recordKey(record));
+    let expansion = local?.solderPasteExpansionMm ?? boardExpansion;
     if (record.anchor.kind === "freePad") {
       // A free pad declares its own kind; only `smd` is a stencilled pad.
       const pad = ctx.freePadById.get(record.anchor.freePadId);
@@ -666,12 +668,12 @@ function emitPaste(
     }
     const base = apertureFromRecord(ctx, record);
     if (!base) continue;
-    flash(base, record.center, expansion);
+    flash(base, record.center, expansion, local?.solderPasteRatio);
   }
   for (const placement of ctx.proj.placements) {
     for (const window of placementPasteWindows(placement, side)) {
       const base = apertureFromShape(window, window.rotationDeg);
-      if (base) flash(base, window.centerMm, boardExpansion);
+      if (base) flash(base, window.centerMm, window.solderPasteExpansionMm ?? boardExpansion, window.solderPasteRatio);
     }
   }
 }
@@ -684,7 +686,18 @@ function emitPaste(
 function expandPaste(
   shape: ApertureShape,
   expansionMm: number,
+  ratio: number,
 ): ApertureShape | null {
+  if (ratio) {
+    // KiCad 7 PAD::GetSolderPasteMargin uses the full width and height
+    // independently. Dimensions here already include the orthogonal swap.
+    const scale = 1 + 2 * ratio;
+    if (scale <= 0) return null;
+    shape = shape.kind === "circle"
+      ? { ...shape, diameterMm: shape.diameterMm * scale }
+      : { ...shape, widthMm: shape.widthMm * scale, heightMm: shape.heightMm * scale,
+          ...(shape.kind === "roundrect" ? { radiusMm: shape.radiusMm * scale } : {}) };
+  }
   if (expansionMm === 0) return shape;
   const expanded = inflateShape(shape, expansionMm);
   return shapeMinDim(expanded) > 0 ? expanded : null;
@@ -707,8 +720,8 @@ function shapeMinDim(shape: ApertureShape): number {
 
 /**
  * Emit the silkscreen artwork model for this face (DFM contract 11 §1.2 /
- * §1.4): every stroke as `D02` + `D01`s with a round `NonConductor` aperture of
- * the stroke width, then every filled shape as a `G36 … G37` region.
+ * §1.4): every stroke as `D02` + `D01`s with a round aperture of the
+ * stroke width, then every filled shape as a `G36 … G37` region.
  *
  * Aperture allocation order IS model order, which is what keeps a board whose
  * only silk is overlay lines / polylines / text byte-identical to S11. The
@@ -725,10 +738,10 @@ function emitSilk(
   for (const stroke of ctx.silk.strokes) {
     if (stroke.face !== side) continue;
     if (stroke.pointsMm.length < 2) continue;
-    const code = apers.allocate(
-      { kind: "circle", diameterMm: stroke.widthMm },
-      "NonConductor",
-    );
+    const code = apers.allocate({
+      kind: "circle",
+      diameterMm: stroke.widthMm,
+    });
     out.push(`D${code}*`);
     // G01 = linear interpolation mode (default in many fab tools but
     // explicit is safer for spec compliance).

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   PcbCommitLegality,
   DesignerBatchableCommand,
+  DesignerBatchCommandsCommand,
   DesignerCommand,
   DesignerDispatchResult,
   DesignerPcbAddKeepoutCommand,
   DesignerPcbAddZoneCommand,
   DesignerPcbProjection,
+  DesignerPcbSetBoardSettingsCommand,
   DesignerPcbUpdateKeepoutCommand,
   DesignerPcbUpdateZoneCommand,
   PcbBoardOutline,
@@ -22,6 +24,7 @@ import {
   type LegalityContext,
 } from "../../../../shared/drc/drc-context";
 import type { EffectiveKeepout } from "../../../../shared/pcb-areas/copper-zones";
+import { changeNet } from "../../../../shared/pcb-connectivity/net-change";
 import { DESIGNER_BATCH_MAX_COMMANDS } from "../../../../sdks/designer";
 import { createDesignerApi } from "../api";
 import type { LiveProjectionLoader } from "../hooks/useDesignerWorkspace";
@@ -58,6 +61,7 @@ export function usePcbWorkspace(params: {
   commandRevision?: number | null;
   dispatchCommand: (
     command: DesignerCommand,
+    workedOutFor?: number,
   ) => Promise<DesignerDispatchResult>;
   notifyExternalRevisionBump?: (designId: string, revision: number) => void;
   mayShowRevision?: (designId: string, revision: number) => boolean;
@@ -92,7 +96,6 @@ export function usePcbWorkspace(params: {
   /** Set while the projection on screen came from a live refresh. */
   const liveShown = useRef<{ designId: string; revision: number } | null>(null);
   const historySequence = useRef(0);
-  const [historyBusy, setHistoryBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -255,6 +258,33 @@ export function usePcbWorkspace(params: {
     };
   }, [designId, flushView]);
 
+  const updateBoardSettings = useCallback(
+    async (settings: Omit<DesignerPcbSetBoardSettingsCommand, "type">) => {
+      setSaving(true);
+      setError(null);
+      try {
+        const result = await dispatchCommand({
+          type: "pcb_set_board_settings",
+          ...settings,
+        });
+        if (!result.ok) {
+          throw new Error(dispatchFailureMessage("Board settings", result));
+        }
+        await refresh();
+        await refreshHistory();
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Failed to save PCB board settings",
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [dispatchCommand, refresh, refreshHistory],
+  );
+
   /** Set the full board outline (any shape) and optionally its cutouts. */
   const updateBoardOutline = useCallback(
     async (outline: PcbBoardOutline, cutouts?: PcbBoardSettings["cutouts"]) => {
@@ -292,27 +322,17 @@ export function usePcbWorkspace(params: {
     await updateBoardOutline(fitted);
   }, [projection, updateBoardOutline]);
 
-  const historyInFlight = useRef<Promise<void> | null>(null);
   const changeHistory = useCallback(
-    (kind: "undo" | "redo") => {
-      if (!designId || !runHistory) return Promise.resolve();
-      if (historyInFlight.current) return historyInFlight.current;
-      setHistoryBusy(true);
-      const pending = runHistory(designId, PCB_SESSION_ID, kind)
-        .then(async () => {
-          await refresh();
-          await refreshHistory();
-        })
-        .catch((error: unknown) => {
-          if (currentDesign.current === designId)
-            setError(error instanceof Error ? error.message : "History failed");
-        })
-        .finally(() => {
-          historyInFlight.current = null;
-          setHistoryBusy(false);
-        });
-      historyInFlight.current = pending;
-      return pending;
+    async (kind: "undo" | "redo") => {
+      if (!designId || !runHistory) return;
+      try {
+        await runHistory(designId, PCB_SESSION_ID, kind);
+        await refresh();
+        await refreshHistory();
+      } catch (error) {
+        if (currentDesign.current === designId)
+          setError(error instanceof Error ? error.message : "History failed");
+      }
     },
     [designId, runHistory, refresh, refreshHistory],
   );
@@ -701,14 +721,33 @@ export function usePcbWorkspace(params: {
   );
 
   const updateTrace = useCallback(
-    (traceId: string, patch: { widthMm: number }) =>
+    (traceId: string, patch: { widthMm?: number; netId?: string | null }) =>
       runEdit("Trace", { type: "pcb_update_trace", traceId, ...patch }),
     [runEdit],
   );
 
   const updateVia = useCallback(
-    (viaId: string, patch: { diameterMm?: number; drillMm?: number }) =>
-      runEdit("Via", { type: "pcb_update_via", viaId, ...patch }),
+    (
+      viaId: string,
+      patch: { diameterMm?: number; drillMm?: number; netId?: string | null },
+    ) => runEdit("Via", { type: "pcb_update_via", viaId, ...patch }),
+    [runEdit],
+  );
+
+  const changeCopperNet = useCallback(
+    async (
+      items: Parameters<typeof changeNet>[0],
+      netId: string | null,
+    ): Promise<boolean> => {
+      const commands = changeNet(items, netId);
+      if (commands.length === 0) return true;
+      return runEdit(
+        "Net",
+        commands.length === 1
+          ? commands[0]!
+          : { type: "batch_commands", commands },
+      );
+    },
     [runEdit],
   );
 
@@ -982,6 +1021,20 @@ export function usePcbWorkspace(params: {
     return api.runDrc(designId);
   }, [api, designId]);
 
+  /** Stores a route that was worked out for `revision`, or throws. */
+  const applyRoute = useCallback(
+    async (
+      command: DesignerBatchCommandsCommand,
+      revision: number,
+    ): Promise<void> => {
+      const result = await dispatchCommand(command, revision);
+      if (!result.ok) throw rejectedCommit("Route", result);
+      await refresh();
+      await refreshHistory();
+    },
+    [dispatchCommand, refresh, refreshHistory],
+  );
+
   const getDrcResult = useCallback(async () => {
     if (!designId) return null;
     return api.getDrcResult(designId);
@@ -1054,10 +1107,12 @@ export function usePcbWorkspace(params: {
     loading,
     saving,
     error,
+    proposeRoute: api.proposeRoute,
+    applyRoute,
     runDrc,
     getDrcResult,
-    canUndo: canUndo && !historyBusy && !!runHistory,
-    canRedo: canRedo && !historyBusy && !!runHistory,
+    canUndo: canUndo && !!runHistory,
+    canRedo: canRedo && !!runHistory,
     highlightedNetId,
     pinnedHighlight,
     hoverNet,
@@ -1080,6 +1135,7 @@ export function usePcbWorkspace(params: {
     nets: pcbNets,
     refresh,
     refreshHistory,
+    updateBoardSettings,
     updateBoardOutline,
     fitBoardToParts,
     setActiveLayer,
@@ -1095,9 +1151,11 @@ export function usePcbWorkspace(params: {
     addTraceVia,
     addVia,
     commitRoute,
+    runEdit,
     deleteItems,
     updateTrace,
     updateVia,
+    changeCopperNet,
     updateTraceGeometry,
     addFreeHole,
     updateFreeHole,

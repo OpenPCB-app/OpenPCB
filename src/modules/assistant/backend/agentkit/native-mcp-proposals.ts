@@ -1,6 +1,10 @@
+import type { CoreBackendModuleContext } from "../../../../core/contracts/modules/backend-module";
+import { MODULE_SDK_TOKENS, type DesignerSDK } from "../../../../sdks";
+import { checkBoard, violationRow } from "../tools/board/board-checks";
+import { BoardModel } from "../tools/board/board-model";
 import type { AiTool, AiToolExecutionContext } from "agentkit/core";
 import type { AiToolDefinition, AiToolResult } from "agentkit/contracts";
-import type { AssistantStore, ProposalRecord } from "agentkit/host";
+import type { AssistantStore, ProposalRecord, ProposalService } from "agentkit/host";
 import type { ContextResolver } from "../context-resolver";
 import type { NativeMcpActors } from "./native-mcp-actors";
 import { modelDomainOutcome, nativeScope } from "./native-stage";
@@ -17,13 +21,13 @@ const OPEN = ["pending", "approved", "applying"] as const;
  */
 export type ProposalWaits = Map<string, { over: boolean }>;
 
-interface ProposalToolOptions { store: AssistantStore; actors: NativeMcpActors; contextResolver: ContextResolver; waits: ProposalWaits }
+interface ProposalToolOptions { context: CoreBackendModuleContext; store: AssistantStore; proposals: ProposalService; actors: NativeMcpActors; contextResolver: ContextResolver; waits: ProposalWaits }
 
 /** How an agent learns what became of an edit that waits for the user. It sees only what its own session proposed. */
 export function proposalTools(options: ProposalToolOptions, actorScope: string): AiTool[] {
   const tool = (name: string, description: string, properties: AiToolDefinition["inputSchema"]["properties"], required: string[],
-    run: (context: AiToolExecutionContext, chatId: string, args: Record<string, unknown>) => Promise<AiToolResult>): AiTool => ({
-    definition: { name, version: "1", effect: "read", capability: "assistant.read.proposals", description,
+    run: (context: AiToolExecutionContext, chatId: string, args: Record<string, unknown>) => Promise<AiToolResult>, effect: "read" | "write" = "read"): AiTool => ({
+    definition: { name, version: "1", effect, capability: `assistant.${effect}.proposals`, description,
       inputSchema: { type: "object", properties, required, additionalProperties: false } },
     async execute(context, input) {
       context.signal?.throwIfAborted();
@@ -83,7 +87,37 @@ export function proposalTools(options: ProposalToolOptions, actorScope: string):
           if (options.waits.get(actorScope) === wait) options.waits.delete(actorScope);
         }
       }),
+    tool("assistant_withdraw_proposal",
+      "Take back an edit this session proposed and the user has not decided yet, for example because it was wrong or the design has changed since. " +
+        "It disappears from OpenPCB's Assistant panel; the design is not touched. An edit that was applied is taken back with designer_undo instead.",
+      { proposalId, reason: { type: "string", maxLength: 300, description: "Why, in a few words." } }, ["proposalId"],
+      async (context, chatId, args) => {
+        const proposal = await own(chatId, args.proposalId);
+        if (!proposal) return unknown(context, args.proposalId);
+        if (proposal.status !== "pending") {
+          const { settled: _, ...state } = await describe(options, proposal);
+          return { ...described(context, { ...state, message: `Nothing to withdraw. ${state.message}` }), ok: false };
+        }
+        await options.proposals.reject({ proposalId: proposal.id, decidedBy: actorScope, reason: `${WITHDRAWN}${args.reason ? `: ${String(args.reason)}` : ""}` });
+        const { settled: _, ...state } = await describe(options, (await own(chatId, args.proposalId))!);
+        return described(context, state);
+      }, "write"),
   ];
+}
+
+/** Report current, revision-matched findings rather than attributing earlier
+ * problems to the deletion. Reading a receipt must still work after closing a design. */
+async function afterDeletion(options: ProposalToolOptions, designId: string) {
+  const designer = options.context.sdk.get<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+  if (!designer) return null;
+  const pcb = await designer.getPcbProjection(designId);
+  if (!pcb) return null;
+  const report = await checkBoard(designer, designId, pcb.revision);
+  if (!report || report.revision !== pcb.revision) return null;
+  const board = new BoardModel(pcb, {});
+  const rows = report.violations.filter(({ code }) =>
+    code === "TRACK_DANGLING" || code === "NET_ORPHANED_COPPER" || code === "UNCONNECTED_NET");
+  return { design_revision: pcb.revision, total: rows.length, findings: rows.slice(0, MAX_LISTED).map((row) => violationRow(board, row)) };
 }
 
 /** `settled`: nothing the user can still do in OpenPCB would change it. */
@@ -96,6 +130,8 @@ async function describe(options: ProposalToolOptions, proposal: ProposalRecord):
   const abandoned = proposal.status === "approved" && proposal.decision?.actor !== "user";
   const obstacle = undecided && proposal.revisionAtCreate !== undefined && designId
     ? await obstacleTo(options, designId, proposal.revisionAtCreate) : null;
+  const deletion = proposal.kind === "designer_schematic_deletions" && proposal.status === "applied" && designId;
+  const current = deletion ? await afterDeletion(options, deletion).catch(() => null) : null;
   const partial = proposal.status === "applied" && outcome?.status === "partial";
   return {
     settled: abandoned || obstacle !== null || !(OPEN as readonly string[]).includes(proposal.status),
@@ -104,11 +140,13 @@ async function describe(options: ProposalToolOptions, proposal: ProposalRecord):
     ...(proposal.decision ? { decidedBy: proposal.decision.actor } : {}), ...(reason ? { reason } : {}),
     ...(outcome ? { ...modelDomainOutcome(outcome), appliedCount: outcome.appliedOps, failedCount: outcome.failedOps.length,
       failures: outcome.failedOps.map((item) => item.error) } : {}),
+    ...(deletion ? { current_connectivity: current ?? { unavailable: true, next: "Run designer_run_drc." } } : {}),
     ...(obstacle ? { outdated: true as const } : {}),
-    message: obstacle ?? (abandoned ? MESSAGES.failed : partial ? PARTIAL : MESSAGES[proposal.status]),
+    message: reason?.startsWith(WITHDRAWN) ? "Withdrawn. The design was not changed." : obstacle ?? (abandoned ? MESSAGES.failed : partial ? PARTIAL : MESSAGES[proposal.status]),
   };
 }
 
+const WITHDRAWN = "Withdrawn by the agent";
 const RETRY = "If the edit is still wanted, propose it again with a new action_id.";
 const PARTIAL = "Applied only in part. Read the design before you go on.";
 const MESSAGES: Record<ProposalRecord["status"], string> = {

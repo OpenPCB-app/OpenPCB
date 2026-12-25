@@ -1,7 +1,7 @@
 {
  "summary": {
   "errors": 9,
-  "warnings": 34,
+  "warnings": 35,
   "infos": 0
  },
  "countsByCode": {
@@ -20,7 +20,7 @@
   "SILK_TO_MASK_CLEARANCE": 1,
   "TRACE_ACUTE_ANGLE": 4,
   "TRACE_OVERLAP": 2,
-  "TRACK_DANGLING": 9,
+  "TRACK_DANGLING": 10,
   "UNCONNECTED_NET": 1,
   "VIA_DANGLING": 5
  },
@@ -61,6 +61,7 @@
   "TRACK_DANGLING-v2-43e6b69c785f3990",
   "TRACK_DANGLING-v2-86a6f4f630bdc2a0",
   "TRACK_DANGLING-v2-8fe2a542cc5b4897",
+  "TRACK_DANGLING-v2-aff9ee1ec831de01",
   "TRACK_DANGLING-v2-ef4600e2ce5b5920",
   "UNCONNECTED_NET-v2-e85d356e34997149",
   "VIA_DANGLING-v2-0f5ead23e85dc298",

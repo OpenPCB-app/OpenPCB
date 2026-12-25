@@ -1,6 +1,7 @@
 import type {
   FootprintRenderModel,
   FootprintRenderSource,
+  FootprintRenderSourcePad,
   SymbolRenderModel,
 } from "../../shared/rendering/types";
 
@@ -136,9 +137,10 @@ export type LibraryFootprintFrameClass =
 /**
  * What the copper of a placed footprint is worth. `mirrored`: it still has the
  * KiCad Y-down geometry, so the part would not fit. `unproven`: from KiCad, but
- * nothing left can show which way round it is.
+ * nothing left can show which way round it is. `changed`: the right way round, but
+ * the library's copy has since got back holes or pad angles this one lacks.
  */
-export type PlacedFootprintFrame = "ok" | "mirrored" | "unproven";
+export type PlacedFootprintFrame = "ok" | "mirrored" | "unproven" | "changed";
 
 /** How the class was established. Re-derived from evidence on every classification — never copied. */
 export type LibraryFootprintFrameTrust =
@@ -230,12 +232,30 @@ export interface LibrarySymbolPinSnapshot {
   unit: number;
 }
 
+/** One unit of a multi-unit symbol, turned and moved from its library position. */
+export interface LibraryUnitPlacement {
+  unit: number;
+  positionMm: { x: number; y: number };
+  /** Mirrored about the vertical axis first, then turned counter-clockwise. */
+  mirrored: boolean;
+  rotationDeg: 0 | 90 | 180 | 270;
+}
+
 /**
  * Where the units of a multi-unit symbol go. `"side-by-side"` (the default)
- * makes one part whose units do not touch. `"library"` keeps every unit at its
- * own origin, for a caller that places units one at a time.
+ * makes one part whose units do not touch. A list puts every unit where it is
+ * already drawn; units that are not in it are left out, and the pins that all
+ * units share go with the first one.
  */
-export type LibraryUnitPositions = "side-by-side" | "library";
+export type LibraryUnitPositions =
+  | "side-by-side"
+  | readonly LibraryUnitPlacement[];
+
+export interface LibraryPlacementOptions {
+  unitPositions?: LibraryUnitPositions;
+  /** Another footprint of the component than its default. */
+  footprintId?: string;
+}
 
 export interface LibrarySymbolPlacementSnapshot {
   symbolId: string;
@@ -286,6 +306,8 @@ export interface LibraryFootprintPlacementSnapshot {
   /** The footprint's own wish to stay out of the pick-and-place file / the BOM. */
   excludeFromPosition?: boolean;
   excludeFromBom?: boolean;
+  /** Chosen for this part instead of the component's default, so a new default does not replace it. */
+  overridesDefault?: true;
 }
 
 export interface LibraryComponentPlacementDetail {
@@ -366,6 +388,12 @@ export interface LibraryUpdateComponentInput {
   name?: string;
   description?: string;
   tags?: string[];
+  /** Sourcing data; an empty text or null clears the field. */
+  manufacturer?: string | null;
+  manufacturerPartNumber?: string | null;
+  lcscPartNumber?: string | null;
+  supplier?: string | null;
+  datasheetUrl?: string | null;
   /**
    * Make an existing footprint the component's default. Must exist; every
    * symbol pin number needs a pad of equal number (the shared placeholder
@@ -381,7 +409,7 @@ export interface LibraryAuthoredFootprintSource {
     name: string;
     mountType: string;
     packageCode: { imperial: string | null; metric: string | null };
-    tags?: string[];
+    tags?: readonly string[];
   };
 }
 
@@ -396,11 +424,104 @@ export interface LibraryAddComponentFootprintInput {
   variantLabel?: string;
 }
 
-/** Lightweight default-footprint reference used for staleness checks. */
-export interface LibraryDefaultFootprintRef {
+export type LibrarySymbolSide = "left" | "right" | "top" | "bottom";
+
+export interface LibraryComponentPinInput {
+  number: string;
+  name: string;
+  electricalType: string;
+  /** Side of the symbol; chosen by the electrical type when absent. */
+  side?: LibrarySymbolSide;
+  /** Pins of one group stand together, with a gap to the next one. */
+  group?: string;
+}
+
+export type LibraryFootprintInput =
+  /** Id or exact name of a footprint in the library, which is then shared. */
+  | { kind: "existing"; footprint: string }
+  | { kind: "ipc7351b"; family: string; size: string; density: "most" | "nominal" | "least" }
+  | {
+      kind: "pads";
+      name: string;
+      /** Seen from the top, y up. A drill makes a plated through hole. */
+      pads: Array<{
+        number: string;
+        shape: "rect" | "roundrect" | "oval" | "circle";
+        centerMm: { x: number; y: number };
+        widthMm: number;
+        heightMm: number;
+        rotationDeg?: number;
+        drillDiameterMm?: number;
+        /** A plated slot instead of a round hole; turns with the pad. */
+        drillSlotMm?: { widthMm: number; heightMm: number };
+      }>;
+      /** Non-plated holes, e.g. for locating pegs. Different sizes in x and y make a slot. */
+      holes?: Array<{ centerMm: { x: number; y: number }; widthMm: number; heightMm: number; rotationDeg?: number }>;
+      /** Body of the part, centred on the origin; gives the outlines and the courtyard. */
+      bodyMm?: { width: number; height: number };
+      /** Lines to print instead of the outline of the part; an empty list prints none. */
+      silkscreen?: Array<Array<{ x: number; y: number }>>;
+    };
+
+export interface LibraryCreateComponentInput {
+  /** Id for the new component, so that a caller can recognise its own retry. */
+  id: string;
+  name: string;
+  description: string;
+  /** Letters its reference designators start with, e.g. "U". */
+  referencePrefix: string;
+  manufacturer?: string;
+  manufacturerPartNumber?: string;
+  datasheetUrl?: string;
+  tags?: string[];
+  pins: LibraryComponentPinInput[];
+  footprint: LibraryFootprintInput;
+}
+
+export interface LibraryCreatedComponent {
+  componentId: string;
+  symbol: SymbolRenderModel;
+  footprint: LibraryCheckedFootprint;
+}
+
+export interface LibraryEditComponentInput
+  extends Omit<LibraryUpdateComponentInput, "defaultFootprintId"> {
+  /** Joins the footprints of the component; the default stays unless `defaultFootprint` names it. */
+  addFootprint?: LibraryFootprintInput;
+  /** Name or id of a footprint of the component, the added one included. */
+  defaultFootprint?: string;
+}
+
+export interface LibraryEditedComponent {
+  component: LibraryComponent;
+  addedFootprint: LibraryCheckedFootprint | null;
+}
+
+export interface LibraryFootprintSearch {
+  /** Words and numbers of the name; without it, every footprint matches. */
+  query?: string;
+  padCount?: number;
+  limit: number;
+}
+
+export interface LibraryFootprintMatch {
+  id: string;
+  name: string;
+  preview: FootprintRenderModel | null;
+  /** Why no other component may use it; null when it may. */
+  unusable: string | null;
+}
+
+export interface LibraryCheckedFootprint {
+  name: string;
+  preview: FootprintRenderModel;
+}
+
+/** Lightweight footprint reference used for staleness checks. */
+export interface LibraryFootprintRef {
   footprintId: string;
   sourceHash: string | null;
   frameClass?: LibraryFootprintFrameClass;
-  /** `provenance.derivationHash` of the default footprint row, when post-processed. */
+  /** `provenance.derivationHash` of the footprint row, when post-processed. */
   derivationHash: string | null;
 }

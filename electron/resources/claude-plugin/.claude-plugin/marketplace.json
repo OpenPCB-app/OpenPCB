@@ -1,6 +1,6 @@
 {
   "name": "openpcb-desktop",
-  "description": "Skills for Claude Code that come with the OpenPCB desktop app.",
+  "description": "Skills for coding agents that come with the OpenPCB desktop app.",
   "owner": { "name": "OpenPCB" },
   "plugins": [
     {

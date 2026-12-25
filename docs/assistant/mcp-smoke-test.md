@@ -1,17 +1,13 @@
-# MCP smoke test with real Claude Code
+# MCP smoke test with a real agent
 
-A person runs this once before OpenPCB gets agent tools for the PCB. It needs
-Claude Code with a signed-in account, and about 20 minutes. Automated tests
-cover the parts below; what they cannot cover is how the real model behaves.
-
-Use the branch that holds all MCP slices together: `claude/mcp-smoke-test`.
-It is for this test only and is not meant to be merged.
+A person runs this before the `mcp.server` flag is released, and after larger
+changes of the agent tools. It needs Claude Code or Codex with a signed-in
+account, and about 40 minutes. Automated tests cover the parts below; what they
+cannot cover is how the real model behaves.
 
 ## 1. Set up
 
 ```sh
-git fetch origin claude/mcp-smoke-test
-git switch claude/mcp-smoke-test
 npm ci
 npm run dev:electron
 ```
@@ -24,6 +20,14 @@ In a second terminal, in the repository:
 ```sh
 bun scripts/mcp-smoke-preflight.ts --write
 claude mcp add --scope user openpcb -- node "$PWD/electron/dist/mcp/shim.js"
+```
+
+For Codex, and to add the skills:
+
+```sh
+codex mcp add openpcb -- node "$PWD/electron/dist/mcp/shim.js"
+codex plugin marketplace add "$PWD/electron/resources/claude-plugin"
+codex plugin add openpcb@openpcb-desktop
 ```
 
 The preflight does what Claude Code does, without a model. If it fails, fix that
@@ -54,6 +58,19 @@ the third column happens.
 | 12 | Switch off **Allow writes from MCP clients**. Say "Add a resistor." | Nothing changes in the design. Claude says that it cannot write. |
 | 13 | Switch off **Enable MCP server**. Ask for the list of designs. | Claude says that the server is off, and how to switch it on. |
 
+Now the board. Switch both settings on again, and keep the board editor in view.
+
+| # | Do or say | Expected |
+| --- | --- | --- |
+| 14 | "Create a design called Board and build a 555 LED blinker for 5 V with a two-pin supply connector." | Nets are connected, not only parts placed. The electrical check has no errors. |
+| 15 | "Lay out the board, 40 by 25 mm, two layers, ground on the bottom." | Parts, ground zone and tracks appear while you watch. Claude looks at pictures of the board, runs the design rule check, and says what it did not check. |
+| 16 | Open the board. Compare it with what Claude said. | No open connections. The number of findings is the number Claude gave. |
+| 17 | "Move the connector to the right edge and repair the routing." | Only the tracks that need it change. The board is complete again. |
+| 18 | "Make the supply tracks 0.8 mm wide, also for tracks I draw later." | The tracks and the net class change. |
+| 19 | "Delete the ground zone." | It waits for your approval. Reject it: the zone stays. |
+| 20 | "Save the manufacturing files." | Claude names the folder. The files open in a Gerber viewer and show the same board. |
+| 21 | Press Undo in OpenPCB several times. | Each press takes back one of Claude's edits as a whole. |
+
 Then try one task of your own, for example a small circuit you know well. Note
 where Claude chose a wrong tool, repeated a call, or said something that was not
 true about the design. Those notes decide what the next tools look like.
@@ -64,13 +81,16 @@ Give the result per row: pass, fail, or not run. For a failure, add what Claude
 said and what OpenPCB showed. Also give the output of `claude --version`, your
 operating system, and the commit you tested.
 
-Rows 5, 7, 8, 9 and 11 are the ones that protect a user's design. If one of
-them fails, the PCB tools must wait.
+Rows 5, 7, 8, 9, 11, 19 and 21 are the ones that protect a user's design. If
+one of them fails, the `mcp.server` flag must stay off in release builds.
 
 ## 4. Clean up
 
 ```sh
 claude mcp remove --scope user openpcb
+codex mcp remove openpcb
+codex plugin remove openpcb@openpcb-desktop
+codex plugin marketplace remove openpcb-desktop
 ```
 
 ## Known limits

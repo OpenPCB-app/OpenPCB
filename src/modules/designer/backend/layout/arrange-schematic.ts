@@ -11,10 +11,6 @@
  * by touching (a pin on a wire, a flag on a pin) get a wire once they are pulled
  * apart, labels follow the wire or pin they name, and the nets are compared at
  * the end: any difference throws, which rolls the whole command back.
- *
- * Power-net classification is duplicated here (small regexes) rather than
- * imported from the assistant module — the designer backend must not depend on
- * assistant internals.
  */
 import { eq } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
@@ -36,6 +32,8 @@ import {
   followLabels,
   labelAttachments,
 } from "../../../../shared/schematic-routing/label-anchors";
+import { overlappingItems, portBoxNm } from "../../../../shared/schematic-routing/port-extent";
+import { findPortPlace, LONGEST_LEAD_NM, portSymbolFor, type PortSymbol } from "../../../../shared/schematic-routing/port-place";
 import { SCHEMATIC_GRID_NM, snapPointNm } from "../../../../shared/domain/editor-grid";
 import { CircuitChangeRefusal, netPartitionChanged } from "../net-merge-guard";
 import { autoRouteWirePointsDetailed } from "../routing/wire-obstacles";
@@ -46,7 +44,7 @@ import {
   schematicPrimitives,
   schematicWires,
 } from "../schema";
-import { partBodyExtentNm } from "./body-extent";
+import { partBodyExtentNm, type BodyExtentNm } from "./body-extent";
 import {
   autoplaceSchematic,
   classifyPartForLayout,
@@ -58,15 +56,6 @@ import {
 type DbClient = BetterSQLite3Database<Record<string, unknown>>;
 type Point = { x: number; y: number };
 
-const GROUND_RE = /^(gnd|ground)$/i;
-const POWER_NAME_RE = /^(vcc|vdd|vbat|vbus|vin|vout|agnd|dgnd|vss|vee)$/i;
-const POWER_VOLTAGE_RE = /^[+-]?\d+(?:\.\d+)?v\d*$/i; // +5V, 3V3, 1V8…
-
-function isPowerNetName(name: string): boolean {
-  const n = name.trim();
-  return GROUND_RE.test(n) || POWER_NAME_RE.test(n) || POWER_VOLTAGE_RE.test(n);
-}
-
 /** Owning part id of a real pin (`<partId>:<idx>`); null for primitive/junction pins. */
 function pinOwnerPartId(pinId: string): string | null {
   if (pinId.startsWith("primitive:") || pinId.startsWith("junction:"))
@@ -75,15 +64,42 @@ function pinOwnerPartId(pinId: string): string | null {
   return idx > 0 ? pinId.slice(0, idx) : null;
 }
 
+type Port = DesignerSchematicProjection["primitives"][number];
+
+/** The ports that will move with each part (see `planPrimitiveMoves`). */
+function portsByPart(projection: DesignerSchematicProjection): Map<string, Port[]> {
+  const pinAt = pinPositions(projection);
+  const ports = new Map<string, Port[]>();
+  for (const [port, pinId] of portHomes(projection, pinAt)) {
+    const owner = pinOwnerPartId(pinId);
+    if (owner) ports.set(owner, [...(ports.get(owner) ?? []), port]);
+  }
+  return ports;
+}
+
+/** Room for a part and the ports at its pins, names included, so that neighbours do not cover them. */
+function extentWithPorts(
+  part: DesignerSchematicProjection["parts"][number],
+  ports: readonly Port[],
+): BodyExtentNm {
+  const extent = partBodyExtentNm(part);
+  for (const box of ports.map(portBoxNm)) {
+    extent.halfW = Math.max(extent.halfW, part.positionNm.x - box.minX, box.maxX - part.positionNm.x);
+    extent.halfH = Math.max(extent.halfH, part.positionNm.y - box.minY, box.maxY - part.positionNm.y);
+  }
+  return extent;
+}
+
 export function buildAutoplaceInput(
   projection: DesignerSchematicProjection,
   originNm?: Point,
 ): AutoplaceInput {
+  const portsOf = portsByPart(projection);
   const parts: AutoplacePart[] = projection.parts.map((p) => ({
     partId: p.id,
     reference: p.reference,
     role: classifyPartForLayout(p.reference, p.pins.length),
-    extent: partBodyExtentNm(p),
+    extent: extentWithPorts(p, portsOf.get(p.id) ?? []),
     pinCount: p.pins.length,
   }));
   const nets: AutoplaceNet[] = projection.nets.map((net) => {
@@ -99,7 +115,7 @@ export function buildAutoplaceInput(
     return {
       netId: net.id,
       name: net.name,
-      isPower: isPowerNetName(net.name),
+      isPower: portSymbolFor(net.name).kind !== "net_portal",
       partIds,
     };
   });
@@ -138,17 +154,15 @@ export function applyAutoArrange(params: {
   timestamp: string;
   originNm?: Point;
 }): number {
-  const { tx, designId, projection, timestamp, originNm } = params;
+  const { tx, designId, timestamp, originNm } = params;
+  const projection = withoutStrayPorts(params.projection);
   const { positions } = autoplaceSchematic(
     buildAutoplaceInput(projection, originNm),
   );
 
   // Pin world positions before the move — used to slide attached flags by the
   // same delta as their pin (so per-pin GND/power flags follow their part).
-  const oldPinWorld = new Map<string, Point>();
-  for (const part of projection.parts)
-    for (const pin of part.pins)
-      oldPinWorld.set(pin.id, { ...pin.worldPositionNm });
+  const oldPinWorld = pinPositions(projection);
   const newPinWorld = new Map<string, Point>();
 
   let moved = 0;
@@ -186,20 +200,24 @@ export function applyAutoArrange(params: {
   }
 
   const primitiveMoves = planPrimitiveMoves(projection, oldPinWorld, newPinWorld);
-  for (const [primitiveId, point] of primitiveMoves) {
+  for (const [index, port] of projection.primitives.entries()) {
+    const point = primitiveMoves.get(port.id) ?? port.positionNm;
+    const before = params.projection.primitives[index]!;
+    if (point.x === before.positionNm.x && point.y === before.positionNm.y) continue;
     tx.update(schematicPrimitives)
       .set({
         positionXNm: point.x,
         positionYNm: point.y,
+        rotationDeg: port.rotationDeg,
         updatedAt: timestamp,
       })
-      .where(eq(schematicPrimitives.id, primitiveId))
+      .where(eq(schematicPrimitives.id, port.id))
       .run();
   }
 
   const post = loadSchematicProjection(tx, designId);
   if (!post) return moved;
-  const attachments = labelAttachments(projection);
+  const attachments = labelAttachments(params.projection);
   const following = new Set(attachments.map(({ labelId }) => labelId));
   // Wires still lie where they were, so nets derived now would be fiction: the
   // circuit is the one from before the move. Labels that will follow their wire
@@ -354,6 +372,91 @@ function brokenContacts(
   return pairs;
 }
 
+function pinPositions(projection: DesignerSchematicProjection): Map<string, Point> {
+  return new Map(
+    projection.parts.flatMap((part) =>
+      part.pins.map((pin) => [pin.id, { ...pin.worldPositionNm }] as const),
+    ),
+  );
+}
+
+function wiredTo(projection: DesignerSchematicProjection): Map<string, string[]> {
+  const neighbours = new Map<string, string[]>();
+  for (const { sourcePinId, targetPinId } of projection.wires) {
+    neighbours.set(sourcePinId, [
+      ...(neighbours.get(sourcePinId) ?? []),
+      targetPinId,
+    ]);
+    neighbours.set(targetPinId, [
+      ...(neighbours.get(targetPinId) ?? []),
+      sourcePinId,
+    ]);
+  }
+  return neighbours;
+}
+
+/** The part pin each port belongs to: the one it is wired to, maybe over a junction, else the one it sits on. */
+function portHomes(
+  projection: DesignerSchematicProjection,
+  pinAt: ReadonlyMap<string, Point>,
+): Array<[Port, string]> {
+  const neighbours = wiredTo(projection);
+  const junctions = new Set(
+    projection.primitives.filter((item) => item.kind === "junction").map((item) => primitivePinIdOf(item.id)),
+  );
+  const wiredPin = (start: string): string | undefined => {
+    const seen = new Set([start]);
+    for (const id of seen) {
+      if (pinAt.has(id)) return id;
+      if (id === start || junctions.has(id)) for (const next of neighbours.get(id) ?? []) seen.add(next);
+    }
+    return undefined;
+  };
+  return projection.primitives.flatMap((port): Array<[Port, string]> => {
+    if (port.kind === "junction") return [];
+    const pinId =
+      wiredPin(primitivePinIdOf(port.id)) ??
+      [...pinAt].find(
+        ([, at]) => at.x === port.positionNm.x && at.y === port.positionNm.y,
+      )?.[0];
+    return pinId ? [[port, pinId]] : [];
+  });
+}
+
+/**
+ * The drawing with every stray port back beside its pin. A port keeps its place
+ * while it is clear and within reach of the pin; one that was left behind, or dragged off,
+ * would pull a wire across the sheet and make its part take up all that room.
+ */
+function withoutStrayPorts(projection: DesignerSchematicProjection): DesignerSchematicProjection {
+  const pinAt = pinPositions(projection);
+  const homes = portHomes(projection, pinAt);
+  const covered = new Set(overlappingItems(projection).flat());
+  const strays = homes.filter(([port, pinId]) => {
+    const pin = pinAt.get(pinId)!;
+    return covered.has(port.id) || Math.abs(port.positionNm.x - pin.x) + Math.abs(port.positionNm.y - pin.y) > LONGEST_LEAD_NM;
+  });
+  if (strays.length === 0) return projection;
+  const strayIds = new Set(strays.map(([port]) => port.id));
+  const placed = new Map<string, Port>();
+  for (const [port, pinId] of strays) {
+    const owner = pinOwnerPartId(pinId);
+    // Only what moves with the part can be in the way: all else gets a new place.
+    const beside = homes.filter(([item, home]) => pinOwnerPartId(home) === owner && !strayIds.has(item.id)).map(([item]) => item);
+    const scene: DesignerSchematicProjection = {
+      ...projection,
+      parts: projection.parts.filter((part) => part.id === owner),
+      primitives: [...beside, ...[...placed.values()].filter((item) => homes.some(([other, home]) => other.id === item.id && pinOwnerPartId(home) === owner))],
+      wires: [],
+      labels: [],
+    };
+    const own = new Set(projection.nets.filter((net) => net.pinIds.includes(pinId)).map((net) => net.id));
+    const place = findPortPlace(scene, pinId, port as PortSymbol, own);
+    if (place) placed.set(port.id, { ...port, positionNm: place.at, rotationDeg: place.rotationDeg });
+  }
+  return { ...projection, primitives: projection.primitives.map((port) => placed.get(port.id) ?? port) };
+}
+
 /**
  * Where ports, flags and junction nodes go. A flag wired to a pin, or sitting on
  * one, keeps its offset from that pin. A junction node has no home of its own:
@@ -366,27 +469,8 @@ function planPrimitiveMoves(
 ): Map<string, Point> {
   const moves = new Map<string, Point>();
   const pinAt = (id: string) => newPinWorld.get(id) ?? oldPinWorld.get(id);
-  const neighbours = new Map<string, string[]>();
-  for (const { sourcePinId, targetPinId } of projection.wires) {
-    neighbours.set(sourcePinId, [
-      ...(neighbours.get(sourcePinId) ?? []),
-      targetPinId,
-    ]);
-    neighbours.set(targetPinId, [
-      ...(neighbours.get(targetPinId) ?? []),
-      sourcePinId,
-    ]);
-  }
-  for (const prim of projection.primitives) {
-    if (prim.kind === "junction") continue;
-    const pinId =
-      neighbours
-        .get(primitivePinIdOf(prim.id))
-        ?.find((id) => oldPinWorld.has(id)) ??
-      [...oldPinWorld].find(
-        ([, at]) => at.x === prim.positionNm.x && at.y === prim.positionNm.y,
-      )?.[0];
-    if (!pinId) continue;
+  const neighbours = wiredTo(projection);
+  for (const [prim, pinId] of portHomes(projection, oldPinWorld)) {
     const from = oldPinWorld.get(pinId);
     const to = newPinWorld.get(pinId);
     if (!from || !to || (from.x === to.x && from.y === to.y)) continue;

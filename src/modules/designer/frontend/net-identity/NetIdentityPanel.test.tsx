@@ -134,7 +134,8 @@ describe("net identity panel", () => {
     expect(button("Drop all inert assignments").disabled).toBe(true);
     expect(host.textContent).toContain("Choose at most 500 bindings per repair");
     await click("Accept all suggestions"); expect(props.dispatchCommand).not.toHaveBeenCalled();
-  });
+    // 501 rows with a list each take about 3 s in jsdom.
+  }, 30_000);
   it.each([null, pcb("other"), pcb("a", 6)])("requires a matching projection before enabling repair (%j)", async (projection) => {
     props = { ...props, projection }; await render();
     expect(button("Accept all suggestions").disabled).toBe(true);

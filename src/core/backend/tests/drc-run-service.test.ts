@@ -493,9 +493,11 @@ describe("DrcRunService — persistence boundaries", () => {
       const after = (await (
         await server.fetch(new Request(url(design.id)))
       ).json()) as { data: { report: DrcReport | null } };
-      expect(JSON.stringify(after.data.report)).toBe(
-        JSON.stringify(stored.data.report),
-      );
+      expect(after.data.report).toEqual({
+        ...stored.data.report!,
+        // The board moved on since that run.
+        staleReason: "revision",
+      });
       expect(service.get(second.runId)!.status).toBe("cancelled");
     } finally {
       setDrcWorkerFactoryForTesting(null);

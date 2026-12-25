@@ -96,4 +96,4 @@ export type NetPath =
       readonly branchLengthMm: number;
       readonly segments: readonly PathSegment[];
     }
-  | { readonly kind: "undefined"; readonly reason: NetPathUndefinedReason };
+  | { readonly kind: "undefined"; readonly reason: NetPathUndefinedReason; readonly locationMm?: PcbPointMm };

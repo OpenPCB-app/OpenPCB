@@ -1,6 +1,7 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import type {
+  DesignerPcbSetBoardSettingsCommand,
   DrcRuleClass,
   PcbBoardOutline,
   PcbBoardSettings,
@@ -22,6 +23,7 @@ import type {
   PcbOverlayText,
   PcbOutlineSegment,
   PcbPlacedPart,
+  PcbReferenceText,
   PcbPointMm,
   PcbTrace,
   PcbTraceSegmentMode,
@@ -1040,6 +1042,9 @@ function parseCutouts(value: unknown): PcbBoardSettings["cutouts"] {
   return cutouts;
 }
 
+/** What every board that does not state its mask expansion was made with; only new boards take the default. */
+const UNSTATED_MASK_EXPANSION_MM = 0.075;
+
 function parseBoardSettings(value: unknown): PcbBoardSettings | null {
   const record = asRecord(value);
   const updatedAt = asString(record?.updatedAt);
@@ -1050,6 +1055,7 @@ function parseBoardSettings(value: unknown): PcbBoardSettings | null {
     return null;
   }
 
+  const layerCount = parseLayerCount(record.layerCount);
   const defaults = createDefaultPcbBoardSettings(updatedAt);
   // Trace presets: parse if present, fallback to defaults so older saved
   // boards (pre-tracePresets) keep working without migration.
@@ -1084,9 +1090,14 @@ function parseBoardSettings(value: unknown): PcbBoardSettings | null {
     ...defaults,
     outline: outlineParsed,
     ...(cutouts !== undefined ? { cutouts } : {}),
-    activeLayer,
+    // The active layer is view state and survives an undo that takes its layer away.
+    activeLayer:
+      isStackupCopperLayer(activeLayer) &&
+      !copperLayersForCount(layerCount).includes(activeLayer)
+        ? "F.Cu"
+        : activeLayer,
     visibleLayers: parseVisibleLayers(record.visibleLayers),
-    designRules: parseDesignRules(record.designRules, defaults.designRules, "read"),
+    designRules: parseDesignRules(record.designRules ?? {}, defaults.designRules, "read"),
     netClasses,
     ...(Object.keys(perNetClassAssignments).length > 0
       ? { perNetClassAssignments }
@@ -1103,10 +1114,10 @@ function parseBoardSettings(value: unknown): PcbBoardSettings | null {
     tracePresets:
       tracePresets.length > 0 ? tracePresets : defaults.tracePresets,
     fabricator: parseFabricator(record.fabricator) ?? defaults.fabricator,
-    layerCount: parseLayerCount(record.layerCount),
+    layerCount,
     displayMode: parseDisplayMode(record.displayMode),
     solderMaskExpansionMm:
-      asNumber(record.solderMaskExpansionMm) ?? defaults.solderMaskExpansionMm,
+      asNumber(record.solderMaskExpansionMm) ?? UNSTATED_MASK_EXPANSION_MM,
     solderPasteExpansionMm:
       asNumber(record.solderPasteExpansionMm) ??
       defaults.solderPasteExpansionMm,
@@ -1544,13 +1555,11 @@ export function readPcbBoardSettingsForMigration(
   };
 }
 
-export function updatePcbBoardSize(params: {
+/** Persist a `pcb_set_board_settings` command the executor has already judged. */
+export function updatePcbBoardSettings(params: {
   db: DbClient;
   designId: string;
-  widthMm: number;
-  heightMm: number;
-  /** Optional new center. When omitted, the existing center is preserved. */
-  centerMm?: { x: number; y: number };
+  patch: Omit<DesignerPcbSetBoardSettingsCommand, "type">;
   timestamp: string;
 }): PcbBoardSettings {
   const { settings, storedRaw } = loadBoardSettingsRow(
@@ -1558,14 +1567,32 @@ export function updatePcbBoardSize(params: {
     params.designId,
     params.timestamp,
   );
+  const { patch } = params;
+  const layerCount = patch.layerCount ?? settings.layerCount;
+  const oldLayers = copperLayersForCount(settings.layerCount);
+  const newLayers = copperLayersForCount(layerCount).filter(
+    (layer) => !oldLayers.includes(layer),
+  );
   const next: PcbBoardSettings = {
     ...settings,
     outline: {
       ...settings.outline,
-      widthMm: params.widthMm,
-      heightMm: params.heightMm,
-      ...(params.centerMm ? { centerMm: params.centerMm } : {}),
+      widthMm: patch.widthMm ?? settings.outline.widthMm,
+      heightMm: patch.heightMm ?? settings.outline.heightMm,
+      centerMm: patch.centerMm ?? settings.outline.centerMm,
     },
+    layerCount,
+    // A new layer starts visible: copper routed on a hidden layer looks missing.
+    visibleLayers: [
+      ...settings.visibleLayers,
+      ...newLayers.filter((layer) => !settings.visibleLayers.includes(layer)),
+    ],
+    fabricator: patch.fabricator ?? settings.fabricator,
+    solderMaskExpansionMm:
+      patch.solderMaskExpansionMm ?? settings.solderMaskExpansionMm,
+    solderPasteExpansionMm:
+      patch.solderPasteExpansionMm ?? settings.solderPasteExpansionMm,
+    tracePresets: patch.tracePresets ?? settings.tracePresets,
     updatedAt: params.timestamp,
   };
 
@@ -1923,6 +1950,25 @@ function parsePlacement(value: unknown): PcbPlacedPart | null {
     mirrored,
     layer,
     footprint: footprint as PcbPlacedPart["footprint"],
+    ...parseReferenceText(record.referenceText),
+  };
+}
+
+function parseReferenceText(value: unknown): Pick<PcbPlacedPart, "referenceText"> {
+  const record = asRecord(value);
+  const at = asRecord(record?.atMm);
+  const x = asNumber(at?.x);
+  const y = asNumber(at?.y);
+  const rotationDeg = asNumber(record?.rotationDeg);
+  if (!record || x === null || y === null || rotationDeg === null) return {};
+  const heightMm = asNumber(record.heightMm);
+  return {
+    referenceText: {
+      atMm: { x, y },
+      rotationDeg,
+      ...(heightMm !== null && heightMm > 0 ? { heightMm } : {}),
+      ...(record.hidden === true ? { hidden: true } : {}),
+    },
   };
 }
 
@@ -2182,6 +2228,36 @@ export function flipPcbPlacement(params: {
   return next;
 }
 
+export function setPcbReferenceText(params: {
+  db: DbClient;
+  designId: string;
+  placementId: string;
+  text: PcbReferenceText | null;
+  timestamp: string;
+}): PcbPlacedPart | null {
+  const placement = loadPcbPlacementById(
+    params.db,
+    params.designId,
+    params.placementId,
+  );
+  if (!placement) return null;
+  const { referenceText: _previous, ...rest } = placement;
+  const next: PcbPlacedPart = params.text
+    ? {
+        ...rest,
+        referenceText: {
+          ...params.text,
+          atMm: {
+            x: snapCoordinateMm(params.text.atMm.x, 0),
+            y: snapCoordinateMm(params.text.atMm.y, 0),
+          },
+        },
+      }
+    : rest;
+  upsertPcbPlacement(params.db, params.designId, next, params.timestamp);
+  return next;
+}
+
 function toBbox(b: OutlineBboxMm): {
   minX: number;
   maxX: number;
@@ -2197,8 +2273,23 @@ function toBbox(b: OutlineBboxMm): {
 }
 
 /**
+ * Farther from the origin than this no board reaches: the Gerber files keep four
+ * digits before the point (`export/units.ts`). A number beyond it is a mistake
+ * of units, such as nanometres in a millimetre field.
+ */
+export const MAX_PLACEMENT_REACH_MM = 10_000;
+
+export function isPlaceable({ x, y }: PcbPointMm): boolean {
+  return [x, y].every(
+    (value) =>
+      Number.isFinite(value) && Math.abs(value) <= MAX_PLACEMENT_REACH_MM,
+  );
+}
+
+/**
  * Bring the stored placements in line with the schematic's parts and return the
- * ones the board shows, one per part.
+ * ones the board shows, one per part. `restaged` tells of the parts that stood
+ * where nobody could find them and were put beside the board.
  *
  * The placement of a deleted part is NOT removed: the schematic and the board
  * keep separate undo stacks, so undoing the deletion restores only the part,
@@ -2220,7 +2311,7 @@ export function syncPcbPlacementsFromSchematic(params: {
   /** Layer assigned to newly-created placements; B.Cu also flips mirror. Defaults to F.Cu. */
   defaultLayer?: PcbLayerId;
   timestamp: string;
-}): PcbPlacedPart[] {
+}): { placements: PcbPlacedPart[]; restaged: string[] } {
   const {
     db,
     designId,
@@ -2241,27 +2332,14 @@ export function syncPcbPlacementsFromSchematic(params: {
     }
   }
 
-  // Self-heal placements with absurd positions. A previous sync bug stored
-  // nanometer values into the mm field, putting parts ~86,000 km off-board.
-  // Detect any position outside a generous board envelope and reset to the
-  // deterministic offset so the user can see and move the part again.
-  // Threshold: 10,000 mm — bigger than any realistic PCB, much smaller than
-  // the bug's nm-as-mm magnitude.
-  const POSITION_SANITY_MM = 10_000;
-  const isAbsurd = (p: PcbPlacedPart): boolean =>
-    !Number.isFinite(p.positionMm.x) ||
-    !Number.isFinite(p.positionMm.y) ||
-    Math.abs(p.positionMm.x) > POSITION_SANITY_MM ||
-    Math.abs(p.positionMm.y) > POSITION_SANITY_MM;
-
-  // Stage every part lacking a usable position (new or absurd) in one pass,
+  // Stage every part lacking a usable position (new, or out of reach) in one pass,
   // in input order, against all kept placements — existing ones never move.
   const kept = existing.filter(
-    (p) => schematicPartIds.has(p.partId) && !isAbsurd(p),
+    (p) => schematicPartIds.has(p.partId) && isPlaceable(p.positionMm),
   );
   const needStaging = schematicParts.filter((part) => {
     const e = existingByPartId.get(part.id);
-    return !e || isAbsurd(e);
+    return !e || !isPlaceable(e.positionMm);
   });
   const staged = stageNewPlacements(
     needStaging.map((part) => ({
@@ -2281,9 +2359,10 @@ export function syncPcbPlacementsFromSchematic(params: {
 
   // Create or repair placements for each schematic part.
   const result: PcbPlacedPart[] = [];
+  const restaged: string[] = [];
   for (const part of schematicParts) {
     const existingPlacement = existingByPartId.get(part.id);
-    if (existingPlacement && !isAbsurd(existingPlacement)) {
+    if (existingPlacement && isPlaceable(existingPlacement.positionMm)) {
       // The placement's reference and component are DERIVED from its schematic
       // part (same partId): a refdes rename must reach the silkscreen, PnP and
       // BOM, and an undo of that rename (a schematic-only patch) must too.
@@ -2293,8 +2372,14 @@ export function syncPcbPlacementsFromSchematic(params: {
         JSON.stringify(existingPlacement.footprint) !==
           JSON.stringify(part.footprint);
       if (derivedChanged) {
+        // A moved name belongs to the footprint it was moved on.
+        const { referenceText, ...kept } = existingPlacement;
         const refreshed: PcbPlacedPart = {
-          ...existingPlacement,
+          ...kept,
+          ...(referenceText &&
+          existingPlacement.footprint.footprintId === part.footprint.footprintId
+            ? { referenceText }
+            : {}),
           componentId: part.componentId,
           reference: part.reference,
           footprint: part.footprint,
@@ -2324,6 +2409,9 @@ export function syncPcbPlacementsFromSchematic(params: {
       };
       upsertPcbPlacement(db, designId, repaired, timestamp);
       result.push(repaired);
+      restaged.push(
+        `${part.reference} stood at ${existingPlacement.positionMm.x}, ${existingPlacement.positionMm.y} mm, where no board reaches. It is beside the board now: put it back in its place.`,
+      );
     } else {
       const placement: PcbPlacedPart = {
         id: crypto.randomUUID(),
@@ -2341,7 +2429,7 @@ export function syncPcbPlacementsFromSchematic(params: {
     }
   }
 
-  return result;
+  return { placements: result, restaged };
 }
 
 // ───────────────────────── Traces ─────────────────────────

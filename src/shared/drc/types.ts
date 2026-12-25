@@ -13,7 +13,8 @@ import type { DrcSeverityOverrides } from "./severity";
  * id / waived flag. Checks emit FACTS — code, anchors, measured, required —
  * and never a severity literal (rule-semantics contract §7): the engine picks
  * `override → ruleSeverity → DEFAULT_SEVERITY_BY_CODE`. `ruleSeverity` is set
- * only when a scoped rule set the value the check compared against; for an
+ * when a scoped rule set the value the check compared against, or when only a
+ * default of the check stands behind a `DIFF_PAIR_GAP` (contract 14 §4.2); for an
  * aggregate over several layers or witnesses it is the MOST severe of them, so
  * aggregation never downgrades. Non-waivability is likewise not a draft flag:
  * `NON_OVERRIDABLE` (severity.ts) is the single list, and neither is the rule

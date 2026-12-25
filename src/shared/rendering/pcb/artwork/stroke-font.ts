@@ -733,15 +733,31 @@ function scaleGlyphY(glyph: Glyph, factor: number): Glyph {
   );
 }
 
+const UMLAUTS: Readonly<Record<string, string>> = { ä: "A", ö: "O", ü: "U", Ä: "A", Ö: "O", Ü: "U" };
+const SHARP_S: Glyph = [
+  [[0, 0], [0, 5], [1, 6], [2, 6], [3, 5], [3, 4], [2, 3], [3, 3], [4, 2], [4, 1], [3, 0], [2, 0]],
+];
+
 /** Resolve a character to its stroke glyph (small-caps for un-tabled lowercase). */
 function glyphFor(ch: string): Glyph {
   const direct = GLYPHS[ch];
   if (direct) return direct;
+  if (ch === "ß") return SHARP_S;
+  const base = UMLAUTS[ch];
+  if (base) return [
+    ...scaleGlyphY(GLYPHS[base]!, SMALL_CAPS_SCALE),
+    [[1, 5.85], [1, 6]], [[3, 5.85], [3, 6]],
+  ];
   if (ch >= "a" && ch <= "z") {
     const upper = GLYPHS[ch.toUpperCase()];
     if (upper) return scaleGlyphY(upper, SMALL_CAPS_SCALE);
   }
   return TOFU;
+}
+
+/** False for a character that prints as an empty box. */
+export function hasGlyph(ch: string): boolean {
+  return glyphFor(ch) !== TOFU;
 }
 
 /**

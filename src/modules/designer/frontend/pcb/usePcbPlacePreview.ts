@@ -6,6 +6,7 @@ import type {
   PlaceOperation,
   PlaceOperationPayload,
 } from "../../../../sdks";
+import { turned } from "../lib/part-orientation";
 
 /**
  * Non-destructive auto-place preview state.
@@ -33,12 +34,6 @@ function transformOf(p: PcbPlacedPart): ProposedTransform {
     layer: p.layer,
     mirrored: p.mirrored,
   };
-}
-
-/** Next cardinal rotation, snapping a non-cardinal start to its nearest 90° first. */
-function nextCardinal(deg: number): 0 | 90 | 180 | 270 {
-  const snapped = Math.round(deg / 90) * 90;
-  return ((((snapped + 90) % 360) + 360) % 360) as 0 | 90 | 180 | 270;
 }
 
 /**
@@ -211,7 +206,11 @@ export interface PcbPlacePreview {
     updates: ReadonlyArray<{ placementId: string; positionMm: PcbPointMm }>,
     originalById: Map<string, PcbPlacedPart>,
   ) => void;
-  rotate: (id: string, originalById: Map<string, PcbPlacedPart>) => void;
+  rotate: (
+    id: string,
+    originalById: Map<string, PcbPlacedPart>,
+    byDeg?: 90 | -90,
+  ) => void;
   flip: (id: string, originalById: Map<string, PcbPlacedPart>) => void;
   flipMany: (
     ids: readonly string[],
@@ -291,7 +290,7 @@ export function usePcbPlacePreview(): PcbPlacePreview {
   );
 
   const rotate = useCallback(
-    (id: string, originalById: Map<string, PcbPlacedPart>) => {
+    (id: string, originalById: Map<string, PcbPlacedPart>, byDeg: 90 | -90 = 90) => {
       setState((prev) => {
         if (!prev.active) return prev;
         const cur = currentTransform(prev.transforms, id, originalById);
@@ -299,7 +298,7 @@ export function usePcbPlacePreview(): PcbPlacePreview {
         const transforms = new Map(prev.transforms);
         transforms.set(id, {
           ...cur,
-          rotationDeg: nextCardinal(cur.rotationDeg),
+          rotationDeg: turned(cur.rotationDeg, byDeg),
         });
         return {
           active: true,

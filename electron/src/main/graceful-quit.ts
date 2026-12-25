@@ -18,8 +18,12 @@ export function createGracefulQuitHandler(hooks: QuitHooks): (event: QuitEvent) 
     shutdown ??= Promise.resolve().then(hooks.stop).catch(() => {
       try { hooks.reportFailure(); } catch { /* Logging must not prevent exit. */ }
     }).then(() => {
-      readyToQuit = true;
-      hooks.quit();
+      // Electron can still be unwinding the cancelled will-quit event when
+      // cleanup settles in microtasks. It ignores a nested quit in that turn.
+      setImmediate(() => {
+        readyToQuit = true;
+        hooks.quit();
+      });
     });
   };
 }

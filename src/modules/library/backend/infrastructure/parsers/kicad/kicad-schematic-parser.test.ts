@@ -79,7 +79,7 @@ describe("parseKicadSchematic", () => {
     expect(result.globalLabels[0]?.shape).toBe("input");
   });
 
-  test("flags hierarchical sheets for v1 flatten", () => {
+  test("reads a hierarchical sheet with its pins", () => {
     const sch = `${MINIMAL_HEADER}
       (sheet (at 0 0 0) (size 50 30) (uuid "s1")
         (property "Sheetname" "Power")
@@ -94,9 +94,6 @@ describe("parseKicadSchematic", () => {
       sheetFile: "power.kicad_sch",
     });
     expect(result.hierarchicalSheets[0]?.pins[0]?.name).toBe("VIN");
-    expect(
-      result.warnings.some((w) => w.code === "hierarchical_sheets_flattened"),
-    ).toBe(true);
   });
 
   test("parses junction + no_connect", () => {
@@ -244,26 +241,31 @@ describe("parseKicadSchematic — H14 S2 instance data", () => {
     ]);
   });
 
-  test("counts bus / bus_entry and reads root sheet_instances + KiCad 6 symbol_instances", () => {
+  test("reads buses, their entries and aliases, and root sheet_instances + KiCad 6 symbol_instances", () => {
     const sch = `${MINIMAL_HEADER}
       (bus (pts (xy 0 0) (xy 10 0)))
       (bus_entry (at 1 0) (size 2.54 2.54))
-      (bus_entry (at 3 0) (size 2.54 2.54))
+      (bus_entry (at 3 0) (size 2.54 -2.54))
+      (bus_alias "USB" (members "DP" "DM"))
       (sheet_instances (path "/" (page "1")) (path "/sheet-a" (page "2")))
       (symbol_instances
         (path "/sym-1" (reference "R1") (unit 1) (value "10k") (footprint "R:R_0603"))
         (path "/sheet-a/sym-2" (reference "U1") (unit 2)))
     )`;
     const result = parseKicadSchematic(sch);
-    expect(result.busCount).toBe(1);
-    expect(result.busEntryCount).toBe(2);
+    expect(result.buses).toEqual([[{ xMm: 0, yMm: 0 }, { xMm: 10, yMm: 0 }]]);
+    expect(result.busEntries).toEqual([
+      [{ xMm: 1, yMm: 0 }, { xMm: 3.54, yMm: 2.54 }],
+      [{ xMm: 3, yMm: 0 }, { xMm: 5.54, yMm: -2.54 }],
+    ]);
+    expect(result.busAliases).toEqual([{ name: "USB", members: ["DP", "DM"] }]);
     expect(result.sheetInstances).toEqual([
       { path: "/", page: "1" },
       { path: "/sheet-a", page: "2" },
     ]);
     expect(result.symbolInstances).toEqual([
-      { project: null, path: "/sym-1", reference: "R1", unit: 1 },
-      { project: null, path: "/sheet-a/sym-2", reference: "U1", unit: 2 },
+      { project: null, path: "/sym-1", reference: "R1", unit: 1, value: "10k", footprint: "R:R_0603" },
+      { project: null, path: "/sheet-a/sym-2", reference: "U1", unit: 2, value: null, footprint: null },
     ]);
   });
 });

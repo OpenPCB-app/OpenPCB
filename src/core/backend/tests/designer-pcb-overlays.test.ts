@@ -2,6 +2,10 @@ import { describe, expect, test } from "bun:test";
 import os from "node:os";
 import path from "node:path";
 import type { DesignerCommandEnvelope, DesignerSDK } from "../../../sdks";
+import type {
+  DesignerPcbAddOverlayShapeCommand,
+  DesignerPcbAddOverlayTextCommand,
+} from "../../../sdks/designer";
 import { MODULE_SDK_TOKENS } from "../../../sdks";
 import { resetSharedSqliteForTesting } from "../db/sqlite-client";
 import { DiagnosticsStore } from "../diagnostics/diagnostics-store";
@@ -217,6 +221,56 @@ describe("designer PCB overlay primitives (F5)", () => {
     expect(proj?.overlayShapes).toHaveLength(1);
     expect(proj?.overlayShapes[0]?.kind).toBe("rect");
     expect(proj?.overlayShapes[0]?.fill).toBe("solid");
+  });
+
+  test("a drawing or text on Edge.Cuts is refused and points to the outline", async () => {
+    isolateTestDb("overlay-edge-cuts");
+    const { moduleRuntime } = await createRuntime();
+    const sdk = moduleRuntime
+      .getSdkRegistry()
+      .resolve<DesignerSDK>(MODULE_SDK_TOKENS.DESIGNER);
+    const design = await sdk.createDesign({ name: "Edge" });
+    const send = async (command: DesignerCommandEnvelope["command"]) =>
+      sdk.dispatchCommand(
+        design.id,
+        envelope(design.id, crypto.randomUUID(), SESSION, null, command),
+      );
+    const text: DesignerPcbAddOverlayTextCommand = {
+      type: "pcb_add_overlay_text",
+      layer: "F.SilkS",
+      positionMm: { x: 0, y: 0 },
+      text: "X",
+      fontSizeMm: 1,
+      rotationDeg: 0,
+    };
+    const shape: DesignerPcbAddOverlayShapeCommand = {
+      type: "pcb_add_overlay_shape",
+      layer: "F.SilkS",
+      kind: "circle",
+      pointsMm: [
+        { x: 0, y: 0 },
+        { x: 2, y: 0 },
+      ],
+      strokeWidthMm: 0.1,
+    };
+    const addedText = await send(text);
+    const addedShape = await send(shape);
+    if (!addedText.ok || !addedShape.ok) throw new Error("setup failed");
+    const layer = "Edge.Cuts" as const;
+    for (const command of [
+      { ...text, layer },
+      { ...shape, layer },
+      { type: "pcb_update_overlay_text", overlayTextId: addedText.createdEntityId!, layer },
+      { type: "pcb_update_overlay_shape", overlayShapeId: addedShape.createdEntityId!, layer },
+    ] as const) {
+      const result = await send(command);
+      expect(result).toMatchObject({ ok: false, code: "INVALID_PCB_OVERLAY" });
+      expect((result as { detail: string }).detail).toContain("add a cutout");
+    }
+    const board = (await sdk.getPcbProjection(design.id))!;
+    expect(
+      [...board.overlayTexts, ...board.overlayShapes].map((item) => item.layer),
+    ).toEqual(["F.SilkS", "F.SilkS"]);
   });
 
   test("rejects shape with single point", async () => {

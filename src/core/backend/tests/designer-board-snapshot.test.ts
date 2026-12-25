@@ -402,9 +402,16 @@ describe("buildBoardSnapshot", () => {
     // input order, ring normalization, quantization) would break every
     // consumer that persists or diffs `islandId` across runs, so this pins the
     // literal value rather than only re-asserting equality-with-itself.
+    const { designRules } = board();
     const { snapshot } = buildBoardSnapshot(
       projection({
-        board: board(),
+        // The clearance around the free hole is part of the pinned ring.
+        board: board({
+          designRules: {
+            ...designRules,
+            clearance: { ...designRules.clearance, copperToHoleMm: 0.5 },
+          },
+        }),
         zones: FILL_ZONES,
         freeHoles: [freeHole()],
         netNames: { net_gnd: "GND" },
@@ -413,11 +420,10 @@ describe("buildBoardSnapshot", () => {
       { serializePours: true },
     );
     const pours = definedPours(snapshot.pours);
-    // Re-pinned once during S5 itself: the Astra run 2 fixes (every extent
-    // inset by one grid step, obstacle winding normalisation) moved the ring
-    // by 0.1 µm and with it the content hash. Any later change of this literal
-    // is a wire-contract change for the cloud autorouter.
-    expect(pours.map((p) => p.islandId)).toEqual(["pour-05b59122ec5b86e9"]);
+    // Wire change (PR 26): no decorative rounding, 2 µm arc tolerance.
+    // The source and hash algorithm are unchanged. See the release notes.
+    expect(pours[0]!.rings.map((ring) => ring.length)).toEqual([20, 69]);
+    expect(pours.map((p) => p.islandId)).toEqual(["pour-8b7127475fd8539b"]);
   });
 
   test("serialized pour rings are quantized and normalized", () => {

@@ -402,3 +402,44 @@ export function insidePrimitives(
   }
   return false;
 }
+
+export interface PadFlash extends GerberPoint {
+  /** `<reference>.<pad number>` of the `.P` object attribute. */
+  pin: string;
+  /** The `.N` object attribute; null when the pad has no net. */
+  net: string | null;
+}
+
+/**
+ * The flashes of a copper layer that are a component pad, with their X2 object
+ * attributes. Independent of apertures, so it reads any CAM tool's file.
+ */
+export function parsePadFlashes(text: string): PadFlash[] {
+  const out: PadFlash[] = [];
+  let pin: string | null = null;
+  let net: string | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const attribute = /^%TO\.([PN]),([^*]*)\*%$/.exec(line);
+    if (attribute?.[1] === "P") {
+      pin = attribute[2]!.split(",").slice(0, 2).join(".");
+    } else if (attribute) {
+      // "N/C" and an empty name both say "no net" (Gerber X2, `.N`).
+      net = ["", "N/C"].includes(attribute[2]!) ? null : attribute[2]!;
+    } else if (/^%TD(\.P)?\*%$/.test(line)) {
+      pin = null;
+      if (line === "%TD*%") net = null;
+    } else if (line === "%TD.N*%") {
+      net = null;
+    }
+    const flash = /^X(-?\d+)Y(-?\d+)D03\*$/.exec(line);
+    if (flash && pin !== null) {
+      out.push({
+        pin,
+        net,
+        xMm: Number(flash[1]) / COORD_SCALE,
+        yMm: Number(flash[2]) / COORD_SCALE,
+      });
+    }
+  }
+  return out;
+}

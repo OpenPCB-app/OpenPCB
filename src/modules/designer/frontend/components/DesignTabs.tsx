@@ -36,13 +36,9 @@ type DropSide = "before" | "after" | null;
 
 const PLACEHOLDER = "Untitled Design";
 
-function tabLabel(
-  designs: DesignerDesignSummary[],
-  designId: string,
-): { name: string; revision: number | null } {
+function tabLabel(designs: DesignerDesignSummary[], designId: string): string {
   const found = designs.find((d) => d.id === designId);
-  if (!found) return { name: "Loading…", revision: null };
-  return { name: found.name || PLACEHOLDER, revision: found.revision };
+  return found ? found.name || PLACEHOLDER : "Loading…";
 }
 
 export function DesignTabs({
@@ -186,7 +182,7 @@ export function DesignTabs({
   const items = useMemo(
     () =>
       openDesignIds.map((designId, index) => {
-        const { name, revision } = tabLabel(designs, designId);
+        const name = tabLabel(designs, designId);
         const isActive = designId === activeDesignId;
         const isEditing = editingId === designId;
         const indicator = indicatorFor(index);
@@ -251,11 +247,6 @@ export function DesignTabs({
                     <span className="flex-1 truncate" title={name}>
                       {name}
                     </span>
-                    {isActive && revision !== null && (
-                      <span className="shrink-0 font-mono text-2xs text-text-disabled">
-                        r{revision}
-                      </span>
-                    )}
                     <button
                       type="button"
                       onClick={(e) => {

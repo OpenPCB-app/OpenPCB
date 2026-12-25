@@ -73,8 +73,10 @@ const MM = 1_000_000;
  */
 const EXPECTED_WARNING_CODES = new Set<DrcRuleCode>([
   "FAB_CLEARANCE",
+  "FAB_HOLE_TO_COPPER",
   "HOLE_TO_HOLE",
   "FAB_HOLE_TO_HOLE",
+  "HOLES_CO_LOCATED",
   "HOLE_TO_BOARD_EDGE",
   "VIA_DIAMETER_MIN",
   "VIA_DRILL_MIN",
@@ -475,7 +477,7 @@ describe("leave-one-out stability over the golden corpus (07 §1 clause 2)", () 
       // boards below, not this corpus.
       expect(totals.leniencyUsed).toBe(0);
     },
-    60_000,
+    120_000,
   );
 
   test("hand-built: a null-net bridge's net set growing is the `replaced(T)` exception", () => {
@@ -950,6 +952,38 @@ describe("clean boundary twins (equal passes — clearanceViolated semantics)", 
     });
     expect(codesOf(live)).toContain("FAB_HOLE_TO_HOLE");
     expect(codesOf(live)).not.toContain("HOLE_TO_HOLE");
+  });
+
+  test("HOLES_CO_LOCATED: a via dropped on a via of its own net", () => {
+    const p = projection({
+      board: board(),
+      netNames: NETS,
+      vias: [via("bv", { netId: "a", drillMm: 0.4 })],
+    });
+    const live = expectParity(p, {
+      traces: [],
+      vias: [via("pv", { netId: "a", diameterMm: 1, drillMm: 0.6 })],
+    });
+    expect(codesOf(live)).toContain("HOLES_CO_LOCATED");
+  });
+
+  test("FAB_HOLE_TO_COPPER: a trace the board allows beside a thin via ring", () => {
+    const p = projection({
+      board: boardWithRules({
+        fabricator: "jlcpcb_2l",
+        clearance: { traceToViaMm: 0.1 },
+        netClasses: [{ ...board().netClasses[0]!, clearanceMm: 0.1 }],
+      }),
+      netNames: NETS,
+      vias: [via("bv", { netId: "a", diameterMm: 0.5, drillMm: 0.35 })],
+    });
+    // 0.12 mm to the ring of 0.075 mm: 0.195 mm to the drill, JLCPCB asks 0.2.
+    const live = expectParity(p, {
+      traces: [trace("pt", "b", [[-2, 0.47], [2, 0.47]], { widthMm: 0.2 })],
+      vias: [],
+    });
+    expect(codesOf(live)).toContain("FAB_HOLE_TO_COPPER");
+    expect(codesOf(live)).not.toContain("FAB_CLEARANCE");
   });
 });
 

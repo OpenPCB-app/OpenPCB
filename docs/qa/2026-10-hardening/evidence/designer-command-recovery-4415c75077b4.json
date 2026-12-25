@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "scope": "Focused Vitest regressions for T-134",
+  "evidenceRecordedAtHead": "4415c75077b4db6071ebb4805c6e583cc93c7aac",
+  "regressionCommit": "4415c75077b4db6071ebb4805c6e583cc93c7aac",
+  "startedAt": "2026-12-25T21:56:45+00:00",
+  "environment": {
+    "platform": "Linux x86_64",
+    "node": "v22.24.0",
+    "npm": "10.9.2",
+    "vitest": "4.1.6"
+  },
+  "sources": {
+    "src/modules/designer/frontend/hooks/useDesignerWorkspace.test.tsx": "aa059a4db96d7a9b922e15ef34944c69943e06b666bd3b50c43fbd9f71606cd9"
+  },
+  "regressions": [
+    {
+      "tid": "T-134",
+      "path": "src/modules/designer/frontend/hooks/useDesignerWorkspace.test.tsx",
+      "name": "serializes rapid PCB edits with the acknowledged revision"
+    }
+  ],
+  "checks": [
+    {
+      "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/designer/frontend/hooks/useDesignerWorkspace.test.tsx",
+      "exitCode": 0,
+      "filesPassed": 1,
+      "testsPassed": 12,
+      "summary": [
+        "Test Files  1 passed (1)",
+        "Tests  12 passed (12)",
+        "Duration  2.13s (transform 932ms, setup 0ms, import 1.47s, tests 70ms, environment 405ms)"
+      ]
+    }
+  ],
+  "limitations": [
+    "These focused checks leave historical root dispositions unchanged. Native, packaged and release qualification are outside this run."
+  ]
+}

@@ -9,12 +9,13 @@
  *   - wires (point chain)
  *   - junctions
  *   - labels + global labels
- *   - power symbols (refdes prefix #PWR / lib_id `power:*`)
+ *   - power symbols (refdes prefix `#` / lib_id `power:*`)
  *   - hierarchical sheet references (uuid, Sheetfile, pins, instances)
  *   - no_connect markers, netclass_flag directive labels
  *   - root sheet_instances / KiCad 6 symbol_instances
+ *   - buses, bus entries and bus aliases
  *
- * Unsupported / ignored: bus, bus_entry (counted only), polyline graphics, text boxes,
+ * Unsupported / ignored: texts, drawings and images (counted only),
  * symbol body re-definitions (lib_symbols is preserved raw for the
  * library-ingestion step but not parsed here).
  *
@@ -51,8 +52,7 @@ export interface ParsedKicadSchematic {
   /**
    * `(hierarchical_label "NAME" (shape ...) (at X Y rot) ...)` — these stitch
    * sub-sheet nets to the parent sheet's `(sheet (pin "NAME" ...))` entries
-   * by string equality on NAME (per KiCad spec). For OpenPCB's flat designer
-   * model we treat them like local labels for connectivity purposes.
+   * by string equality on NAME (per KiCad spec).
    */
   hierarchicalLabels: ParsedKicadSchLabel[];
   powerSymbols: ParsedKicadSchPowerSymbol[];
@@ -60,9 +60,14 @@ export interface ParsedKicadSchematic {
   noConnects: ParsedKicadSchPoint[];
   /** `(netclass_flag …)` directive labels (H14 §3.9). */
   netclassFlags: ParsedKicadSchNetclassFlag[];
-  /** `(bus …)` / `(bus_entry …)` tokens — unsupported, counted for the report. */
-  busCount: number;
-  busEntryCount: number;
+  /** `(bus (pts …))`: drawn like a wire, on its own layer. */
+  buses: ParsedKicadSchPoint[][];
+  /** `(bus_entry …)`: both ends of the diagonal between a wire and a bus. */
+  busEntries: Array<[ParsedKicadSchPoint, ParsedKicadSchPoint]>;
+  /** `(bus_alias "NAME" (members …))`: `{NAME}` in a bus label. */
+  busAliases: Array<{ name: string; members: string[] }>;
+  /** Texts, drawings and images, which have no counterpart here. */
+  drawingCount: number;
   /** Root `(sheet_instances (path "/…" (page "N")) …)`. */
   sheetInstances: Array<{ path: string; page: string | null }>;
   /** KiCad 6 root `(symbol_instances (path "/…" (reference …) (unit …)) …)`. */
@@ -88,9 +93,16 @@ export interface ParsedKicadSchSymbol {
   reference: string;
   value: string | null;
   unit: number;
+  /** `(convert N)`: the body style, 2 for the De Morgan one; 1 when absent. */
+  bodyStyle: number;
+  /** The alternate function chosen for a pin, by pin number. */
+  pinAlternates: Record<string, string>;
   at: ParsedKicadSchPoint;
   rotationDeg: number;
-  /** True for a `#PWR` reference or a symbol in KiCad's `power` library. */
+  /**
+   * True for a `#` reference, KiCad's mark for a symbol that is no part (power
+   * symbols, flags, logos), and for a power symbol of any library.
+   */
   isPower: boolean;
   /** Raw properties (Reference, Value, Footprint, Datasheet, custom). */
   properties: Record<string, string>;
@@ -115,6 +127,9 @@ export interface ParsedKicadSchSymbolInstance {
   path: string;
   reference: string | null;
   unit: number | null;
+  /** Only in files older than KiCad 7.0; blank where the field counts. */
+  value: string | null;
+  footprint: string | null;
 }
 
 export interface ParsedKicadSchNetclassFlag {
@@ -183,6 +198,17 @@ export interface ParsedKicadProjectWarning {
   severity?: "info" | "warning";
 }
 
+const DRAWING_TOKENS = [
+  "text",
+  "text_box",
+  "polyline",
+  "bezier",
+  "arc",
+  "circle",
+  "rectangle",
+  "image",
+];
+
 export function parseKicadSchematic(source: string): ParsedKicadSchematic {
   const warnings: ParsedKicadProjectWarning[] = [];
   let expr: SExpr;
@@ -203,8 +229,13 @@ export function parseKicadSchematic(source: string): ParsedKicadSchematic {
 
   const symbols: ParsedKicadSchSymbol[] = [];
   const powerSymbols: ParsedKicadSchPowerSymbol[] = [];
+  const powerLibNames = new Set(
+    findNodes(libSymbolsRaw ?? [], "symbol")
+      .filter((node) => findNode(node, "power"))
+      .map((node) => getStringValue(node, 1)),
+  );
   for (const node of findNodes(expr, "symbol")) {
-    const parsed = parseSymbolInstance(node, warnings);
+    const parsed = parseSymbolInstance(node, powerLibNames, warnings);
     if (!parsed) continue;
     if (parsed.isPower) {
       powerSymbols.push({
@@ -216,13 +247,6 @@ export function parseKicadSchematic(source: string): ParsedKicadSchematic {
         rotationDeg: parsed.rotationDeg,
         symbol: parsed,
       });
-      if (parsed.libId === "power:PWR_FLAG") {
-        warnings.push({
-          code: "kicad_power_flag_unsupported",
-          severity: "warning",
-          message: `PWR_FLAG ${parsed.reference} at (${parsed.at.xMm}, ${parsed.at.yMm}) mm: local power-source assertion will be omitted because OpenPCB does not support it. Review power sources and electrical checks after import; the flag will not create a net or power rail.`,
-        });
-      }
     } else {
       symbols.push(parsed);
     }
@@ -251,23 +275,10 @@ export function parseKicadSchematic(source: string): ParsedKicadSchematic {
   const noConnects = findNodes(expr, "no_connect")
     .map((node) => readAtPoint(findNode(node, "at")))
     .filter((p): p is ParsedKicadSchPoint => p !== null);
-  if (noConnects.length > 0) {
-    warnings.push({
-      code: "kicad_no_connect_unsupported",
-      severity: "warning",
-      message: `${noConnects.length} intentional no-connect marker(s) will be omitted because OpenPCB does not support them. Review those pins and electrical-check results after import; intentional disconnection will not be preserved.`,
-    });
-  }
 
   const hierarchicalSheets = findNodes(expr, "sheet")
     .map((node) => parseSheet(node, warnings))
     .filter((s): s is ParsedKicadSchSheet => s !== null);
-  if (hierarchicalSheets.length > 0) {
-    warnings.push({
-      code: "hierarchical_sheets_flattened",
-      message: `Schematic contains ${hierarchicalSheets.length} hierarchical sheet(s); v1 flattens them at commit time.`,
-    });
-  }
 
   return {
     version,
@@ -285,8 +296,21 @@ export function parseKicadSchematic(source: string): ParsedKicadSchematic {
     netclassFlags: findNodes(expr, "netclass_flag")
       .map((node) => parseNetclassFlag(node))
       .filter((f): f is ParsedKicadSchNetclassFlag => f !== null),
-    busCount: findNodes(expr, "bus").length,
-    busEntryCount: findNodes(expr, "bus_entry").length,
+    buses: findNodes(expr, "bus").map(readPoints),
+    busEntries: findNodes(expr, "bus_entry").flatMap((node) => {
+      const at = readAtPoint(findNode(node, "at"));
+      const size = readAtPoint(findNode(node, "size"));
+      if (!at || !size) return [];
+      return [[at, { xMm: at.xMm + size.xMm, yMm: at.yMm + size.yMm }]];
+    }),
+    busAliases: findNodes(expr, "bus_alias").map((node) => ({
+      name: getStringValue(node, 1) ?? "",
+      members: (findNode(node, "members") ?? []).slice(1).map(String),
+    })),
+    drawingCount: DRAWING_TOKENS.reduce(
+      (count, token) => count + findNodes(expr, token).length,
+      0,
+    ),
     sheetInstances: findNodes(findNode(expr, "sheet_instances") ?? [], "path")
       .map((node) => ({
         path: getStringValue(node, 1) ?? "",
@@ -304,6 +328,7 @@ export function parseKicadSchematic(source: string): ParsedKicadSchematic {
 
 function parseSymbolInstance(
   node: SExpr[],
+  powerLibNames: ReadonlySet<string | null>,
   warnings: ParsedKicadProjectWarning[],
 ): ParsedKicadSchSymbol | null {
   const libIdNode = findNode(node, "lib_id");
@@ -326,6 +351,11 @@ function parseSymbolInstance(
   const rotationDeg = readAtRotation(findNode(node, "at"));
   const uuid = getStringValue(findNode(node, "uuid") ?? [], 1);
   const unit = getNumberValue(findNode(node, "unit") ?? [], 1) ?? 1;
+  const pinAlternates: Record<string, string> = {};
+  for (const pin of findNodes(node, "pin")) {
+    const alternate = getStringValue(findNode(pin, "alternate") ?? [], 1);
+    if (alternate) pinAlternates[getStringValue(pin, 1) ?? ""] = alternate;
+  }
 
   const properties: Record<string, string> = {};
   for (const prop of findNodes(node, "property")) {
@@ -335,13 +365,17 @@ function parseSymbolInstance(
   }
   const reference = properties["Reference"] ?? "?";
   const value = properties["Value"] ?? null;
-  const isPower = reference.startsWith("#PWR") || libId.startsWith("power:");
+  const libName = getStringValue(findNode(node, "lib_name") ?? [], 1);
+  const isPower =
+    reference.startsWith("#") ||
+    libId.startsWith("power:") ||
+    powerLibNames.has(libName ?? libId);
   const mirror = getStringValue(findNode(node, "mirror") ?? [], 1);
 
   return {
     uuid,
     libId,
-    libName: getStringValue(findNode(node, "lib_name") ?? [], 1),
+    libName,
     mirror: mirror === "x" || mirror === "y" ? mirror : null,
     inBom: readYesNo(node, "in_bom") ?? true,
     onBoard: readYesNo(node, "on_board") ?? true,
@@ -350,6 +384,8 @@ function parseSymbolInstance(
     reference,
     value,
     unit,
+    bodyStyle: getNumberValue(findNode(node, "convert") ?? [], 1) ?? 1,
+    pinAlternates,
     at,
     rotationDeg,
     isPower,
@@ -361,15 +397,7 @@ function parseWire(
   node: SExpr[],
   warnings: ParsedKicadProjectWarning[],
 ): ParsedKicadSchWire | null {
-  const pts = findNode(node, "pts");
-  if (!pts) return null;
-  const points: ParsedKicadSchPoint[] = [];
-  for (const xy of findNodes(pts, "xy")) {
-    const x = getNumberValue(xy, 1);
-    const y = getNumberValue(xy, 2);
-    if (x === null || y === null) continue;
-    points.push({ xMm: x, yMm: y });
-  }
+  const points = readPoints(node);
   if (points.length < 2) return null;
   let hasDiagonal = false;
   for (let i = 1; i < points.length; i++) {
@@ -383,8 +411,7 @@ function parseWire(
   if (hasDiagonal) {
     warnings.push({
       code: "wire_diagonal",
-      message:
-        "Diagonal wire segment found; OpenPCB will Manhattan-normalize on commit.",
+      message: "Diagonal wire segment found; it is kept as drawn.",
     });
   }
   return {
@@ -392,6 +419,12 @@ function parseWire(
     points,
     hasDiagonal,
   };
+}
+
+function readPoints(node: SExpr[]): ParsedKicadSchPoint[] {
+  return findNodes(findNode(node, "pts") ?? [], "xy")
+    .map(readAtPoint)
+    .filter((point): point is ParsedKicadSchPoint => point !== null);
 }
 
 function parseJunction(node: SExpr[]): ParsedKicadSchJunction | null {

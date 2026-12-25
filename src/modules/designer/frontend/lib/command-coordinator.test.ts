@@ -161,13 +161,14 @@ describe("coordinated net identity activity", () => {
     expect(toast.warning).not.toHaveBeenCalled();
   });
 
-  it("failed history creates no activity and does not refresh", async () => {
+  it("a press with nothing left to undo pauses nothing and records no activity", async () => {
     api.undo.mockResolvedValue({ ok: false, code: "HISTORY_EMPTY", direction: "undo", history });
-    const refresh = vi.fn(async () => {});
-    await expect(new DesignerCommandCoordinator(api).history("design", SCHEMATIC_SESSION, "undo", refresh)).rejects.toThrow("Nothing to undo");
-    expect(refresh).not.toHaveBeenCalled();
-    expect(store.getState().entries).toEqual([]);
-    expect(toast.warning).not.toHaveBeenCalled();
+    const coordinator = new DesignerCommandCoordinator(api);
+    await coordinator.history("design", SCHEMATIC_SESSION, "undo", async () => {});
+    expect(coordinator.queue.snapshot("design").retained).toEqual([]);
+    await expect(coordinator.dispatch("design", command)).resolves.toMatchObject({ ok: true });
+    expect(api.undo).toHaveBeenCalledTimes(1);
+    expect(store.getState().entries).toHaveLength(1);
   });
 
   it("conflict reapply records its eventual committed result once", async () => {
@@ -229,26 +230,36 @@ describe("coordinated net identity activity", () => {
     expect(store.getState().entries).toEqual([]);
   });
 
-  it("a refusal its caller shows leaves nothing to review and lets the next edit through", async () => {
+  it("a refused edit leaves nothing to review and lets the next edit through", async () => {
     const refusal = { ok: false, code: "PCB_COPPER_ILLEGAL", revision: 0, violations: [] };
     api.dispatch.mockResolvedValueOnce(refusal).mockResolvedValueOnce(success(1));
     const coordinator = new DesignerCommandCoordinator(api);
     const [first, second] = await Promise.allSettled([
-      coordinator.dispatch("design", command, { refusalShown: true }), coordinator.dispatch("design", command, { refusalShown: true }),
+      coordinator.dispatch("design", command), coordinator.dispatch("design", command),
     ]);
     expect(first).toMatchObject({ status: "rejected", reason: { dispatchResult: refusal } });
     expect(second).toMatchObject({ status: "fulfilled", value: { revision: 1 } });
     expect(coordinator.queue.snapshot("design").retained).toEqual([]);
   });
 
-  it("a conflict or an unknown outcome is kept for review even so", async () => {
+  it("a command worked out for one revision goes out for that one, and a conflict leaves nothing behind", async () => {
+    const coordinator = new DesignerCommandCoordinator(api);
+    await coordinator.dispatch("design", command);
+    api.dispatch.mockResolvedValueOnce({ ok: false, code: "REVISION_CONFLICT", conflict: { expected: 0, actual: 1 } });
+    await expect(coordinator.dispatch("design", command, 0)).rejects.toThrow("Design changed elsewhere");
+    expect(api.dispatch.mock.calls.map(([, envelope]) => envelope.baseRevision)).toEqual([0, 0]);
+    expect(coordinator.queue.snapshot("design").retained).toEqual([]);
+    await expect(coordinator.dispatch("design", command)).resolves.toMatchObject({ ok: true });
+  });
+
+  it("a conflict or an unknown outcome is kept for review", async () => {
     api.dispatch.mockResolvedValueOnce({ ok: false, code: "REVISION_CONFLICT", conflict: { expected: 0, actual: 1 } });
     const conflicted = new DesignerCommandCoordinator(api);
-    await expect(conflicted.dispatch("design", command, { refusalShown: true })).rejects.toThrow("Design changed elsewhere");
+    await expect(conflicted.dispatch("design", command)).rejects.toThrow("Design changed elsewhere");
     expect(conflicted.queue.snapshot("design").retained).toHaveLength(1);
     api.dispatch.mockRejectedValueOnce(new Error("lost"));
     const lost = new DesignerCommandCoordinator(api);
-    await expect(lost.dispatch("design", command, { refusalShown: true })).rejects.toThrow("lost");
+    await expect(lost.dispatch("design", command)).rejects.toThrow("lost");
     expect(lost.queue.snapshot("design").retained).toHaveLength(1);
   });
 });

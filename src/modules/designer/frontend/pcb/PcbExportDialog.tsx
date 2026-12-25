@@ -10,7 +10,8 @@ import {
   DialogHeader,
 } from "@shared/frontend/ui/dialog";
 import { MANUFACTURING_UNAVAILABLE } from "../../shared/capability-policy";
-import { createDesignerApi, type ExportSummary } from "../api";
+import type { DesignerExportSummary } from "../../../../sdks";
+import { createDesignerApi } from "../api";
 
 interface PcbExportDialogProps {
   backendURL: string | null | undefined;
@@ -59,7 +60,7 @@ function PcbExportDialogFull({
   // Export preview: file list + preflight warnings, refreshed whenever the
   // options change. Surfaces the backend export preflight (fab minimums,
   // missing outline, unsourced assembly parts) before the user downloads.
-  const [summary, setSummary] = useState<ExportSummary | null>(null);
+  const [summary, setSummary] = useState<DesignerExportSummary | null>(null);
   const [summaryState, setSummaryState] = useState<"loading" | "ok" | "error">(
     "loading",
   );

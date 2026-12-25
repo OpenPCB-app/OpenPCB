@@ -153,9 +153,10 @@ describe("manufacturing net identity qualification", () => {
     expect(error).toMatchObject({ status: 422, extras: { code: "NET_IDENTITY_UNQUALIFIED", identityStatus: "unmigrated", mode: "legacy" } });
     const design = await sdk.createDesign();
     for (let index = 0; index < 60; index++) seed(design.id, "trace", trace(`trace-${index}`, `root-${index}`, [[0, 0], [1, 0]]));
-    const response = await request(design.id, "pnp.csv"), problem = await response.json() as { status: number; groups: unknown[]; orphanedCopperCount: number };
+    const response = await request(design.id, "pnp.csv"), problem = await response.json() as { status: number; detail: string; groups: unknown[]; orphanedCopperCount: number };
     expect(response.status).toBe(422); expect(problem.status).toBe(422);
     expect(problem.orphanedCopperCount).toBe(60); expect(problem.groups).toHaveLength(50);
+    expect(problem.detail).toContain("the schematic doesn't have: 60. Open the DRC tab");
   });
   test("global manufacturing quarantine remains first, including missing designs", async () => {
     process.env.OPENPCB_FEATURE_DESIGNER_OUTPUTQUARANTINE = "1";

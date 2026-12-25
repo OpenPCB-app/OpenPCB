@@ -247,4 +247,64 @@ describe("designer: footprintStale + refresh_part_footprint", () => {
     expect(result.ok).toBe(true);
     expect(await stale(env, designId, partA)).toBe(false);
   });
+
+  test("a footprint chosen for a part stays chosen when the default changes", async () => {
+    const env = await boot();
+    const comp = await importNone(env, "RefreshD", ["1", "2"]);
+    const { designId, partA, partB } = await setup(env, comp, "1");
+    const add = async (pinsPerRow: number, setDefault: boolean) => {
+      const generator = pinHeaderGenerator(1, pinsPerRow);
+      const { source, metadata } = templatePayload(generator);
+      const added = await env.library.addComponentFootprint(comp, {
+        mode: "generated", source: { source, metadata: { ...metadata, tags: [...metadata.tags] } }, generator, setDefault,
+      });
+      return added!.footprintId;
+    };
+    const footprintOf = async (partId: string) =>
+      (await env.designer.getSchematicProjection(designId))!.parts.find((p) => p.id === partId)!
+        .footprint.footprintId;
+    const chosen = await add(3, false);
+
+    const unknown = await send(env, designId, {
+      type: "refresh_part_footprint", partIds: [partA], footprintIds: { [partA]: "nope" },
+    });
+    expect(unknown).toEqual({ ok: false, code: "FOOTPRINT_NOT_AVAILABLE", partId: partA, footprintId: "nope" });
+
+    // Over HTTP, so the parser is covered too.
+    const head = (await env.designer.getSchematicProjection(designId))!;
+    const response = await env.server.fetch(
+      new Request(`http://localhost/api/modules/designer/designs/${designId}/commands`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          commandId: crypto.randomUUID(), sessionId: SESSION, aggregateId: designId,
+          baseRevision: head.revision, issuedAt: Date.now(),
+          command: { type: "refresh_part_footprint", partIds: [partA], footprintIds: { [partA]: chosen } },
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await footprintOf(partA)).toBe(chosen);
+    expect(await footprintOf(partB)).toBe(PLACEHOLDER);
+    expect(await stale(env, designId, partA)).toBe(false);
+
+    const newDefault = await add(4, true);
+    expect(await stale(env, designId, partA)).toBe(false);
+    expect(await stale(env, designId, partB)).toBe(true);
+    await okSend(env, designId, { type: "refresh_part_footprint", partIds: [partA, partB] });
+    expect(await footprintOf(partA)).toBe(chosen);
+    expect(await footprintOf(partB)).toBe(newDefault);
+
+    // Choosing the default again makes the part follow the default.
+    await okSend(env, designId, {
+      type: "refresh_part_footprint", partIds: [partA], footprintIds: { [partA]: newDefault },
+    });
+    await add(5, true);
+    expect(await stale(env, designId, partA)).toBe(true);
+    for (let step = 0; step < 3; step += 1) {
+      expect((await env.designer.undo(designId, SESSION)).ok).toBe(true);
+    }
+    expect(await footprintOf(partA)).toBe(PLACEHOLDER);
+    expect(await footprintOf(partB)).toBe(PLACEHOLDER);
+  });
 });

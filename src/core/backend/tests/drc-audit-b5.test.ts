@@ -591,7 +591,11 @@ describe("audit B5 — architecture / waivers / live parity", () => {
       await waitForStatus(server, design.id, started.runId, "completed");
 
       const stored = await storedReport(server, design.id);
-      expect(JSON.stringify(stored)).toBe(JSON.stringify(runDrc(ranOver)));
+      expect(stored).toEqual({
+        ...JSON.parse(JSON.stringify(runDrc(ranOver))),
+        // The command above moved the board while the run was working.
+        staleReason: "revision",
+      });
 
       // A cancelled run leaves that row exactly as it is.
       const second = await snapshotFrom(

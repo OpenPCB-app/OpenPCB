@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { DesignerCommand, DesignerSDK } from "../../../sdks";
+import { changeNet } from "../../../shared/pcb-connectivity/net-change";
 import {
   bootDesignerRuntime,
   dispatchOk,
@@ -49,8 +50,166 @@ async function viaOf(sdk: DesignerSDK, designId: string, id: string) {
   return (await sdk.getPcbProjection(designId))!.vias.find((v) => v.id === id)!;
 }
 
+/** Two named nets of the schematic, by id. */
+async function namedNets(sdk: DesignerSDK, designId: string) {
+  for (const [index, text] of ["SIG_A", "SIG_B"].entries()) {
+    await dispatchOk(sdk, designId, {
+      type: "upsert_label",
+      text,
+      positionNm: { x: index * 20_000_000, y: 100_000_000 },
+    });
+  }
+  const { nets } = (await sdk.getSchematicProjection(designId))!;
+  const idOf = (name: string) => nets.find((net) => net.name === name)!.id;
+  return { netA: idOf("SIG_A"), netB: idOf("SIG_B") };
+}
+
 afterEach(() => {
   delete process.env[ADVANCED_VIAS_ENV];
+});
+
+describe("the net of a trace and a via", () => {
+  test("a net can be given and taken away, and each is one undo step", async () => {
+    const { sdk, server } = await bootDesignerRuntime("copper-net");
+    const design = await sdk.createDesign({ name: "Copper net" });
+    const { netA } = await namedNets(sdk, design.id);
+    const { traceId, viaId } = await seedCopper(sdk, design.id);
+    await dispatchOk(sdk, design.id, {
+      type: "pcb_set_design_rules",
+      perNetClassAssignments: { [netA]: "power" },
+    });
+
+    // Over HTTP: a field the parser drops would leave the copper as it was.
+    for (const command of [
+      { type: "pcb_update_trace", traceId, netId: netA },
+      { type: "pcb_update_via", viaId, netId: netA },
+    ]) {
+      const { revision } = (await sdk.getPcbProjection(design.id))!;
+      const response = await postCommand(server, design.id, {
+        commandId: crypto.randomUUID(),
+        sessionId: TEST_SESSION,
+        aggregateId: design.id,
+        baseRevision: revision,
+        issuedAt: Date.now(),
+        command,
+      });
+      expect(response.status).toBe(200);
+    }
+    for (const copper of [
+      await traceOf(sdk, design.id, traceId),
+      await viaOf(sdk, design.id, viaId),
+    ]) {
+      expect([copper.netId, copper.netClassId]).toEqual([netA, "power"]);
+    }
+    expect((await traceOf(sdk, design.id, traceId)).widthMm).toBe(0.25);
+
+    await dispatchOk(sdk, design.id, { type: "pcb_update_trace", traceId, netId: null });
+    const without = await traceOf(sdk, design.id, traceId);
+    expect([without.netId, without.netClassId]).toEqual([null, "default"]);
+    await sdk.undo(design.id, TEST_SESSION);
+    expect((await traceOf(sdk, design.id, traceId)).netId).toBe(netA);
+  });
+
+  test("a net that would short is refused, an unknown net too", async () => {
+    const { sdk } = await bootDesignerRuntime("copper-net-short");
+    const design = await sdk.createDesign({ name: "Copper short" });
+    const { netA, netB } = await namedNets(sdk, design.id);
+    const { traceId } = await seedCopper(sdk, design.id);
+    await dispatchOk(sdk, design.id, {
+      type: "pcb_add_via",
+      centerMm: { x: 5, y: 0 },
+      netId: netA,
+      netClassId: "default",
+    });
+    const short = await dispatch(sdk, design.id, {
+      type: "pcb_update_trace",
+      traceId,
+      netId: netB,
+    });
+    expect(short.ok ? null : short.code).toBe("PCB_COPPER_ILLEGAL");
+    const unknown = await dispatch(sdk, design.id, {
+      type: "pcb_update_trace",
+      traceId,
+      netId: "net:elsewhere:1",
+    });
+    expect(unknown.ok ? null : unknown.code).toBe("NET_REFERENCE_DANGLING");
+    expect((await traceOf(sdk, design.id, traceId)).netId).toBeNull();
+    await dispatchOk(sdk, design.id, { type: "pcb_update_trace", traceId, netId: netA });
+  });
+
+  test("touching copper moves to another net together, or not at all", async () => {
+    const { sdk } = await bootDesignerRuntime("copper-net-several");
+    const design = await sdk.createDesign({ name: "Copper several" });
+    const { netA, netB } = await namedNets(sdk, design.id);
+    const { traceId } = await seedCopper(sdk, design.id);
+    const via = await dispatchOk(sdk, design.id, {
+      type: "pcb_add_via",
+      centerMm: { x: 10, y: 0 },
+      netId: null,
+      netClassId: "default",
+    });
+    const viaId = via.createdEntityId!;
+    const move = async (netId: string | null, withVia: boolean) =>
+      dispatch(sdk, design.id, {
+        type: "batch_commands",
+        commands: changeNet(
+          {
+            traces: [await traceOf(sdk, design.id, traceId)],
+            vias: withVia ? [await viaOf(sdk, design.id, viaId)] : [],
+          },
+          netId,
+        ),
+      });
+    const nets = async () => [
+      (await traceOf(sdk, design.id, traceId)).netId,
+      (await viaOf(sdk, design.id, viaId)).netId,
+    ];
+    expect((await move(netA, true)).ok).toBe(true);
+    expect((await move(netB, false)).ok).toBe(false);
+    expect(await nets()).toEqual([netA, netA]);
+    expect((await move(netB, true)).ok).toBe(true);
+    expect(await nets()).toEqual([netB, netB]);
+    await sdk.undo(design.id, TEST_SESSION);
+    expect(await nets()).toEqual([netA, netA]);
+  });
+
+  test("tracks closer than the clearance, but on one net, change it together", async () => {
+    const { sdk } = await bootDesignerRuntime("copper-net-close");
+    const design = await sdk.createDesign({ name: "Copper close" });
+    const { netA, netB } = await namedNets(sdk, design.id);
+    // 0.35 mm apart and 0.25 mm wide: a gap of 0.1 mm, below the 0.2 mm rule.
+    const track = (y: number) => ({
+      layer: "F.Cu" as const,
+      pointsNm: [
+        { x: 0, y },
+        { x: 10_000_000, y },
+      ],
+      widthMm: 0.25,
+      netId: netA,
+      netClassId: "default",
+      segmentMode: "manhattan-90" as const,
+    });
+    await dispatchOk(sdk, design.id, {
+      type: "pcb_commit_route",
+      traces: [track(0), track(350_000)],
+      vias: [],
+    });
+    const traces = async () => (await sdk.getPcbProjection(design.id))!.traces;
+    const both = await dispatch(sdk, design.id, {
+      type: "batch_commands",
+      commands: changeNet({ traces: await traces(), vias: [] }, netB),
+    });
+    expect(both.ok).toBe(true);
+    expect((await traces()).map((trace) => trace.netId)).toEqual([netB, netB]);
+
+    const [first] = await traces();
+    const one = await dispatch(sdk, design.id, {
+      type: "pcb_update_trace",
+      traceId: first!.id,
+      netId: netA,
+    });
+    expect(one.ok ? null : one.code).toBe("PCB_COPPER_ILLEGAL");
+  });
 });
 
 describe("pcb_update_trace (T-174)", () => {

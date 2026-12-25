@@ -34,7 +34,8 @@ function readStored(id: string, fallback: boolean): boolean {
 
 /**
  * Collapsible section with a 24px panel header. Content stays mounted while
- * collapsed (via `hidden`) so React portal targets remain valid.
+ * collapsed (via `hidden`) so React portal targets remain valid. A section keeps its
+ * height; the sidebar around it scrolls.
  */
 export function CollapsibleSection({
   id,
@@ -58,7 +59,7 @@ export function CollapsibleSection({
   const toggle = useCallback(() => setOpen((v) => !v), []);
 
   return (
-    <section className={`flex min-h-0 flex-col ${className ?? ""}`}>
+    <section className={`flex shrink-0 flex-col ${className ?? ""}`}>
       <PanelSectionHeader
         title={title}
         count={count}
@@ -66,9 +67,7 @@ export function CollapsibleSection({
         onToggle={toggle}
         trailing={trailing}
       />
-      <div hidden={!open} className="min-h-0 flex-1">
-        {children}
-      </div>
+      <div hidden={!open}>{children}</div>
     </section>
   );
 }

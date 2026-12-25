@@ -27,7 +27,9 @@
     "../../shared/pcb-areas/**/*.ts",
     "../../shared/pcb-connectivity/**/*.ts",
     "../../shared/pcb-geometry/**/*.ts",
+    "../../shared/pcb-routing/**/*.ts",
     "../../shared/rendering/**/*.ts",
+    "../../shared/schematic-routing/**/*.ts",
     "../../shared/frontend/**/*.ts",
     "../../shared/frontend/**/*.tsx"
   ],

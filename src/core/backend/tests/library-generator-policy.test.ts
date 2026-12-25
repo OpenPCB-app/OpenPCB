@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import renderingPackage from "../../../../node_modules/@openpcb/rendering-core/package.json";
 import { buildFootprintRenderModel } from "../../../shared/rendering/footprint-preview-builder";
 import {
   ALL_FAMILIES,
@@ -26,7 +25,6 @@ import {
 
 const densities = ["most", "nominal", "least"] as const;
 const REMEDY = "Import a verified footprint or draw one instead.";
-/** rendering-core ≤ v0.1.3 ships no qualification manifest: the legacy generator. */
 const LEGACY_INSTALLED = installedIpcQualification() === null;
 const FAMILIES: readonly PackageFamily[] = ALL_FAMILIES.map((family) => family.id);
 
@@ -53,12 +51,9 @@ function acceptChip0603(revision = 7) {
 }
 
 describe("installed generator (pinned rendering-core)", () => {
-  test.if(renderingPackage.version === "0.1.3")(
-    "rendering-core 0.1.3 ships no qualification manifest",
-    () => {
-      expect(installedIpcQualification()).toBeNull();
-    },
-  );
+  test("the pinned rendering-core still ships the unqualified IPC generator", () => {
+    expect(installedIpcQualification()).toBeNull();
+  });
 
   test.if(LEGACY_INSTALLED)(
     "every IPC family is quarantined with an actionable reason (D1)",

@@ -3,7 +3,7 @@ import type { ReactElement } from "react";
 import type { PcbViewSide } from "../../../../sdks";
 
 /**
- * Side-mode toggle: `Viewing Top` / `Viewing Bot`. Clicking flips both the
+ * Side-mode toggle: `Viewing Top` / `Viewing Bottom`. Clicking flips both the
  * X-mirror (handled by PcbScene) and the physical-layer z-order (via
  * `effectiveRenderOrder`).
  */
@@ -16,7 +16,7 @@ export function PcbSideModeButton({
 }): ReactElement {
   const isTop = viewSide === "top";
   const Icon = isTop ? ArrowDownToLine : ArrowUpFromLine;
-  const label = isTop ? "Viewing Top" : "Viewing Bot";
+  const label = isTop ? "Viewing Top" : "Viewing Bottom";
   const aria = isTop ? "Switch to bottom view" : "Switch to top view";
   return (
     <button

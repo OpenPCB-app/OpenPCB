@@ -86,7 +86,7 @@ import {
 import { collectDrills } from "./pcb-drills";
 import { SolderMaskLayer } from "./layers/SolderMaskLayer";
 import { SolderPasteLayer } from "./layers/SolderPasteLayer";
-import { NetTraceLabels } from "./layers/NetTraceLabels";
+import { NetNameLayer } from "./layers/NetNameLayer";
 import { SnapTargetIndicator } from "./layers/SnapTargetIndicator";
 import { AlignmentGuideLayer } from "./layers/AlignmentGuideLayer";
 import { RoutingGuideLayer } from "./layers/RoutingGuideLayer";
@@ -126,7 +126,8 @@ export interface PcbCameraControls {
   /** Frame the outline and everything outside it. */
   fitAll(): void;
   /** Center the camera on a board-space point (mm), zooming in if too far out. */
-  centerOnMm(point: { x: number; y: number }): void;
+  /** `coveredRightPx`: hidden behind a panel, so the middle of the rest is taken. */
+  centerOnMm(point: { x: number; y: number }, coveredRightPx?: number): void;
 }
 
 /** Stable empty reference so `useMemo` deps don't churn on absent cutouts. */
@@ -231,10 +232,14 @@ function CameraControlsBridge({
         fitCamera(camera, gl, contentBoundsMm(projection), mirror);
         invalidate();
       },
-      centerOnMm(point) {
-        camera.position.set(point.x, point.y, camera.position.z);
+      centerOnMm(point, coveredRightPx = 0) {
         // Zoom in to a comfortable level if the user is far out, but never zoom out.
         camera.zoom = Math.min(Math.max(camera.zoom, 60), 500);
+        camera.position.set(
+          point.x + coveredRightPx / 2 / camera.zoom,
+          point.y,
+          camera.position.z,
+        );
         camera.updateProjectionMatrix();
         invalidate();
       },
@@ -681,7 +686,8 @@ function BoardFill({
 
 interface RatsnestLayerProps {
   projection: DesignerPcbProjection;
-  dragOverride?: ReadonlyMap<string, PcbPointMm> | null;
+  /** The parts as drawn now: a dragged or proposed part carries its lines along. */
+  shownPlacements: ReadonlyArray<PcbPlacedPart>;
   selectedPlacementIds?: ReadonlySet<string>;
   highlightedNetId?: string | null;
   visible: boolean;
@@ -703,7 +709,7 @@ interface RatsnestGroup {
 
 function RatsnestLayer({
   projection,
-  dragOverride,
+  shownPlacements,
   selectedPlacementIds,
   highlightedNetId,
   visible,
@@ -712,28 +718,33 @@ function RatsnestLayer({
 }: RatsnestLayerProps): ReactElement | null {
   const fallbackColor = "#d4d4d8";
 
-  const placementPositions = useMemo(() => {
-    const map = new Map<string, PcbPointMm>();
-    for (const placement of projection.placements) {
-      map.set(placement.id, placement.positionMm);
+  /** Stored and shown pose of every part that is not where it is stored. */
+  const displaced = useMemo(() => {
+    const stored = new Map(projection.placements.map((p) => [p.id, p]));
+    const map = new Map<string, { from: PcbPlacedPart; to: PcbPlacedPart }>();
+    for (const to of shownPlacements) {
+      const from = stored.get(to.id);
+      if (from && from !== to) map.set(to.id, { from, to });
     }
     return map;
-  }, [projection.placements]);
+  }, [projection.placements, shownPlacements]);
 
   const adjustEndpoint = useCallback(
     (endpoint: RatsnestEndpoint, point: PcbPointMm): PcbPointMm => {
       // Free pads are board-anchored, never carried by a dragged placement.
       if (endpoint.kind !== "pad") return point;
-      const override = dragOverride?.get(endpoint.placementId);
-      if (!override) return point;
-      const original = placementPositions.get(endpoint.placementId);
-      if (!original) return point;
+      const pose = displaced.get(endpoint.placementId);
+      if (!pose) return point;
+      const { from, to } = pose;
+      const turn = ((to.rotationDeg - from.rotationDeg) * Math.PI) / 180;
+      const x = point.x - from.positionMm.x;
+      const y = point.y - from.positionMm.y;
       return {
-        x: point.x + override.x - original.x,
-        y: point.y + override.y - original.y,
+        x: to.positionMm.x + x * Math.cos(turn) - y * Math.sin(turn),
+        y: to.positionMm.y + x * Math.sin(turn) + y * Math.cos(turn),
       };
     },
-    [dragOverride, placementPositions],
+    [displaced],
   );
 
   const groups = useMemo(() => {
@@ -1867,6 +1878,15 @@ export function PcbScene({
     () => new Set(copperLayersForCount(projection.board.layerCount)),
     [projection.board.layerCount],
   );
+  const shownCopperLayers = useMemo(
+    () =>
+      (["B.Cu", "In2.Cu", "In1.Cu", "F.Cu"] as const).filter(
+        (layer) =>
+          isCopperLayerVisible(visibleLayers, layer) &&
+          shouldRenderCopperLayer(visualState, layer),
+      ),
+    [visibleLayers, visualState],
+  );
   // Selected polygon zones / keepouts. Board zones have no ring to outline and
   // a hidden layer must not leave an orphan outline behind — the same
   // visibility pair `KeepoutLayer` and `ZoneOutlineLayer` apply.
@@ -2249,23 +2269,21 @@ export function PcbScene({
             viewSide={viewSide}
           />
         ) : null}
-        {isPcbLayerVisible(visibleLayers, "Metadata")
-          ? (["B.Cu", "In2.Cu", "In1.Cu", "F.Cu"] as const).map((layer) =>
-              isCopperLayerVisible(visibleLayers, layer) ? (
-                <NetTraceLabels
-                  key={layer}
-                  traces={projection.traces}
-                  netNames={projection.netNames}
-                  layer={layer}
-                  opacity={1}
-                  counterMirror={mirror}
-                />
-              ) : null,
-            )
-          : null}
+        {isPcbLayerVisible(visibleLayers, "Metadata") ? (
+          <NetNameLayer
+            projection={projection}
+            placements={renderPlacements}
+            freePads={renderFreePads}
+            layers={shownCopperLayers}
+            viewSide={viewSide}
+            opacityOf={(layer) =>
+              layerOpacity(visualState, layer) * layerOpacityFor(layer)
+            }
+          />
+        ) : null}
         <RatsnestLayer
           projection={projection}
-          dragOverride={dragOverride}
+          shownPlacements={renderPlacements}
           selectedPlacementIds={selectedPlacementIds}
           highlightedNetId={airwireNetId}
           visible={

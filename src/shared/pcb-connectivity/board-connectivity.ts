@@ -36,8 +36,10 @@ import {
   type CopperRecords,
 } from "./index";
 import {
-  buildCopperFillIslands,
+  fillPrepared,
+  preparePour,
   type CopperFillResult,
+  type PreparedPour,
 } from "../rendering/copper-fill/copper-fill-geometry";
 import { pourBaseParams } from "../rendering/copper-fill/projection-pours";
 
@@ -124,18 +126,18 @@ export interface BoardConnectivityInput extends BoardCopperInput {
   pours?: ReadonlyArray<BoardPourFill>;
 }
 
-/**
- * The ONE fill of every net-bound pour (contract §9). `records` is the caller's
- * already-built records for the SAME copper when it has them (DRC does); absent
- * ⇒ the kernel builds its own.
- */
-export function buildBoardPourFills(
+/** Every net-bound pour before its fill, in pour order. */
+export type PreparedBoardPour = Omit<BoardPourFill, "result"> & {
+  pour: PreparedPour;
+};
+
+/** `records` are the caller's own for the SAME copper, when it has them. */
+export function prepareBoardPours(
   copper: BoardCopperInput,
   fill: BoardFillInput,
-  records?: CopperRecords,
-): BoardPourFill[] {
-  const fills: BoardPourFill[] = [];
-  if (fill.pours.length === 0) return fills;
+  records: CopperRecords = boardCopperRecords(copper),
+): PreparedBoardPour[] {
+  if (fill.pours.length === 0) return [];
   const base = pourBaseParams(
     {
       board: fill.board,
@@ -148,19 +150,30 @@ export function buildBoardPourFills(
     },
     records,
   );
-  for (const pour of fill.pours) {
-    const { netId, ...zoneParams } = pour;
-    fills.push({
-      layer: pour.layer,
-      netId,
-      result: buildCopperFillIslands({
-        ...base,
-        ...zoneParams,
-        pourNetId: netId,
-      }),
-    });
-  }
-  return fills;
+  return fill.pours.map(({ netId, ...zoneParams }) => ({
+    layer: zoneParams.layer,
+    netId,
+    pour: preparePour({ ...base, ...zoneParams, pourNetId: netId }),
+  }));
+}
+
+export function fillBoardPours(
+  prepared: readonly PreparedBoardPour[],
+): BoardPourFill[] {
+  return prepared.map(({ layer, netId, pour }) => ({
+    layer,
+    netId,
+    result: fillPrepared(pour),
+  }));
+}
+
+/** The ONE fill of every net-bound pour (contract §9). */
+export function buildBoardPourFills(
+  copper: BoardCopperInput,
+  fill: BoardFillInput,
+  records?: CopperRecords,
+): BoardPourFill[] {
+  return fillBoardPours(prepareBoardPours(copper, fill, records));
 }
 
 /**

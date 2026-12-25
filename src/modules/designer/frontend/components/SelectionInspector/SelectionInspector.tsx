@@ -37,10 +37,10 @@ interface SelectionInspectorProps {
   /** Clears the 5 selection slots (rendered as the panel's "Deselect"). */
   onClose(): void;
   onOpenInLibrary?(componentId: string): void;
-  /** Cross-probe the selected part to the PCB editor. */
-  onCrossProbePcb?(part: DesignerPlacedPart): void;
   /** Open the change-footprint flow for a part's component. */
   onChangeFootprint?(part: DesignerPlacedPart): void;
+  /** Pick another library component for a part. */
+  onReplace?(part: DesignerPlacedPart): void;
 }
 
 const PANEL_CLASS =
@@ -110,8 +110,8 @@ export function SelectionInspector({
   setError,
   onClose,
   onOpenInLibrary,
-  onCrossProbePcb,
   onChangeFootprint,
+  onReplace,
 }: SelectionInspectorProps): ReactElement {
   const [referenceEditing, setReferenceEditing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -183,14 +183,12 @@ export function SelectionInspector({
           dispatchCommand={dispatchCommand}
           setError={setError}
           onOpenInLibrary={onOpenInLibrary}
-          onCrossProbePcb={
-            onCrossProbePcb ? () => onCrossProbePcb(selection.part) : undefined
-          }
           onChangeFootprint={
             onChangeFootprint
               ? () => onChangeFootprint(selection.part)
               : undefined
           }
+          onReplace={onReplace ? () => onReplace(selection.part) : undefined}
         />
       );
       break;

@@ -45,14 +45,31 @@ export function nativeIdentity(proposal: ProposalRecord): NativeIdentity {
 const SAFE_COMMANDS = new Set([
   "create_design", "place_part", "create_wire", "create_wire_junction", "auto_arrange_schematic",
   "move_part", "rotate_part", "mirror_part", "update_part_properties", "update_parts_properties",
-  "duplicate_part", "set_pin_electrical_intent",
+  "duplicate_part", "set_pin_electrical_intent", "refresh_part_footprint", "replace_part",
   "upsert_label", "place_gnd_port", "place_pwr_port", "place_net_portal", "move_primitive",
   "rotate_primitive", "update_primitive_text",
+  "pcb_set_board_settings", "pcb_set_board_outline", "pcb_set_design_rules",
+  "pcb_move_placement", "pcb_move_placements", "pcb_rotate_placement", "pcb_flip_placement", "pcb_flip_placements", "pcb_set_reference_texts",
+  "pcb_commit_route", "pcb_update_trace", "pcb_update_trace_geometry", "pcb_move_copper", "pcb_update_via",
+  "pcb_add_zone", "pcb_update_zone", "pcb_add_keepout", "pcb_update_keepout",
+  "pcb_add_free_hole", "pcb_update_free_hole", "pcb_add_free_pad", "pcb_update_free_pad",
+  "pcb_add_overlay_text", "pcb_update_overlay_text", "pcb_add_overlay_shape", "pcb_update_overlay_shape",
+  // Tracks and vias carry no design intent of their own and routing means taking them up again, so
+  // removing them is an edit like any other: one step, undone with one undo.
+  "pcb_delete_trace", "pcb_delete_via",
 ]);
+/** Deleting something a person drew or placed on purpose waits for that person. */
 const DESTRUCTIVE_COMMANDS = new Set([
-  "delete_entity", "pcb_delete_trace", "pcb_delete_via", "pcb_delete_placement", "pcb_delete_free_hole",
+  "delete_entity", "pcb_delete_placement", "pcb_delete_free_hole",
   "pcb_delete_free_pad", "pcb_delete_overlay_text", "pcb_delete_overlay_shape", "pcb_delete_zone", "pcb_delete_keepout",
 ]);
+
+/** Proposal kinds that carry one designer command, recorded in the undo history of the editor they belong to. */
+const EDITOR_EDITS = { designer_pcb_edit: "pcb", designer_schematic_edit: "schematic" } as const;
+export type EditorEditKind = keyof typeof EDITOR_EDITS;
+
+export function isEditorEdit(kind: string): kind is EditorEditKind { return Object.hasOwn(EDITOR_EDITS, kind); }
+export function editorOf(kind: EditorEditKind): "pcb" | "schematic" { return EDITOR_EDITS[kind]; }
 
 function operationRisk(operation: unknown): RiskLevel {
   if (!operation || typeof operation !== "object") throw new Error("UNKNOWN_NATIVE_OPERATION");

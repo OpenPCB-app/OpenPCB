@@ -239,6 +239,8 @@ describe("DRC length check", () => {
       { kind: "lengthGroup", groupId: "g1" },
     ]);
     expect(v.message).toContain("loop");
+    expect(v.message).toContain("reroute");
+    expect(v.locationMm).toBeDefined();
     expect(v.message).toContain("DQ3");
     // The looped member is not measured, and it does not set the target for
     // the members that ARE measured either.

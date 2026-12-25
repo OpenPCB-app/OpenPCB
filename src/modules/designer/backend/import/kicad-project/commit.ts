@@ -12,9 +12,9 @@ import { assertQualifiedProjectImport } from "../../capability-quarantine";
  *      (async hop done outside the inserter transaction).
  *   4. Single Drizzle transaction:
  *        a. Insert design head.
- *        b. Insert flattened schematic entities (parts + pins, labels,
+ *        b. Insert the schematic entities of all sheets (parts + pins, labels,
  *           power primitives, wires).
- *        c. Initialize durable identity.
+ *        c. Initialize durable identity and compare the nets with KiCad's.
  *        d. Insert PCB entities, bind their nets and the net classes through the
  *           pads each KiCad net has, and insert the board settings.
  *        e. Compare the imported pads with the `.kicad_pcb` pads.
@@ -23,8 +23,8 @@ import { assertQualifiedProjectImport } from "../../capability-quarantine";
  * KiCad is Y-down, OpenPCB Y-up. One `KicadBoardFrame` is chosen per import and
  * handed to every step that reads a KiCad coordinate or angle (KF1).
  *
- * Hierarchical sheets are flattened at parse time: every .kicad_sch file in
- * the archive is parsed independently and merged into one flat sheet.
+ * The sheets are laid out side by side on OpenPCB's one sheet, once for every
+ * time the project uses them (`sheet-instances.ts`).
  */
 
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
@@ -52,8 +52,10 @@ import { createDefaultPcbBoardSettings } from "../../pcb/pcb-defaults";
 import { loadPcbPlacements, serializePcbBoardSettings } from "../../pcb/pcb-store";
 import { correlateNetPads } from "../../pcb/net-pad-correlation";
 import { loadSchematicProjection } from "../../projection-read";
-import { parseKicadSchematic } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-schematic-parser";
-import { parseKicadPcb } from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
+import {
+  parseKicadPcb,
+  type ParsedKicadPcb,
+} from "../../../../library/backend/infrastructure/parsers/kicad/kicad-pcb-parser";
 import {
   buildInspectReport,
   resolveProjectFiles,
@@ -66,7 +68,11 @@ import {
   selectImportFrame,
 } from "./ingest-library";
 import { ingestProjectModels } from "./ingest-models";
-import { insertSchematicEntities } from "./insert-schematic";
+import {
+  checkImportedNets,
+  insertSchematicEntities,
+  placeUnits,
+} from "./insert-schematic";
 import { insertPcbEntities } from "./insert-pcb";
 import {
   boardImportFrameStamp,
@@ -75,10 +81,15 @@ import {
 } from "./kicad-frame";
 import { kicadImportWarning } from "./report";
 import { checkImportedPads } from "./verify-pads";
-import { flattenSheets } from "./flatten-sheets";
+import {
+  buildSheetInstances,
+  collectComponents,
+  linkFootprints,
+} from "./sheet-instances";
 import { initializeNetIdentity } from "../../net-identity/sync";
 import {
   netsByKicadPads,
+  netsByKicadPins,
   resolveImportedNetHints,
   resolvePerNetClassAssignments,
 } from "./net-references";
@@ -113,14 +124,14 @@ export async function commitKicadProjectImport(
   );
 
   // Re-parse with full per-sheet detail (the inspect report keeps a thin
-  // summary; the inserters need the full ECS-shaped output).
-  const rawSchematics = files.schematicSheets.map((sheet) =>
-    parseKicadSchematic(sheet.content),
-  );
-  // Flatten hierarchical sheets with refdes-collision rename pass.
-  const flatten = flattenSheets(rawSchematics);
-  const schematics = flatten.sheets;
-  const pcb = parseKicadPcb(files.pcbContent);
+  // summary and already holds the warnings about the sheets).
+  const { sheets } = buildSheetInstances(files.schematicSheets);
+  const { components, warnings: componentWarnings } = collectComponents(sheets);
+  const board = parseKicadPcb(files.pcbContent);
+  const pcb = {
+    ...board,
+    footprints: linkFootprints(board.footprints, components),
+  };
   const namedZeroNet = pcb.nets.find((net) => net.ordinal === 0 && net.name.trim().length > 0);
   if (namedZeroNet) {
     throw new ValidationError(`KiCad net ordinal 0 cannot have a nonblank name ('${namedZeroNet.name}').`);
@@ -128,20 +139,33 @@ export async function commitKicadProjectImport(
   const frame = selectImportFrame();
   const footprintNodes = readBoardFootprintNodes(files.pcbContent);
   const boardShape = buildBoardShape(pcb, frame);
-  const settings = buildBoardSettings(report, timestamp, boardShape, frame);
+  const settings = buildBoardSettings(
+    report,
+    pcb,
+    timestamp,
+    boardShape,
+    frame,
+  );
   const warnings: KicadProjectImportWarning[] = [
     ...report.warnings,
-    ...flatten.warnings,
+    ...componentWarnings,
   ];
   if (boardShape.approximated) {
     warnings.push(kicadImportWarning("board_outline_approximated"));
+  }
+  if (pcb.setup.padToPasteClearanceRatio) {
+    warnings.push(
+      kicadImportWarning("board_setup_unsupported", {
+        details: { tokens: ["pad_to_paste_clearance_ratio"] },
+      }),
+    );
   }
 
   // Step 2 — library ingestion. Outside the design transaction because the
   // library module opens its own transactions per commit; ingestion is
   // idempotent (content-hashed) so partial progress on retry is fine.
   const ingestion = ingestProjectComponents(ctx, {
-    schematics,
+    components,
     pcb,
     footprintNodes,
     frame,
@@ -152,6 +176,36 @@ export async function commitKicadProjectImport(
       severity: "warning",
       message: `${unresolved.refdes}: ${unresolved.reason}`,
     });
+  }
+
+  const keptOffBoard = new Set(
+    components
+      .filter(({ units }) => !units[0]!.symbol.onBoard)
+      .map(({ reference }) => reference),
+  );
+  const withoutFootprint = ingestion.withoutFootprint.filter(
+    ({ refdes }) => !keptOffBoard.has(refdes),
+  );
+  if (withoutFootprint.length > 0) {
+    warnings.push(
+      kicadImportWarning("schematic_part_without_footprint", {
+        details: {
+          items: withoutFootprint.map(({ refdes, reason }) =>
+            reason ? `${refdes} (${reason})` : refdes,
+          ),
+        },
+      }),
+    );
+  }
+
+  for (const { refdeses, footprintLosses } of ingestion.entries) {
+    for (const loss of footprintLosses) {
+      warnings.push({
+        code: "footprint_detail_not_imported",
+        severity: "warning",
+        message: `${refdeses.join(", ")}: ${loss}`,
+      });
+    }
   }
 
   if (ingestion.variantFootprintLibIds.length > 0) {
@@ -196,17 +250,30 @@ export async function commitKicadProjectImport(
 
   // Step 3 — pre-resolve placement details so the inserters can be fully sync
   // (Drizzle's better-sqlite3 transaction callback is synchronous).
-  const placementDetailByComponentId = new Map<
-    string,
-    LibraryComponentPlacementDetail | null
-  >();
-  for (const componentId of new Set(ingestion.componentByRefdes.values())) {
-    // A KiCad schematic places the units one by one, each at its own origin.
-    const detail = await library.resolveComponentForPlacement(
-      componentId,
-      "library",
+  const detailByRefdes = new Map<string, LibraryComponentPlacementDetail>();
+  const detailByUse = new Map<string, LibraryComponentPlacementDetail | null>();
+  const withoutDetail: string[] = [];
+  for (const component of components) {
+    const { reference } = component;
+    const componentId = ingestion.componentByRefdes.get(reference);
+    if (!componentId) continue;
+    const { units } = placeUnits(component, frame);
+    const use = `${componentId}|${JSON.stringify(units)}`;
+    const detail =
+      detailByUse.get(use) ??
+      (await library.resolveComponentForPlacement(componentId, {
+        unitPositions: units,
+      }));
+    detailByUse.set(use, detail);
+    if (detail) detailByRefdes.set(reference, detail);
+    else withoutDetail.push(reference);
+  }
+  if (withoutDetail.length > 0) {
+    warnings.push(
+      kicadImportWarning("schematic_part_detail_unavailable", {
+        details: { items: withoutDetail },
+      }),
     );
-    placementDetailByComponentId.set(componentId, detail);
   }
 
   // Step 4 — single transaction with all design-side inserts.
@@ -233,9 +300,9 @@ export async function commitKicadProjectImport(
         tx,
         {
           designId,
-          schematics,
-          componentByRefdes: ingestion.componentByRefdes,
-          placementDetailByComponentId,
+          sheets,
+          components,
+          detailByRefdes,
           frame,
         },
         timestamp,
@@ -244,11 +311,18 @@ export async function commitKicadProjectImport(
       // Allocate once from the complete schematic before persisting any
       // references; later projection reads must not migrate this new import.
       const nets = initializeNetIdentity(tx, designId, "kicad-import", timestamp);
+      const projection = loadSchematicProjection(tx, designId)!;
+      const netMismatch = checkImportedNets(
+        projection,
+        schematic.kicadNetByPinId,
+      );
+      if (netMismatch) warnings.push(netMismatch);
       const pcbResult = insertPcbEntities(
         tx,
         {
           designId,
           pcb,
+          footprintNodes,
           partIdByRefdes: schematic.partIdByRefdes,
           boardCenterMm: settings.outline.centerMm,
           frame,
@@ -257,15 +331,18 @@ export async function commitKicadProjectImport(
       );
       const placements = loadPcbPlacements(tx, designId);
       const padNets = padNetIds(
-        correlateNetPads(loadSchematicProjection(tx, designId)!, placements),
+        correlateNetPads(projection, placements),
       );
-      const byPads = netsByKicadPads(
-        pcb,
-        placements,
-        schematic.partIdByRefdes,
-        padNets,
-      );
-      resolveImportedNetHints(tx, designId, nets, warnings, timestamp, byPads);
+      const byPads = new Map([
+        ...netsByKicadPins(nets, schematic),
+        ...netsByKicadPads(
+          pcb,
+          placements,
+          schematic.partIdByRefdes,
+          padNets,
+        ),
+      ]);
+      resolveImportedNetHints(tx, designId, nets, warnings, timestamp, byPads, pcbResult.freePadNets);
       const assignments = resolvePerNetClassAssignments(
         nets,
         settings,
@@ -417,6 +494,7 @@ function padNetIds(
 /** Map parsed report → PcbBoardSettings, falling back to OpenPCB defaults. */
 function buildBoardSettings(
   report: Awaited<ReturnType<typeof buildInspectReport>>,
+  pcb: ParsedKicadPcb,
   timestamp: string,
   shape: ImportedBoardShape,
   frame: KicadBoardFrame,
@@ -434,7 +512,11 @@ function buildBoardSettings(
     outline,
     ...(shape.cutouts.length > 0 ? { cutouts: shape.cutouts } : {}),
     netClasses,
-    designRules: applyKicadDesignRules(base.designRules, report),
+    designRules: applyKicadDesignRules(base.designRules, report, pcb),
+    // KiCad reads a margin that the file leaves out as 0 (H14 §3.9).
+    solderMaskExpansionMm: pcb.setup.padToMaskClearanceMm ?? 0,
+    solderPasteExpansionMm: pcb.setup.padToPasteClearanceMm ?? 0,
+    boardThicknessMm: pcb.boardThicknessMm ?? base.boardThicknessMm,
   };
 }
 
@@ -459,35 +541,32 @@ const KICAD_DEFAULT_RULES = {
  * design rules (rule-semantics contract §12.3), so a board is checked here
  * against the rules it was drawn to.
  *
- * The board's per-kind clearances take the KiCad `Default` class clearance —
- * KiCad's working clearance for unclassed nets — while the FLOOR stays the
- * project's `min_clearance`, which reproduces KiCad's "class clearance,
- * floored by the board minimum" semantics.
+ * KiCad judges a pair by the larger clearance of its two net classes, zones
+ * included, and has no clearance beside them but the floor `min_clearance`. A
+ * class can only tighten the board's per-kind clearances, so these take the
+ * smallest class clearance.
  */
 function applyKicadDesignRules(
   base: PcbDesignRules,
   report: Awaited<ReturnType<typeof buildInspectReport>>,
+  pcb: ParsedKicadPcb,
 ): PcbDesignRules {
   const rules = { ...KICAD_DEFAULT_RULES, ...report.designRules };
-  const defaultClearanceMm = report.netClasses.find(
-    (nc) => nc.name.toLowerCase() === "default",
-  )?.clearanceMm;
-  const working =
-    typeof defaultClearanceMm === "number" &&
-    Number.isFinite(defaultClearanceMm)
-      ? defaultClearanceMm
-      : null;
+  const smallest = Math.min(
+    ...report.netClasses.map((nc) => nc.clearanceMm ?? Infinity),
+  );
+  const working = Number.isFinite(smallest)
+    ? smallest
+    : base.clearance.traceToTraceMm;
   const clearance: PcbDesignRules["clearance"] = {
     ...base.clearance,
-    ...(working !== null
-      ? {
-          traceToTraceMm: working,
-          traceToPadMm: working,
-          padToPadMm: working,
-          traceToViaMm: working,
-          viaToViaMm: working,
-        }
-      : {}),
+    traceToTraceMm: working,
+    traceToPadMm: working,
+    padToPadMm: working,
+    traceToViaMm: working,
+    viaToViaMm: working,
+    // Each copper area carries its own distance beside this one.
+    pourToCopperMm: working,
     copperToBoardEdgeMm: rules.minCopperEdgeClearanceMm,
     // `min_hole_clearance` is KiCad's copper-to-hole rule — OpenPCB's
     // `copperToHoleMm` (batch-DRC contract 06 §4).
@@ -505,7 +584,19 @@ function applyKicadDesignRules(
     holeToHoleMm: rules.minHoleToHoleMm,
     clearanceMm: rules.minClearanceMm,
   };
-  return { ...base, clearance, minimums };
+  // 0 is no minimum in KiCad. The solder-mask web is a value of the board file.
+  const minBridgeMm = pcb.setup.solderMaskMinWidthMm;
+  const { minConnectionMm, minSilkClearanceMm } = report.designRules ?? {};
+  return {
+    ...base,
+    clearance,
+    minimums,
+    ...(minBridgeMm ? { solderMask: { minBridgeMm } } : {}),
+    ...(minConnectionMm ? { dfm: { sliverWidthMm: minConnectionMm } } : {}),
+    ...(minSilkClearanceMm
+      ? { silkscreen: { silkToMaskClearanceMm: minSilkClearanceMm } }
+      : {}),
+  };
 }
 
 function pickLayerCount(
@@ -548,17 +639,22 @@ function mergeNetClasses(
     const known = isDefault
       ? builtInDefault
       : defaults.find((nc) => nc.name.toLowerCase() === key);
+    const clearanceMm = incoming.clearanceMm ?? known?.clearanceMm ?? 0.25;
+    const gapMm = incoming.diffPairGapMm;
     classes.set(key, {
       id: isDefault
         ? builtInDefault.id
         : (classes.get(key)?.id ?? uniqueId(slugify(incoming.name), usedIds)),
       name: incoming.name,
       traceWidthMm: incoming.trackWidthMm ?? known?.traceWidthMm ?? 0.25,
-      clearanceMm: incoming.clearanceMm ?? known?.clearanceMm ?? 0.25,
+      clearanceMm,
       viaDiameterMm: incoming.viaDiameterMm ?? known?.viaDiameterMm ?? 0.8,
       viaDrillMm: incoming.viaDrillMm ?? known?.viaDrillMm ?? 0.4,
       color: known?.color ?? "#d4d4d8",
       defaultViaProtection: known?.defaultViaProtection ?? "tented",
+      // KiCad's checks use the gap only where it is below the clearance. A wider
+      // one is a wish for its router; here it would be a target to be held.
+      ...(gapMm && gapMm < clearanceMm ? { diffPairGapMm: gapMm } : {}),
     });
   }
   // The first class is the one a net without a class gets.

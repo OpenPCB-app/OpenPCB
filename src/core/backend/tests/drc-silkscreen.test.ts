@@ -206,6 +206,9 @@ describe("SILK_TO_MASK_CLEARANCE (§3)", () => {
     // Half the pen (0.075) plus the depth at the midpoint (the opening's half
     // height, 0.575, because the line runs through the middle of it).
     expect(penetration.measuredMm).toBeCloseTo(-(0.075 + 0.575), 6);
+    expect(
+      report.violations.find((v) => v.code === "FAB_SILK_CLEARANCE")!.message,
+    ).toContain("runs ≈0.650 mm into a pad's mask opening");
   });
 
   test("an ENDPOINT inside the opening stays its own witness", () => {
@@ -431,6 +434,15 @@ describe("degenerate stroke widths (§1.2)", () => {
       expect(report.violations[0]!.measuredMm).toBe(0.12);
     });
   }
+
+  test("a filled shape without a width is its area alone, as KiCad prints it", () => {
+    const logo = (strokeWidthMm: number) => {
+      const graphic = { kind: "rect", layer: "F.SilkS", x: -1, y: 4, width: 2, height: 1, fill: "solid", strokeWidthMm };
+      return buildDrcContext(projection({ placements: [part("R1", { graphics: [graphic] })] })).silkArtwork();
+    };
+    expect(logo(0)).toMatchObject({ strokes: [], regions: [{ face: "top" }] });
+    expect(logo(0.2)).toMatchObject({ strokes: [{ widthMm: 0.2 }], regions: [{ face: "top" }] });
+  });
 
   test("an unusable OVERLAY width keeps the canvas default instead", () => {
     const shape: PcbOverlayShape = {

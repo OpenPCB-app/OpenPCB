@@ -125,7 +125,7 @@ export function McpSection({ settings, onSave }: Props) {
       {enabled && (
         <p className="mt-1.5 text-[11px] text-text-tertiary">
           {allowWrites
-            ? "Place, wire and edit tools are advertised. Non-destructive edits apply immediately and are undoable; deletions wait for your approval in the chat panel."
+            ? "Clients can build circuits and lay out boards. Changes apply at once, tracks and vias can also be removed at once, and you can undo each step. Deleting anything else waits for your approval in the chat panel."
             : "Read-only. Connected clients can inspect designs, run ERC/DRC and read the BOM, but cannot change anything."}
         </p>
       )}

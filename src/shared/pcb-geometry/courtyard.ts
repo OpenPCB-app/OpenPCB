@@ -4,14 +4,10 @@
 // one it inflates the pad bounding hull, which is wrong in both directions (too small for
 // a connector with a mating keepout, too large for a fine-pitch IC).
 //
-// COURTYARD AVAILABILITY IS BIFURCATED BY PROVENANCE, and that is the whole difficulty:
-//
-//   * IPC-7351B-generated and drawn-editor footprints keep every layer in the placement's
-//     embedded render model, so `F.CrtYd`/`B.CrtYd` graphics are right there.
-//   * The KiCad importer whitelists SilkS + Fab and DROPS CrtYd before persistence, so an
-//     imported placement's render model has no courtyard at all. The full parsed footprint
-//     does survive in `library_footprints.data_json.raw`, which is why this module accepts
-//     an optional raw-footprint lookup: same board, two different retrieval paths.
+// Prefer the placed preview. Generated and drawn footprints and KiCad imports
+// from kicad-import 0.2.0 onward keep courtyard graphics there. Earlier KiCad
+// imports dropped these graphics, so recover them from library_footprints.data_json.raw
+// in the coordinate frame of the placed pads.
 //
 // CONVEX HULL, deliberately. Courtyard geometry arrives as loose graphics (lines, rects,
 // arcs, polylines) that would have to be stitched into a ring — fragile, and pointless
@@ -336,8 +332,7 @@ function localPointsFromRaw(
  * World-space courtyard polygon for a placement, or `null` when the footprint carries no
  * courtyard geometry on either path.
  *
- * `lookupRaw` is optional: pass it to recover courtyards for KiCad-imported footprints
- * (whose render model has none), omit it for a pure projection-only build.
+ * Supply `lookupRaw` to recover missing courtyards for legacy KiCad imports.
  */
 export function placementCourtyardWorldMm(
   placement: PcbPlacedPart,

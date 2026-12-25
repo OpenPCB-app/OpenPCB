@@ -109,6 +109,8 @@ export const LIVE_CODES: ReadonlySet<DrcRuleCode> = new Set<DrcRuleCode>([
   "FAB_CLEARANCE",
   "HOLE_TO_HOLE",
   "FAB_HOLE_TO_HOLE",
+  "FAB_HOLE_TO_COPPER",
+  "HOLES_CO_LOCATED",
   "HOLE_TO_BOARD_EDGE",
   "VIA_DIAMETER_MIN",
   "VIA_DRILL_MIN",

@@ -81,7 +81,7 @@ Observations that bind the model:
 | Solder-mask ink thickness | ≥ 10 µm | a lower bound, not a nominal; source D assumes 0.01524 mm (0.6 mil) |
 | Average hole plating thickness | 18 µm | via-WALL plating — the quantity 13 §5 had no source for; an average, not a minimum |
 | Outer copper, multilayer | 1 oz / 2 oz | |
-| Inner copper | 0.5 oz / 1 oz / 2 oz; "Finished copper weight of inner layer is 0.5oz by default" | OpenPCB's `innerCopperWeightOz` falls back to the OUTER weight (13 §5) — a JLCPCB multilayer board left at defaults is judged at 1 oz inner where the fab builds 0.5 oz: the current-width check is OPTIMISTIC there. Filed for S15b / the fab-preset owner. |
+| Inner copper | 0.5 oz / 1 oz / 2 oz; "Finished copper weight of inner layer is 0.5oz by default" | `defaultInnerCopperOz` of the `jlcpcb_4l` preset (13 §5) |
 | Layer count | 1 – 32 | matches `MAX_PCB_LAYER_COUNT` |
 | Impedance tolerance | ± 10 % (± 5 % on request) | |
 

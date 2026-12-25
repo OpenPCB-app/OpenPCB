@@ -27,7 +27,7 @@ import {
 import { designEventsFor, designEventStream } from "./design-events";
 import { inspectDxf } from "./import/dxf/to-outline";
 import { DxfImportError } from "./import/dxf/parse-dxf";
-import { buildExportBundle } from "./export";
+import { buildExportBundle, exportSummary } from "./export";
 import {
   buildBomCsv,
   buildBomTsv,
@@ -66,6 +66,7 @@ import type {
   DesignerPcbDeleteViaCommand,
   DesignerPcbFlipPlacementCommand,
   DesignerPcbFlipPlacementsCommand,
+  DesignerPcbSetReferenceTextsCommand,
   DesignerPcbMovePlacementCommand,
   DesignerPcbMovePlacementsCommand,
   DesignerPcbRotatePlacementCommand,
@@ -79,6 +80,7 @@ import type {
   PcbNetClass,
   DesignerPcbSetVisibleLayersCommand,
   DesignerPcbUpdateTraceGeometryCommand,
+  DesignerPcbMoveCopperCommand,
   DesignerPcbDeletePlacementCommand,
   DesignerPcbAddFreeHoleCommand,
   DesignerPcbUpdateFreeHoleCommand,
@@ -114,6 +116,7 @@ import type {
   PcbOverlayLayer,
   PcbOverlayShapeKind,
   DesignerPlaceGndPortCommand,
+  DesignerPortLead,
   DesignerPlaceNetPortalCommand,
   DesignerPlacePartCommand,
   DesignerPlacePwrPortCommand,
@@ -122,10 +125,13 @@ import type {
   DesignerUpdatePartPropertiesCommand,
   DesignerUpdatePartsPropertiesCommand,
   DesignerRefreshPartFootprintCommand,
+  DesignerReplacePartCommand,
   DesignerUpdatePrimitiveTextCommand,
   DesignerUpsertLabelCommand,
   PcbCopperLayerId,
   PcbViaType,
+  PcbFabricatorId,
+  PcbLayerCount,
   PcbLayerId,
   PcbTraceSegmentMode,
   PcbBoardOutline,
@@ -155,7 +161,10 @@ import {
   DrcRunCancelledError,
   resolveDrcRunService,
 } from "./drc/run-service";
+import { readStoredDrcState } from "./drc/stored-state";
+import { drcStaleReason } from "./drc/freshness";
 import { registerAutolayoutRoutes } from "./autolayout/register-routes";
+import { registerRouteProposalRoute } from "./routing/route-proposal";
 import { runErc } from "./erc/erc-engine";
 import { buildBoardSnapshot } from "./pcb/board-snapshot";
 import { cancelRoute, getRouteStatus, submitRoute } from "./autoroute/client";
@@ -783,9 +792,13 @@ function parseUpdatePartPropertiesCommand(
   if (raw.propertiesJson !== undefined && !asRecord(raw.propertiesJson)) {
     throw new ValidationError("command.propertiesJson must be an object");
   }
+  if (raw.propertiesPatch !== undefined && !asRecord(raw.propertiesPatch)) {
+    throw new ValidationError("command.propertiesPatch must be an object");
+  }
   const reference = asString(raw.reference) ?? undefined;
   const value = asString(raw.value) ?? undefined;
   const propertiesJson = asRecord(raw.propertiesJson) ?? undefined;
+  const propertiesPatch = asRecord(raw.propertiesPatch) ?? undefined;
 
   return {
     type: "update_part_properties",
@@ -796,6 +809,7 @@ function parseUpdatePartPropertiesCommand(
       propertiesJson:
         propertiesJson as DesignerUpdatePartPropertiesCommand["propertiesJson"],
     }),
+    ...(propertiesPatch !== undefined && { propertiesPatch }),
   };
 }
 
@@ -856,7 +870,60 @@ function parseRefreshPartFootprintCommand(
       "command.partIds must be a non-empty array of strings",
     );
   }
-  return { type: "refresh_part_footprint", partIds: partIdsRaw };
+  if (raw.footprintIds === undefined) {
+    return { type: "refresh_part_footprint", partIds: partIdsRaw };
+  }
+  const footprintIds = asRecord(raw.footprintIds);
+  if (
+    !footprintIds ||
+    Object.entries(footprintIds).some(
+      ([partId, id]) => !partIdsRaw.includes(partId) || typeof id !== "string",
+    )
+  ) {
+    throw new ValidationError(
+      "command.footprintIds must map ids from partIds to footprint ids",
+    );
+  }
+  return {
+    type: "refresh_part_footprint",
+    partIds: partIdsRaw,
+    footprintIds: footprintIds as Record<string, string>,
+  };
+}
+
+function parseReplacePartCommand(
+  raw: Record<string, unknown>,
+): DesignerReplacePartCommand {
+  const items = Array.isArray(raw.replacements) ? raw.replacements : [];
+  if (items.length === 0) {
+    throw new ValidationError("command.replacements must be a non-empty array");
+  }
+  const replacements = items.map((item: unknown, index) => {
+    const record = asRecord(item);
+    const partId = asString(record?.partId);
+    const componentId = asString(record?.componentId);
+    const pinMap =
+      record?.pinMap === undefined ? undefined : asRecord(record.pinMap);
+    if (
+      !partId ||
+      !componentId ||
+      pinMap === null ||
+      Object.values(pinMap ?? {}).some((pin) => typeof pin !== "string")
+    ) {
+      throw new ValidationError(
+        `command.replacements[${index}] must be { partId, componentId, pinMap? } with pinMap from old to new pin`,
+      );
+    }
+    return {
+      partId,
+      componentId,
+      ...(pinMap ? { pinMap: pinMap as Record<string, string> } : {}),
+    };
+  });
+  if (new Set(replacements.map(({ partId }) => partId)).size < items.length) {
+    throw new ValidationError("command.replacements names a part twice");
+  }
+  return { type: "replace_part", replacements };
 }
 
 function parseDeleteEntityCommand(
@@ -926,13 +993,14 @@ function parseNumberOrNull(value: unknown, field: string): number | null {
 /** The corners of a new wire. Absent or empty means "route it for me". */
 function parseWireCorners(
   value: unknown,
+  field = "command.pointsNm",
 ): Array<{ x: number; y: number }> | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) {
-    throw new ValidationError("command.pointsNm must be an array");
+    throw new ValidationError(`${field} must be an array`);
   }
   const points = value.map((point, index) =>
-    parsePointNm(point, `command.pointsNm[${index}]`),
+    parsePointNm(point, `${field}[${index}]`),
   );
   return points.length > 0 ? points : undefined;
 }
@@ -947,6 +1015,15 @@ function parseConfirmMerge(
   return { confirmMerge: raw.confirmMerge };
 }
 
+function parsePortLead(raw: Record<string, unknown>): { lead?: DesignerPortLead } {
+  if (raw.lead === undefined || raw.lead === null) return {};
+  const lead = asRecord(raw.lead);
+  const pinId = asString(lead?.pinId);
+  if (!pinId) throw new ValidationError("command.lead.pinId must be a string");
+  const pointsNm = parseWireCorners(lead?.pointsNm, "command.lead.pointsNm");
+  return { lead: { pinId, ...(pointsNm ? { pointsNm } : {}) } };
+}
+
 function parsePlaceGndPortCommand(
   raw: Record<string, unknown>,
 ): DesignerPlaceGndPortCommand {
@@ -954,6 +1031,7 @@ function parsePlaceGndPortCommand(
     type: "place_gnd_port",
     positionNm: parsePointNm(raw.positionNm, "command.positionNm"),
     rotationDeg: parseOptionalRotationDeg(raw.rotationDeg),
+    ...parsePortLead(raw),
     ...parseConfirmMerge(raw),
   };
 }
@@ -970,6 +1048,7 @@ function parsePlacePwrPortCommand(
     positionNm: parsePointNm(raw.positionNm, "command.positionNm"),
     rotationDeg: parseOptionalRotationDeg(raw.rotationDeg),
     railText,
+    ...parsePortLead(raw),
     ...parseConfirmMerge(raw),
   };
 }
@@ -986,6 +1065,7 @@ function parsePlaceNetPortalCommand(
     positionNm: parsePointNm(raw.positionNm, "command.positionNm"),
     rotationDeg: parseOptionalRotationDeg(raw.rotationDeg),
     portalText,
+    ...parsePortLead(raw),
     ...parseConfirmMerge(raw),
   };
 }
@@ -1083,30 +1163,43 @@ function parseUpsertLabelCommand(
   };
 }
 
+/** Only the shape is checked here; the executor judges the values, so every caller gets the same refusal. */
 function parsePcbSetBoardSettingsCommand(
   raw: Record<string, unknown>,
 ): DesignerPcbSetBoardSettingsCommand {
-  const widthMm = asNumber(raw.widthMm);
-  const heightMm = asNumber(raw.heightMm);
-  if (widthMm === null || heightMm === null) {
-    throw new ValidationError(
-      "command.widthMm and command.heightMm must be finite numbers",
-    );
+  const optionalNumber = (key: string): number | undefined => {
+    if (raw[key] === undefined) return undefined;
+    const value = asNumber(raw[key]);
+    if (value === null) {
+      throw new ValidationError(`command.${key} must be a finite number`);
+    }
+    return value;
+  };
+  const tracePresets = Array.isArray(raw.tracePresets)
+    ? raw.tracePresets.map(asNumber)
+    : undefined;
+  if (
+    raw.tracePresets !== undefined &&
+    (tracePresets === undefined || tracePresets.includes(null))
+  ) {
+    throw new ValidationError("command.tracePresets must be an array of numbers");
   }
-  if (widthMm <= 0 || heightMm <= 0) {
-    throw new ValidationError(
-      "command.widthMm and command.heightMm must be positive",
-    );
+  if (raw.fabricator !== undefined && asString(raw.fabricator) === null) {
+    throw new ValidationError("command.fabricator must be a string");
   }
-  const centerMm =
-    raw.centerMm === undefined
-      ? undefined
-      : parsePointMm(raw.centerMm, "command.centerMm");
   return {
     type: "pcb_set_board_settings",
-    widthMm,
-    heightMm,
-    ...(centerMm ? { centerMm } : {}),
+    widthMm: optionalNumber("widthMm"),
+    heightMm: optionalNumber("heightMm"),
+    centerMm:
+      raw.centerMm === undefined
+        ? undefined
+        : parsePointMm(raw.centerMm, "command.centerMm"),
+    layerCount: optionalNumber("layerCount") as PcbLayerCount | undefined,
+    fabricator: raw.fabricator as PcbFabricatorId | undefined,
+    solderMaskExpansionMm: optionalNumber("solderMaskExpansionMm"),
+    solderPasteExpansionMm: optionalNumber("solderPasteExpansionMm"),
+    tracePresets: tracePresets as number[] | undefined,
   };
 }
 
@@ -1404,6 +1497,66 @@ function parsePcbFlipPlacementsCommand(
   return { type: "pcb_flip_placements", placementIds };
 }
 
+/** Far beyond any board; a name out there is a unit mistake. */
+const MAX_REFERENCE_TEXT_OFFSET_MM = 1_000;
+const MAX_REFERENCE_TEXT_HEIGHT_MM = 50;
+
+function parsePcbSetReferenceTextsCommand(
+  raw: Record<string, unknown>,
+): DesignerPcbSetReferenceTextsCommand {
+  if (!Array.isArray(raw.updates) || raw.updates.length === 0) {
+    throw new ValidationError("command.updates must have at least 1 entry");
+  }
+  const seen = new Set<string>();
+  const updates = raw.updates.map((value, index) => {
+    const path = `command.updates[${index}]`;
+    const update = asRecord(value);
+    const placementId = asString(update?.placementId);
+    if (!update || !placementId) {
+      throw new ValidationError(`${path}.placementId must be a string`);
+    }
+    if (seen.has(placementId)) {
+      throw new ValidationError(`${path}.placementId is listed twice`);
+    }
+    seen.add(placementId);
+    if (update.text === null) return { placementId, text: null };
+    const text = asRecord(update.text);
+    const at = asRecord(text?.atMm);
+    const x = asNumber(at?.x);
+    const y = asNumber(at?.y);
+    const rotationDeg = asNumber(text?.rotationDeg);
+    if (!text || x === null || y === null || rotationDeg === null) {
+      throw new ValidationError(
+        `${path}.text must be null or have atMm {x, y} and rotationDeg`,
+      );
+    }
+    if (Math.max(Math.abs(x), Math.abs(y)) > MAX_REFERENCE_TEXT_OFFSET_MM) {
+      throw new ValidationError(
+        `${path}.text.atMm must lie within ${MAX_REFERENCE_TEXT_OFFSET_MM} mm of the part`,
+      );
+    }
+    const heightMm = text.heightMm === undefined ? undefined : asNumber(text.heightMm);
+    if (heightMm === null || (heightMm !== undefined && !(heightMm > 0 && heightMm <= MAX_REFERENCE_TEXT_HEIGHT_MM))) {
+      throw new ValidationError(
+        `${path}.text.heightMm must be above 0 and at most ${MAX_REFERENCE_TEXT_HEIGHT_MM}`,
+      );
+    }
+    if (text.hidden !== undefined && typeof text.hidden !== "boolean") {
+      throw new ValidationError(`${path}.text.hidden must be a boolean`);
+    }
+    return {
+      placementId,
+      text: {
+        atMm: { x, y },
+        rotationDeg,
+        ...(heightMm === undefined ? {} : { heightMm }),
+        ...(text.hidden ? { hidden: true } : {}),
+      },
+    };
+  });
+  return { type: "pcb_set_reference_texts", updates };
+}
+
 function parseCreateWireCommand(
   raw: Record<string, unknown>,
 ): DesignerCreateWireCommand {
@@ -1420,6 +1573,7 @@ function parseCreateWireCommand(
     sourcePinId,
     targetPinId,
     pointsNm: parseWireCorners(raw.pointsNm),
+    ...parseConfirmMerge(raw),
   };
 }
 
@@ -1655,8 +1809,8 @@ function parsePcbAddTraceViaCommand(
   };
 }
 
-/** Sanity cap per array — a routing session never legitimately exceeds this. */
-const COMMIT_ROUTE_MAX_ITEMS = 500;
+/** Sanity cap per array; the autorouter commits a whole board at once. */
+const COMMIT_ROUTE_MAX_ITEMS = DESIGNER_BATCH_MAX_COMMANDS;
 
 function parsePcbCommitRouteCommand(
   raw: Record<string, unknown>,
@@ -1854,6 +2008,38 @@ function parsePcbUpdateTraceGeometryCommand(
   };
 }
 
+function parsePcbMoveCopperCommand(
+  raw: Record<string, unknown>,
+): DesignerPcbMoveCopperCommand {
+  if (!Array.isArray(raw.traces) || !Array.isArray(raw.vias)) {
+    throw new ValidationError("command.traces and command.vias must be arrays");
+  }
+  if (raw.traces.length + raw.vias.length === 0) {
+    throw new ValidationError("command must move at least one trace or via");
+  }
+  const traces = raw.traces.map((item, i) => {
+    const field = `command.traces[${i}]`;
+    const record = asRecord(item);
+    const traceId = asString(record?.traceId);
+    if (!record || !traceId) throw new ValidationError(`${field}.traceId must be a string`);
+    if (!Array.isArray(record.pointsNm) || record.pointsNm.length < 2) {
+      throw new ValidationError(`${field}.pointsNm must have at least 2 points`);
+    }
+    return {
+      traceId,
+      pointsNm: record.pointsNm.map((point, j) => parsePointNm(point, `${field}.pointsNm[${j}]`)),
+    };
+  });
+  const vias = raw.vias.map((item, i) => {
+    const field = `command.vias[${i}]`;
+    const record = asRecord(item);
+    const viaId = asString(record?.viaId);
+    if (!record || !viaId) throw new ValidationError(`${field}.viaId must be a string`);
+    return { viaId, centerMm: parsePointMm(record.centerMm, `${field}.centerMm`) };
+  });
+  return { type: "pcb_move_copper", traces, vias, ...parseLegality(raw) };
+}
+
 function parsePcbUpdateTraceCommand(
   raw: Record<string, unknown>,
 ): DesignerPcbUpdateTraceCommand {
@@ -1872,8 +2058,15 @@ function parsePcbUpdateTraceCommand(
   if (raw.layer !== undefined) {
     command.layer = parseCopperLayerOrThrow(raw.layer, "command.layer");
   }
-  if (command.widthMm === undefined && command.layer === undefined) {
-    throw new ValidationError("command must change widthMm or layer");
+  if (raw.netId !== undefined) {
+    command.netId = parseNetIdOrNull(raw.netId, "command.netId");
+  }
+  if (
+    command.widthMm === undefined &&
+    command.layer === undefined &&
+    command.netId === undefined
+  ) {
+    throw new ValidationError("command must change widthMm, layer or netId");
   }
   return command;
 }
@@ -1935,6 +2128,9 @@ function parsePcbUpdateViaCommand(
     }
     command.protection = protection as PcbViaProtection;
   }
+  if (raw.netId !== undefined) {
+    command.netId = parseNetIdOrNull(raw.netId, "command.netId");
+  }
   const changes = [
     command.diameterMm,
     command.drillMm,
@@ -1942,6 +2138,7 @@ function parsePcbUpdateViaCommand(
     command.toLayer,
     command.viaType,
     command.protection,
+    command.netId,
   ];
   if (changes.every((change) => change === undefined)) {
     throw new ValidationError("command must change at least one via field");
@@ -2286,6 +2483,7 @@ function parsePcbDeleteFreePadCommand(
   return { type: "pcb_delete_free_pad", freePadId };
 }
 
+/** Edge.Cuts passes on to the command, which says what to do instead. */
 const OVERLAY_LAYERS = new Set<PcbOverlayLayer>([
   "F.SilkS",
   "B.SilkS",
@@ -2313,7 +2511,7 @@ function parseOverlayLayerOrThrow(
     return s as PcbOverlayLayer;
   }
   throw new ValidationError(
-    `${field} must be one of: F.SilkS, B.SilkS, F.Fab, B.Fab, F.CrtYd, B.CrtYd, Edge.Cuts`,
+    `${field} must be one of: F.SilkS, B.SilkS, F.Fab, B.Fab, F.CrtYd, B.CrtYd`,
   );
 }
 
@@ -3013,6 +3211,9 @@ export function parseCommand(
     case "refresh_part_footprint":
       command = parseRefreshPartFootprintCommand(commandRecord);
       break;
+    case "replace_part":
+      command = parseReplacePartCommand(commandRecord);
+      break;
     case "set_pin_electrical_intent":
       command = parsePinElectricalIntentCommand(commandRecord);
       break;
@@ -3064,6 +3265,9 @@ export function parseCommand(
     case "pcb_flip_placements":
       command = parsePcbFlipPlacementsCommand(commandRecord);
       break;
+    case "pcb_set_reference_texts":
+      command = parsePcbSetReferenceTextsCommand(commandRecord);
+      break;
     case "pcb_set_active_layer":
       command = parsePcbSetActiveLayerCommand(commandRecord);
       break;
@@ -3093,6 +3297,9 @@ export function parseCommand(
       break;
     case "pcb_update_trace_geometry":
       command = parsePcbUpdateTraceGeometryCommand(commandRecord);
+      break;
+    case "pcb_move_copper":
+      command = parsePcbMoveCopperCommand(commandRecord);
       break;
     case "pcb_cleanup_pour_traces":
       command = { type: "pcb_cleanup_pour_traces" };
@@ -3332,6 +3539,28 @@ export function registerRoutes(
       throw new NotFoundError(`Design '${designId}' not found`);
     }
     return success({ design });
+  });
+
+  router.post("/designs/:designId/copy", async ({ params, req }) => {
+    const designId = params.getOrThrow("designId");
+    const input = parseUpdateDesignBody(await parseJsonBody<unknown>(req));
+    const copied = await store.copyDesign(designId, input);
+    if (copied.ok) {
+      const { design, droppedWaivers } = copied;
+      return success({ design, droppedWaivers }, 201);
+    }
+    if (copied.code === "DESIGN_NOT_FOUND") {
+      throw new NotFoundError(`Design '${designId}' not found`);
+    }
+    throw new AppError(
+      copied.code === "MIRRORED_IMPORT"
+        ? "This board was imported from KiCad as a mirror image. Import the KiCad project again and copy that."
+        : "Some tracks of this design have no net. Repair them first, then copy the design.",
+      409,
+      "Design cannot be copied",
+      "https://openpcb.dev/problems/design-not-copyable",
+      { code: copied.code },
+    );
   });
 
   router.delete("/designs/:designId", async ({ params }) => {
@@ -3599,7 +3828,9 @@ export function registerRoutes(
       // `?format=zip` returns ZIP bytes; `?format=summary` returns a light
       // manifest (names + sizes + preflight warnings, no file text) for the
       // export dialog's preview; default JSON manifest carries full text so
-      // E2E can inspect contents without re-parsing the archive.
+      // E2E can inspect contents without re-parsing the archive. Each one says
+      // what the last DRC knows about this board.
+      const drc = await readStoredDrcState(ctx, pcb);
       const format = (query.get("format") ?? "json").toLowerCase();
       if (format === "zip") {
         const zip = packZip(bundle.artifacts, new Date(head.updatedAt));
@@ -3610,21 +3841,14 @@ export function registerRoutes(
             "Content-Disposition": `attachment; filename="${bundle.bundleName}.zip"`,
             "X-OpenPCB-Bundle-Name": bundle.bundleName,
             "X-OpenPCB-Warnings": bundle.warnings.length.toString(),
+            "X-OpenPCB-DRC": drc.state,
           },
         });
       }
       if (format === "summary") {
-        return success({
-          bundleName: bundle.bundleName,
-          warnings: bundle.warnings,
-          files: bundle.artifacts.map((artifact) => ({
-            kind: artifact.kind,
-            fileName: artifact.fileName,
-            bytes: artifact.text.length,
-          })),
-        });
+        return success(exportSummary(bundle, drc));
       }
-      return success({ bundle });
+      return success({ bundle, drc });
     },
   );
 
@@ -3783,13 +4007,19 @@ export function registerRoutes(
     });
   });
 
-  // Return the latest *persisted* DRC report (or null if never run). The
-  // report's `revision` is the revision it ran against; the client compares it
-  // to the live projection revision to detect staleness.
+  // Return the latest *persisted* DRC report (or null if never run), with the
+  // reason it no longer describes the design, if there is one. The client reads
+  // this once per design open and after a run; it compares `revision` itself to
+  // follow the edits made since.
   router.get("/designs/:designId/drc", async ({ params }) => {
     const designId = params.getOrThrow("designId");
     const stored = await store.getDrcResult(designId);
-    return success({ report: stored?.report ?? null });
+    const projection = stored && (await store.getPcbProjection(designId));
+    if (!stored || !projection) return success({ report: null });
+    const staleReason = await drcStaleReason(ctx, stored, projection);
+    return success({
+      report: { ...stored.report, ...(staleReason ? { staleReason } : {}) },
+    });
   });
 
   router.post("/designs/:designId/commands", async ({ params, req }) => {
@@ -4104,6 +4334,13 @@ export function registerRoutes(
       },
     );
   } // end cloud.autolayout gate (place)
+
+  registerRouteProposalRoute(router, {
+    loadProjection: (designId) => store.getPcbProjection(designId),
+    designEvents,
+    parseJsonBody,
+    success,
+  });
 
   // ── Cloud Auto Layout: ONE composite job (/v1/layout) → ranked candidates → atomic apply ──
   // Lives in its own subsystem rather than inline here: this file is a known hotspot, and

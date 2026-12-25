@@ -36,6 +36,7 @@ import {
   readNumberToken,
   readPointTagged,
   readYesNoToken,
+  removesUnusedLayers,
   tessellateArcChords,
 } from "./kicad-pcb-common";
 import { parseFootprint } from "./kicad-pcb-footprint";
@@ -91,6 +92,8 @@ export interface ParsedKicadPcb {
   /** Every Edge.Cuts primitive: board `gr_*` first, then footprint `fp_*`. */
   edgeCuts: ParsedKicadPcbEdgePrimitive[];
   setup: ParsedKicadPcbSetup;
+  /** `(general (thickness …))`; null when absent. */
+  boardThicknessMm: number | null;
   /** Edge.Cuts bounding box; null when no outline graphics present. */
   boardOutline: ParsedKicadPcbBoardOutline | null;
   /** Edge.Cuts graphic points assembled into a closed polyline; null when none. */
@@ -200,6 +203,8 @@ export interface ParsedKicadPcbVia {
   /** Net name resolved from the `(net N "name")` table; null when missing. */
   netName: string | null;
   type: "through" | "blind" | "micro";
+  /** It has no ring on a layer where nothing joins it. */
+  removesUnusedLayers: boolean;
 }
 
 /**
@@ -297,7 +302,7 @@ export function parseKicadPcb(source: string): ParsedKicadPcb {
     warnings.push({
       code: "board_outline_missing",
       message:
-        "No Edge.Cuts graphics found; board outline defaults to 100×80 mm.",
+        "The file has no board outline (Edge.Cuts). A rectangle around the copper is used; draw the real one before you order.",
     });
   }
 
@@ -314,6 +319,7 @@ export function parseKicadPcb(source: string): ParsedKicadPcb {
     graphics: parseBoardGraphics(expr),
     edgeCuts: parseEdgeCutPrimitives(expr),
     setup: parseSetup(expr),
+    boardThicknessMm: readNumberToken(findNode(expr, "general"), "thickness"),
     boardOutline,
     boardOutlinePolygon,
     zones,
@@ -406,6 +412,7 @@ function parseVia(
     layers: [layerNames[0]!, layerNames[1]!],
     ...readNetRef(node, netByOrdinal),
     type,
+    removesUnusedLayers: removesUnusedLayers(node),
   };
 }
 
@@ -436,7 +443,7 @@ function parseNetTable(expr: SExpr[]): {
 
 /**
  * Tessellate a KiCad `(arc (start) (mid) (end) ...)` track token into chord
- * segments (up to 16 per 90° of sweep, see `tessellateArcChords`). Width /
+ * segments (at least 16 per 90° of sweep, see `tessellateArcChords`). Width /
  * layer / net are preserved on each chord and `originatedFromArc: true` is
  * flagged for the commit pipeline. A collinear arc is one straight chord; a
  * missing point / width / layer yields no segment.

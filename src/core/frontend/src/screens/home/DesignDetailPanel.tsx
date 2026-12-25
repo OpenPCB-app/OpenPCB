@@ -10,6 +10,8 @@ export interface DesignDetailPanelProps {
   starred: boolean;
   archived: boolean;
   onOpen: () => void;
+  onRename: () => void;
+  onDuplicate: () => void;
   onToggleArchive: () => void;
   onDelete: () => void;
 }
@@ -24,6 +26,8 @@ export function DesignDetailPanel({
   starred,
   archived,
   onOpen,
+  onRename,
+  onDuplicate,
   onToggleArchive,
   onDelete,
 }: DesignDetailPanelProps) {
@@ -49,6 +53,8 @@ export function DesignDetailPanel({
         </Button>
         <ActionsMenu
           archived={archived}
+          onRename={onRename}
+          onDuplicate={onDuplicate}
           onToggleArchive={onToggleArchive}
           onDelete={onDelete}
           className="border border-border-control"

@@ -17,6 +17,7 @@ import type {
   PcbPlacedPart,
   PcbVia,
 } from "../../../sdks/designer";
+import { createDefaultPcbBoardSettings } from "../../../modules/designer/backend/pcb/pcb-defaults";
 import { checkSolderMask } from "../../../shared/drc/checks/solder-mask";
 import { buildDrcContext } from "../../../shared/drc/drc-context";
 import { finalizeReport } from "../../../shared/drc/drc-engine";
@@ -147,7 +148,7 @@ describe("the dam matrix (§4)", () => {
     const fab = report.violations.find((v) => v.code === "FAB_MASK_BRIDGE")!;
     expect(fab.severity).toBe("warning");
     expect(fab.requiredMm).toBe(0.1);
-    expect(fab.message).toContain("reduce solderMaskExpansionMm");
+    expect(fab.message).toContain("reduce the solder-mask expansion");
   });
 
   test("SAME net at the same spacing is a sliver, never a bridge", () => {
@@ -179,6 +180,21 @@ describe("the dam matrix (§4)", () => {
     expect(codes(report)).not.toContain("MASK_BRIDGE");
   });
 
+  test("an unplated drill keeps its footprint mask override after copper removal", () => {
+    const p = part("R1", [
+      { ...pad("1", { x: 0, y: 0 }, 1, 1, { shape: "circle", plated: false, drillDiameterMm: 1.2 }),
+        solderMaskExpansionMm: 0.1 },
+      pad("2", { x: 1.3, y: 0 }, 1, 1),
+    ]);
+    const ctx = buildDrcContext(projection({ placements: [p], padNets: { "R1|2": "nb" }, board: withBridgeRule() }));
+    // Inspect the exact flash before the dam check bounds its arc by chords.
+    for (const face of ["top", "bottom"] as const) {
+      const relief = ctx.maskIndex(face).openings.find((opening) => !opening.copper)!;
+      expect(relief.shape).toEqual({ kind: "circle", diameterMm: 1.4 });
+    }
+    expect(checkSolderMask(ctx).some((row) => row.code === "MASK_SLIVER")).toBe(true);
+  });
+
   test("two OVERLAPPING different-net openings report with measured 0", () => {
     const report = maskReport(
       { placements: [pairPart(-0.05)], padNets: DIFF_NETS },
@@ -191,7 +207,7 @@ describe("the dam matrix (§4)", () => {
     for (const v of report.violations) {
       if (!v.code.includes("BRIDGE")) continue;
       expect(v.measuredMm).toBe(0);
-      expect(v.message).toContain("openings merge — no dam");
+      expect(v.message).toMatch(/^No solder-mask dam between .+: the openings merge \(.+ mm needed\)/);
     }
   });
 
@@ -271,6 +287,15 @@ describe("the dam matrix (§4)", () => {
     ).toEqual([]);
   });
 
+  test("custom fab AND no design rule: openings that merge are still a bridge", () => {
+    const report = maskReport(
+      { placements: [pairPart(-0.02)], padNets: DIFF_NETS },
+      board60({ fabricator: "custom" }),
+    );
+    expect(codes(report)).toEqual(["MASK_BRIDGE"]);
+    expect(report.violations[0]!.measuredMm).toBe(0);
+  });
+
   test("a NEGATIVE expansion widens the dam and clears the pair", () => {
     const b = withBridgeRule({ fabricator: "jlcpcb_2l" });
     // Openings 0.08 apart at +0.075; at −0.075 they are 0.38 apart.
@@ -335,7 +360,7 @@ describe("merged components, not pairs (§4, Astra run 2 #3)", () => {
     expect(codes(report)).toContain("MASK_BRIDGE");
     const v = report.violations.find((x) => x.code === "MASK_BRIDGE")!;
     expect(v.measuredMm).toBe(0);
-    expect(v.message).toContain("openings merge — no dam");
+    expect(v.message).toMatch(/^No solder-mask dam between .+: the openings merge \(.+ mm needed\)/);
     // Anchored on the two DIFFERING-NET copper members, not on the relief.
     expect(v.anchors).toEqual([
       { kind: "freePad", freePadId: "padA" },
@@ -490,6 +515,23 @@ describe("the flashed opening decides drill coverage (Astra run 2 #2)", () => {
   }
 });
 
+describe("the mask expansion of a new board", () => {
+  test("leaves JLCPCB's 0.10 mm dam between 0.3 mm pads of 0.5 mm pitch", () => {
+    const settings = createDefaultPcbBoardSettings("2026-01-01T00:00:00.000Z");
+    expect(settings.solderMaskExpansionMm).toBe(0.05);
+    const pads = [0, 1, 2].map((i) => pad(String(i + 1), { x: i * 0.5, y: 0 }, 0.3, 1));
+    const run = (solderMaskExpansionMm: number) =>
+      codes(
+        maskReport(
+          { placements: [part("U1", pads)], padNets: { "U1|1": "na", "U1|2": "nb", "U1|3": "nc" } },
+          { ...board60({ fabricator: "jlcpcb_2l" }), solderMaskExpansionMm },
+        ),
+      );
+    expect(run(settings.solderMaskExpansionMm)).toEqual([]);
+    expect(run(0.075)).toEqual(["FAB_MASK_BRIDGE", "FAB_MASK_BRIDGE"]);
+  });
+});
+
 describe("FAB_MASK_TO_COPPER (§4)", () => {
   const jlc = () => board60({ fabricator: "jlcpcb_2l" });
 
@@ -507,6 +549,48 @@ describe("FAB_MASK_TO_COPPER (§4)", () => {
       );
     expect(codes(at(0.73))).toEqual(["FAB_MASK_TO_COPPER"]); // 0.055
     expect(codes(at(0.8))).toEqual([]); // 0.125
+    // Half a micron short of the row does not read as equal to it.
+    expect(at(0.7645).violations[0]!.message).toContain("0.0895 mm from a trace < JLCPCB 2-layer min 0.0900 mm");
+  });
+
+  test("the message tells a possible bridge from copper of the same net", () => {
+    const message = (netId: string | null) =>
+      maskReport(
+        {
+          placements: [part("R1", [pad("1", { x: 0, y: 0 }, 1, 1)])],
+          traces: [trace("t", netId, [[0.65, -3], [0.65, 3]])],
+          padNets: { "R1|1": "na" },
+          netNames: { na: "GND", nb: "SDA" },
+        },
+        jlc(),
+      ).violations[0]!.message;
+    expect(message("na")).toBe(
+      "Solder-mask opening exposes a trace (JLCPCB 2-layer min 0.090 mm away); both are GND, so this is no short, but solder can flow onto the bared copper",
+    );
+    expect(message("nb")).toEndWith("; solder can bridge GND and SDA");
+    expect(message(null)).toEndWith("; solder can bridge GND and unassigned");
+  });
+
+  test("a fab without the row: an opening over a foreign trace is a bridge", () => {
+    const at = (x: number, net: string, b: PcbBoardSettings) =>
+      maskReport(
+        {
+          placements: [part("R1", [pad("1", { x: 0, y: 0 }, 1, 1)])],
+          traces: [trace("t", net, [[x, -3], [x, 3]])],
+          padNets: { "R1|1": "na" },
+        },
+        b,
+      );
+    for (const fabricator of ["custom", "pcbway_std"] as const) {
+      const b = board60({ fabricator });
+      const [found, ...others] = at(0.66, "nb", b).violations;
+      expect(others).toEqual([]);
+      expect(found!.code).toBe("MASK_BRIDGE");
+      expect(found!.anchors).toContainEqual({ kind: "trace", traceId: "t" });
+      // 0.005 mm of mask over the trace, and copper of the pad's own net.
+      expect(codes(at(0.68, "nb", b))).toEqual([]);
+      expect(codes(at(0.66, "na", b))).toEqual([]);
+    }
   });
 
   test("net equality is NOT an exemption (Astra run 1 #10)", () => {
@@ -532,6 +616,28 @@ describe("FAB_MASK_TO_COPPER (§4)", () => {
       jlc(),
     );
     expect(codes(report)).toEqual([]);
+  });
+
+  test("a route is one strip of copper, also where its width changes near the pad", () => {
+    // The end of the 0.9 mm track reaches x = 0.55: past the pad's edge at 0.5,
+    // and into the opening, which ends at 0.575.
+    const near = (wide: [number, number][]) =>
+      codes(
+        maskReport(
+          {
+            placements: [part("R1", [pad("1", { x: 0, y: 0 }, 1, 0.3)])],
+            traces: [
+              trace("neck", "na", [[0, 0], [1, 0]]),
+              trace("wide", "na", wide, { widthMm: 0.9 }),
+            ],
+            padNets: { "R1|1": "na" },
+          },
+          jlc(),
+        ),
+      );
+    expect(near([[1, 0], [5, 0]])).toEqual([]);
+    // One that only passes the end of the neck is another strip.
+    expect(near([[1, -3], [1, 3]])).toEqual(["FAB_MASK_TO_COPPER"]);
   });
 
   test("… and so is a DIFFERENT-net trace that touches the pad", () => {

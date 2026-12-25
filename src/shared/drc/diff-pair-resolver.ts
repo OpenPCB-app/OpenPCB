@@ -1,4 +1,4 @@
-import type { PcbDiffPair } from "../../sdks/designer";
+import type { PcbBoardSettings, PcbDiffPair, PcbNetClass } from "../../sdks/designer";
 
 /**
  * The ONE differential-pair identity (SI contract 14 §5). Explicit
@@ -70,18 +70,23 @@ export interface DiffPairResolution {
 
 /**
  * Ordered suffix pairs (positive, negative), longest first so `_+` is tried
- * before the bare trailing `+`.
+ * before the bare trailing `+`. `_DP` / `_DN` are the data lines of a USB or
+ * MIPI pair (`USB_DP`); a bare `P` / `N` would also pair `VIP` with `VIN`.
  */
 const SUFFIX_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["_DP", "_DN"],
   ["_P", "_N"],
   ["_+", "_-"],
   ["+", "-"],
 ];
 
+/** `V+` / `V-`, `VCC+` / `VCC-`: the two supplies of an amplifier, no signal pair. */
+const SUPPLY_NAME = /^V(CC|DD|EE|S)?[+-]$/i;
+
+/** The stem of a pair name with this suffix; null when it is no pair name. */
 function stripSuffix(name: string, suffix: string): string | null {
-  return name.toUpperCase().endsWith(suffix.toUpperCase())
-    ? name.slice(0, name.length - suffix.length)
-    : null;
+  if (!name.toUpperCase().endsWith(suffix) || SUPPLY_NAME.test(name)) return null;
+  return name.slice(0, name.length - suffix.length) || null;
 }
 
 /**
@@ -99,7 +104,7 @@ export function diffPairPartnerName(name: string): string | null {
       [neg, pos],
     ] as const) {
       const base = stripSuffix(trimmed, from);
-      if (base === null || base.length === 0) continue;
+      if (base === null) continue;
       // Case-preserving: keep the author's spelling of the suffix wherever the
       // suffix has a case at all (`_p` → `_n`, `_P` → `_N`, `+` → `-`).
       const written = trimmed.slice(trimmed.length - from.length);
@@ -213,12 +218,12 @@ export function resolveDiffPairsFull(
     const name = rawName.trim();
     for (const [pos, neg] of SUFFIX_PAIRS) {
       const baseP = stripSuffix(name, pos);
-      if (baseP !== null && baseP.length > 0) {
+      if (baseP !== null) {
         pushCandidate(posCandidates, `${baseP.toUpperCase()}|${pos}|${neg}`, netId);
         break;
       }
       const baseN = stripSuffix(name, neg);
-      if (baseN !== null && baseN.length > 0) {
+      if (baseN !== null) {
         pushCandidate(negCandidates, `${baseN.toUpperCase()}|${pos}|${neg}`, netId);
         break;
       }
@@ -266,6 +271,66 @@ export function resolveDiffPairs(
   netNames: Record<string, string>,
 ): ResolvedDiffPair[] {
   return resolveDiffPairsFull(explicit, netNames).pairs;
+}
+
+type TargetGap =
+  | { kind: "gap"; mm: number }
+  | { kind: "none" }
+  | { kind: "conflict"; detail: string };
+
+/**
+ * The pair's target gap (contract §4.2): the pair's own `gapMm`, else the two
+ * members' class `diffPairGapMm` WHEN THEY AGREE. Two classes that disagree —
+ * a different number, or one class declaring nothing at all — are two rules
+ * over one pair, so nothing is judged rather than one member being measured
+ * against a rule its own class never stated.
+ */
+export function resolveTargetGap(
+  dp: ResolvedDiffPair,
+  classOf: (netId: string) => PcbNetClass | null,
+): TargetGap {
+  if (dp.gapMm !== undefined) return { kind: "gap", mm: dp.gapMm };
+  const p = classOf(dp.pNetId)?.diffPairGapMm;
+  const n = classOf(dp.nNetId)?.diffPairGapMm;
+  if (p === undefined && n === undefined) return { kind: "none" };
+  if (p === undefined || n === undefined) {
+    return {
+      kind: "conflict",
+      detail: "only one of its nets' classes declares a diff-pair gap",
+    };
+  }
+  if (p !== n) {
+    return {
+      kind: "conflict",
+      detail: `its nets' classes declare different diff-pair gaps (${p.toFixed(3)} vs ${n.toFixed(3)} mm)`,
+    };
+  }
+  return { kind: "gap", mm: p };
+}
+
+/**
+ * The gaps the designer states for the pairs of a board: per net, its partner
+ * and the gap. Two nets of a pair may come that close to each other, whatever
+ * their classes keep from other copper (rule-semantics contract 05 §4.1).
+ */
+export function pairGapByNet(
+  board: Pick<PcbBoardSettings, "diffPairs" | "netClasses">,
+  netNames: Record<string, string>,
+  classOf: (netId: string) => PcbNetClass | null,
+): ReadonlyMap<string, { partnerNetId: string; gapMm: number }> {
+  const out = new Map<string, { partnerNetId: string; gapMm: number }>();
+  const isStated =
+    board.diffPairs?.some(({ gapMm }) => gapMm !== undefined) ||
+    board.netClasses.some(({ diffPairGapMm }) => diffPairGapMm !== undefined);
+  if (!isStated) return out;
+  for (const pair of resolveDiffPairs(board.diffPairs, netNames)) {
+    const target = resolveTargetGap(pair, classOf);
+    if (target.kind !== "gap") continue;
+    const { pNetId, nNetId } = pair;
+    out.set(pNetId, { partnerNetId: nNetId, gapMm: target.mm });
+    out.set(nNetId, { partnerNetId: pNetId, gapMm: target.mm });
+  }
+  return out;
 }
 
 function pushCandidate(

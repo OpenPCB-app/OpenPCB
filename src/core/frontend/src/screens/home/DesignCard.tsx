@@ -6,7 +6,6 @@ import {
   Check,
   CircleDashed,
   Copy,
-  Download,
   MoreHorizontal,
   Pencil,
   Star,
@@ -44,6 +43,8 @@ interface DesignCardProps {
   archived: boolean;
   onOpen: () => void;
   onToggleStar: () => void;
+  onRename: () => void;
+  onDuplicate: () => void;
   onToggleArchive: () => void;
   onDelete: () => void;
 }
@@ -66,7 +67,7 @@ export function DrcPill({ status }: { status?: DesignerDrcStatus | null }) {
       <Pill
         tone="neutral"
         icon={<CircleDashed className="h-3 w-3" />}
-        title={`DRC last ran at r${status.ranAtRevision}; board has changed`}
+        title={`DRC last ran at r${status.ranAtRevision}. The design or the DRC checks changed since then.`}
         className="text-text-secondary"
       >
         DRC stale
@@ -96,10 +97,15 @@ export function DrcPill({ status }: { status?: DesignerDrcStatus | null }) {
 
 export function ActionsMenu({
   archived,
+  onRename,
+  onDuplicate,
   onToggleArchive,
   onDelete,
   className,
-}: Pick<DesignCardProps, "archived" | "onToggleArchive" | "onDelete"> & {
+}: Pick<
+  DesignCardProps,
+  "archived" | "onRename" | "onDuplicate" | "onToggleArchive" | "onDelete"
+> & {
   className?: string;
 }) {
   return (
@@ -119,15 +125,11 @@ export function ActionsMenu({
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent onClick={(e) => e.stopPropagation()}>
-        {/* No backend endpoint yet — disabled with tooltip (Coming soon). */}
-        <DropdownMenuItem disabled title="Coming soon">
-          <Pencil className="h-3.5 w-3.5" /> Rename
+        <DropdownMenuItem onSelect={onRename}>
+          <Pencil className="h-3.5 w-3.5" /> Rename…
         </DropdownMenuItem>
-        <DropdownMenuItem disabled title="Coming soon">
+        <DropdownMenuItem onSelect={onDuplicate}>
           <Copy className="h-3.5 w-3.5" /> Duplicate
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled title="Coming soon">
-          <Download className="h-3.5 w-3.5" /> Export…
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem

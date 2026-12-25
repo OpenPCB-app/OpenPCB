@@ -219,11 +219,13 @@ it("conflict retains failed and unsent edits without replay after refresh", asyn
   expect(workspace.state.commandQueue?.retained).toHaveLength(2);
 });
 
-it("coalesces repeated Undo while queued behind a write", async () => {
+it("queues every Undo behind a pending write, one step per press", async () => {
   const first = deferred<DesignerDispatchResult>();
   api.dispatch.mockReturnValueOnce(first.promise);
-  api.undo.mockResolvedValue({ ok: true, revision: 17, history });
-  api.getSchematicProjection.mockResolvedValue(projection("a", 17));
+  api.undo
+    .mockResolvedValueOnce({ ok: true, revision: 17, history })
+    .mockResolvedValueOnce({ ok: true, revision: 18, history });
+  api.getSchematicProjection.mockResolvedValue(projection("a", 18));
   let done!: Promise<unknown>;
   await act(async () => {
     const move = workspace.actions.dispatchCommand({
@@ -241,8 +243,8 @@ it("coalesces repeated Undo while queued behind a write", async () => {
     first.resolve({ ok: true, revision: 16, createdEntityId: null });
     await done;
   });
-  expect(api.undo).toHaveBeenCalledTimes(1);
-  expect(workspace.state.commandQueue?.revision).toBe(17);
+  expect(api.undo.mock.calls.map((call) => call[2])).toEqual([16, 17]);
+  expect(workspace.state.commandQueue?.revision).toBe(18);
 });
 
 it("a malformed batch never partially dispatches", async () => {
@@ -281,6 +283,30 @@ it("explicit conflict reapply reads the new revision and uses a new command ID",
     api.dispatch.mock.calls[1][1].commandId,
   );
   expect(workspace.state.commandQueue?.retained).toEqual([]);
+});
+
+it("a message about a refused edit goes away with the next edit, undo or redo", async () => {
+  api.dispatch.mockResolvedValue({ ok: true, revision: 16, createdEntityId: null });
+  api.undo.mockResolvedValue({ ok: true, revision: 17 });
+  api.redo.mockResolvedValue({ ok: true, revision: 18 });
+  const refused = () => act(async () => workspace.actions.setError("Edit rejected"));
+  await refused();
+  await act(async () => {
+    await workspace.actions.dispatchCommand({
+      type: "pcb_set_view_state",
+      patch: { activeLayer: "B.Cu" },
+    });
+  });
+  expect(workspace.state.error).toBe("Edit rejected");
+  await act(async () => {
+    await workspace.actions.dispatchCommand({ type: "rotate_part", partId: "r1", rotationDeg: 90 });
+  });
+  expect(workspace.state.error).toBeNull();
+  for (const step of ["undo", "redo"] as const) {
+    await refused();
+    await act(async () => workspace.actions[step]());
+    expect(workspace.state.error).toBeNull();
+  }
 });
 
 it("an uncertain transport failure cannot be reapplied", async () => {

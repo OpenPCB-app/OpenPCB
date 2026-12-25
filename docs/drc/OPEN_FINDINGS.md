@@ -73,7 +73,7 @@ have an owner.
 | S15-6 | Five literal `1.6`s bypass `DEFAULT_BOARD_THICKNESS_MM` (`pcb-defaults.ts`, the assistant read tool, `PcbBoardPanel.tsx`, `PcbDesignRulesDialog.tsx` ×2). Same value today. | OPEN | S15b |
 | S15-7 | KiCad board import never reads `(general (thickness))` or `(setup (stackup …))` and drops the parsed layer `type` (`kicad-pcb-parser.ts`, `import/kicad-project/inspect.ts`) — every imported board is 1.6 mm, which feeds `VIA_ASPECT_RATIO` and the through-via length of contract 14 §2.5. | OPEN | S15b |
 | S15-8 | No stack-up model: inner-layer via traversal and every non-through via are `NET_LENGTH_UNDEFINED (via)` (contract 14 §10). | OPEN by design until the stack-up exists | S15b (contract 15 §4) |
-| S15-10 | `TRACE_CURRENT_WIDTH` judges inner layers at `innerCopperWeightOz ?? copperWeightOz ?? 1` (13 §5). JLCPCB builds inner layers at 0.5 oz by default (`docs/pcb-hardening/sources/jlcpcb-stackup-2026-09-18.md` §3), so a multilayer JLCPCB board left at defaults is judged at 1 oz inner — OPTIMISTIC for the current check. A stated assumption of contract 13, not a code defect; the fix is a sourced per-fab inner default or the declared stack-up. | OPEN | S15b |
+| S15-10 | `TRACE_CURRENT_WIDTH` judged inner layers at the OUTER copper weight when the board declared no inner one. JLCPCB builds inner layers at 0.5 oz by default (`docs/pcb-hardening/sources/jlcpcb-stackup-2026-09-18.md` §3), so the check was OPTIMISTIC on a multilayer JLCPCB board. | CLOSED: the inner weight falls back to the preset's `defaultInnerCopperOz`, else 1 oz, never to the outer weight (13 §5; `drc-fab-tier.test.ts`). The automatic router uses the same rule. | — |
 | S15-9 | `PcbViewState.alignmentGuidesVisible` is declared and the frontend persists it (`pcb-view-store.ts` `persistPatch`), but `parseViewState` has no arm for it — the per-design alignment-guides toggle is discarded on every read (found by the S15 implementer; a KNOWN key, so the carry-over rightly does not rescue it). | OPEN (UI state only) | UI backlog |
 
 ---
@@ -385,7 +385,7 @@ chosen* are the part that must survive:
 |---|---|---|---|
 | Minimums | `below(v, limit)` = `v < limit − 1e-6` | Manufacturability minimums, board checks | Exact-spec geometry passes; sub-nanometre float noise forgiven |
 | Clearance | `gap < required − GEOM_EPS_MM` (0.5 nm grace, S6 — `clearanceViolated` in `tolerance.ts`) | All copper clearance pairs, copper-to-edge, copper-to-hole (S7) | Exact equality passes, including the derived-float case `0.3 − (0.1 + 0.1)` that the former bare `<` failed; a 1 nm deficit still errors |
-| Fab capability | `below(gap, fabMin)` = the minimums regime | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, the fab validators | Recorded in S7 (`06-batch-drc-contract.md` §5): the FAB tier never moved to the clearance regime — this table used to say it had |
+| Fab capability | `below(gap, fabMin)` = the minimums regime | `FAB_CLEARANCE`, `FAB_HOLE_TO_HOLE`, `FAB_HOLE_TO_COPPER`, the fab validators | Recorded in S7 (`06-batch-drc-contract.md` §5): the FAB tier never moved to the clearance regime — this table used to say it had |
 | Short | `gap <= SHORT_EPS_MM` (1e-4), **inclusive** | Short tier | A gap of exactly 1e-4 mm is a short |
 | Fab validators | bare `<` / `>`, no epsilon | Fab preset comparisons | Produced a real false positive on a derived float |
 
@@ -779,7 +779,7 @@ conductor formula `A(mil²) = (I / (k · ΔT^b))^(1/c)` with `width = A / thickn
 | `c` | 0.725 |
 | `designRules.electrical.tempRiseC` | 10 |
 | `designRules.electrical.copperWeightOz` | 1 |
-| `designRules.electrical.innerCopperWeightOz` | falls back to `copperWeightOz`, then 1 |
+| `designRules.electrical.innerCopperWeightOz` | the fabricator's default where one is known (0.5 for `jlcpcb_4l`), else 1 |
 
 Assumptions (13 §1.3, §2, §5). Each verdict names the inputs it used and the choices it made: a
 `CREEPAGE_DISTANCE` row names the differential Δ, the conductor column, the exposure decision

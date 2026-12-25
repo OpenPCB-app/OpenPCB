@@ -6,6 +6,7 @@ import type { ContextResolver } from "../context-resolver";
 import type { NativeContextStore } from "./native-context-store";
 import { createNativeMcpContributor } from "./native-mcp-tools";
 import type { ProposalWaits } from "./native-mcp-proposals";
+import { withImages, type McpImages } from "./native-mcp-images";
 import { createNativeContextProvider } from "./native-verification";
 import type { NativeMcpActors, NativeMcpSettings } from "./native-mcp-actors";
 import { listMcpResources, readMcpResource } from "../mcp/resources";
@@ -34,6 +35,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
   // The framework mints the session id after it resolves the scope; the request's headers link the two.
   const openedChats = new WeakMap<Headers, string>();
   const waits: ProposalWaits = new Map();
+  const images: McpImages = new Map();
   const dispose = async () => {
     retiring ??= handler;
     handler = undefined;
@@ -55,7 +57,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
         if (nextKey === key || closed) return;
         await dispose();
         if (closed) return;
-        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings, openedChats, waits);
+        if (settings.mcpEnabled && token) handler = buildHandler(options, token, settings, { openedChats, waits, images });
         bearer = token;
         key = nextKey;
       });
@@ -73,7 +75,7 @@ export function createNativeMcpEndpoint(options: NativeMcpEndpointOptions) {
         try { options.actors.register(sessionId, chatId); }
         catch { await endSession(sessionId); }
       }
-      return response;
+      return request.method === "POST" ? withImages(response, images) : response;
     },
     /** Authority ends before the first await; ending the session makes the client's next call a 404. */
     async closeChat(chatId: string): Promise<void> {
@@ -101,7 +103,7 @@ function revokeEndpointActors(options: NativeMcpEndpointOptions): void {
 }
 
 function buildHandler(options: NativeMcpEndpointOptions, token: string, settings: NativeMcpSettings,
-  openedChats: WeakMap<Headers, string>, waits: ProposalWaits): McpServerHandler {
+  { openedChats, waits, images }: { openedChats: WeakMap<Headers, string>; waits: ProposalWaits; images: McpImages }): McpServerHandler {
   const writesEnabled = settings.mcpAllowWrites && !options.readOnly;
   const guard: ToolGuard = {
     isVisible: ({ tool }) => tool.effect === "read" || writesEnabled,
@@ -110,7 +112,7 @@ function buildHandler(options: NativeMcpEndpointOptions, token: string, settings
       ? { allowed: true } : { allowed: false, reason: "MCP_ACTOR_DENIED" },
   };
   const source = createStagedToolSource({
-    contributors: [createNativeMcpContributor({ ...options, waits, store: options.host.store, proposals: options.host.proposals, readOnly: !writesEnabled })],
+    contributors: [createNativeMcpContributor({ ...options, waits, images, store: options.host.store, proposals: options.host.proposals, readOnly: !writesEnabled })],
     context: createNativeContextProvider(options.contextResolver), guards: [guard], writePolicy: options.host.policy,
     limits: resolveToolLimits({ preference: "large" }), clock: defaultClock, ids: defaultIds,
   });

@@ -27,16 +27,19 @@ export const FIXTURE_TS = "2026-01-01T00:00:00.000Z";
 export const MM = 1_000_000;
 
 /**
- * Fixtures are FLOOR-FREE (rule-semantics contract §12 item 5): new boards get
- * `minimums.clearanceMm = 0.1`, but every DRC fixture and every golden was
- * written before the floor existed and must keep resolving at exactly the
- * value its own rules state. A fixture that wants the floor sets it explicitly.
+ * Fixtures lack the two values only NEW boards get (rule-semantics contract §12
+ * item 5): `minimums.clearanceMm` and `clearance.copperToHoleMm`. Every DRC
+ * fixture and every golden was written before them and must keep resolving at
+ * exactly the value its own rules state. A fixture that wants one sets it.
  */
-function withoutClearanceFloor(settings: PcbBoardSettings): PcbBoardSettings {
+function withoutNewBoardRules(settings: PcbBoardSettings): PcbBoardSettings {
   const { clearanceMm: _floor, ...minimums } = settings.designRules.minimums;
+  const { copperToHoleMm: _hole, ...clearance } =
+    settings.designRules.clearance;
   return {
     ...settings,
-    designRules: { ...settings.designRules, minimums },
+    solderMaskExpansionMm: 0.075,
+    designRules: { ...settings.designRules, clearance, minimums },
   };
 }
 
@@ -44,7 +47,7 @@ export function board(
   overrides: Partial<PcbBoardSettings> = {},
 ): PcbBoardSettings {
   return {
-    ...withoutClearanceFloor(createDefaultPcbBoardSettings(FIXTURE_TS)),
+    ...withoutNewBoardRules(createDefaultPcbBoardSettings(FIXTURE_TS)),
     ...overrides,
   };
 }
@@ -61,7 +64,7 @@ export function boardWithRules(rules: {
   drcRules?: PcbDrcRule[];
   outline?: PcbBoardSettings["outline"];
 }): PcbBoardSettings {
-  const base = withoutClearanceFloor(createDefaultPcbBoardSettings(FIXTURE_TS));
+  const base = withoutNewBoardRules(createDefaultPcbBoardSettings(FIXTURE_TS));
   return {
     ...base,
     ...(rules.drcRules !== undefined ? { drcRules: rules.drcRules } : {}),

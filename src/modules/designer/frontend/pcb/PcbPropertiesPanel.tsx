@@ -9,11 +9,12 @@ import {
   Type,
 } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import type { DesignerPcbProjection } from "../../../../sdks";
+import type { DesignerCommand, DesignerPcbProjection, PcbTrace, PcbVia } from "../../../../sdks";
 import { PanelSectionHeader } from "@shared/frontend/ui/panel-section-header";
 import { PropertyGrid, PropertyRow } from "@shared/frontend/ui/property-grid";
 import { TableHeaderRow, TableRow } from "@shared/frontend/ui/data-table";
 import {
+  CopperNetRow,
   FreeHolePanel,
   FreePadPanel,
   KeepoutPanel,
@@ -24,6 +25,8 @@ import {
   ZonePanel,
   type PcbInspectorSelection,
 } from "./PcbSelectionInspector";
+import { layerName } from "./pcb-layer-name";
+import { PartNameControls } from "./PcbReferenceTextControls";
 import type { PcbSelection } from "./pcb-selection";
 
 const PAD_COLS = "32px 1fr 88px";
@@ -40,13 +43,23 @@ interface PcbPropertiesPanelProps {
    * the designer shell passes the schematic projection's map through.
    */
   partValues: ReadonlyMap<string, string>;
-  onUpdateTrace(id: string, patch: { widthMm: number }): Promise<unknown>;
+  viewedFromBottom: boolean;
+  onEditPartName(command: DesignerCommand): Promise<boolean>;
+  onUpdateTrace(
+    id: string,
+    patch: { widthMm?: number; netId?: string | null },
+  ): Promise<unknown>;
   onDeleteTrace(id: string): Promise<void>;
   onUpdateVia(
     id: string,
-    patch: { diameterMm?: number; drillMm?: number },
+    patch: { diameterMm?: number; drillMm?: number; netId?: string | null },
   ): Promise<unknown>;
   onDeleteVia(id: string): Promise<void>;
+  /** Puts several traces and vias on one net, as one undo step. */
+  onChangeCopperNet(
+    items: { traces: PcbTrace[]; vias: PcbVia[] },
+    netId: string | null,
+  ): Promise<unknown>;
   onUpdateFreeHole(id: string, patch: { drillMm?: number }): Promise<void>;
   onDeleteFreeHole(id: string): Promise<void>;
   onUpdateFreePad(
@@ -63,7 +76,7 @@ interface PcbPropertiesPanelProps {
     >[0],
   ): Promise<void>;
   onDeleteOverlayText(id: string): Promise<void>;
-  /** Nets available to a zone, in the same order the pour pickers use. */
+  /** Nets to choose from, in the same order the pour pickers use. */
   nets: ReadonlyArray<{ id: string; name: string }>;
   onUpdateZone(
     id: string,
@@ -116,10 +129,13 @@ export function PcbPropertiesPanel({
   boardPanel,
   inspectorSelection,
   partValues,
+  viewedFromBottom,
+  onEditPartName,
   onUpdateTrace,
   onDeleteTrace,
   onUpdateVia,
   onDeleteVia,
+  onChangeCopperNet,
   onUpdateFreeHole,
   onDeleteFreeHole,
   onUpdateFreePad,
@@ -162,7 +178,7 @@ export function PcbPropertiesPanel({
             <TracePanel
               key={inspectorSelection.trace.id}
               trace={inspectorSelection.trace}
-              netName={netNameOf(inspectorSelection.trace.netId)}
+              nets={nets}
               onUpdate={(patch) =>
                 onUpdateTrace(inspectorSelection.trace.id, patch)
               }
@@ -181,7 +197,7 @@ export function PcbPropertiesPanel({
             <ViaPanel
               key={inspectorSelection.via.id}
               via={inspectorSelection.via}
-              netName={netNameOf(inspectorSelection.via.netId)}
+              nets={nets}
               onUpdate={(patch) => onUpdateVia(inspectorSelection.via.id, patch)}
               onDelete={() => onDeleteVia(inspectorSelection.via.id)}
             />
@@ -228,13 +244,7 @@ export function PcbPropertiesPanel({
             <DockHeader
               icon={<Type />}
               title={inspectorSelection.text.text}
-              kind={
-                inspectorSelection.text.layer === "F.SilkS"
-                  ? "Top Overlay"
-                  : inspectorSelection.text.layer === "B.SilkS"
-                    ? "Bottom Overlay"
-                    : inspectorSelection.text.layer
-              }
+              kind={layerName(inspectorSelection.text.layer)}
             />
             <OverlayTextPanel
               text={inspectorSelection.text}
@@ -256,7 +266,7 @@ export function PcbPropertiesPanel({
                   ? "Board zone"
                   : "Zone")
               }
-              kind={inspectorSelection.zone.layer}
+              kind={layerName(inspectorSelection.zone.layer)}
             />
             <ZonePanel
               zone={inspectorSelection.zone}
@@ -275,7 +285,7 @@ export function PcbPropertiesPanel({
             <DockHeader
               icon={<Ban />}
               title={inspectorSelection.keepout.name ?? "Keepout"}
-              kind={inspectorSelection.keepout.layers.join(", ")}
+              kind={inspectorSelection.keepout.layers.map(layerName).join(", ")}
             />
             <KeepoutPanel
               keepout={inspectorSelection.keepout}
@@ -329,11 +339,6 @@ export function PcbPropertiesPanel({
             <PropertyRow label="Layer">
               <LayerValue layer={placement.layer} />
             </PropertyRow>
-            <PropertyRow label="Side">
-              {placement.layer === "B.Cu" || placement.mirrored
-                ? "Bottom"
-                : "Top"}
-            </PropertyRow>
           </PropertyGrid>
           <PanelSectionHeader variant="uppercase" title="Location" />
           <PropertyGrid>
@@ -347,6 +352,12 @@ export function PcbPropertiesPanel({
               {placement.rotationDeg.toFixed(1)}
             </PropertyRow>
           </PropertyGrid>
+          <PartNameControls
+            projection={projection}
+            placement={placement}
+            viewedFromBottom={viewedFromBottom}
+            onEdit={onEditPartName}
+          />
           <PanelSectionHeader
             variant="uppercase"
             title="Pads"
@@ -387,8 +398,11 @@ export function PcbPropertiesPanel({
     }
   }
 
-  // 3. Several items → counts by kind.
+  // 3. Several items → counts by kind, and the net when all of it is copper.
   if (total >= 1) {
+    const traces = projection.traces.filter((t) => selection.traceIds.has(t.id));
+    const vias = projection.vias.filter((v) => selection.viaIds.has(v.id));
+    const copper = [...traces, ...vias];
     return (
       <div className="flex min-h-0 flex-col">
         <DockHeader
@@ -405,6 +419,13 @@ export function PcbPropertiesPanel({
                 {n}
               </PropertyRow>
             ))}
+          {copper.length === total ? (
+            <CopperNetRow
+              items={copper}
+              nets={nets}
+              onChange={(netId) => onChangeCopperNet({ traces, vias }, netId)}
+            />
+          ) : null}
         </PropertyGrid>
       </div>
     );

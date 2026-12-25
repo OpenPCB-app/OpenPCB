@@ -6,6 +6,11 @@ export interface SymbolPinRef {
   readonly unit?: number;
 }
 
+export interface SymbolPinRules {
+  /** For a part of an imported project: a mounting hole or a logo has no pins. */
+  readonly allowPinless?: boolean;
+}
+
 /**
  * What a symbol needs before it is saved: at least one pin, and one pin per
  * number in each unit. A second pin with the same number can't be told apart
@@ -14,8 +19,9 @@ export interface SymbolPinRef {
 export function validateSymbolPins(
   symbolName: string,
   pins: readonly SymbolPinRef[],
+  { allowPinless = false }: SymbolPinRules = {},
 ): void {
-  if (pins.length === 0) {
+  if (pins.length === 0 && !allowPinless) {
     throw new ImportValidationError(
       `Symbol "${symbolName}" has no pins, so nothing could be connected to it.`,
     );

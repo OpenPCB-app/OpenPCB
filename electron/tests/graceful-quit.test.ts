@@ -14,9 +14,23 @@ function fixture(stop: () => Promise<void>, reportFailure: () => void = () => {}
   return { event, counts: () => ({ stoppedEvents, quitCalls, allowedQuits }) };
 }
 
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// Include the immediate scheduled by the shutdown promise.
+const tick = () => new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
 
 describe("Electron graceful quit", () => {
+  test("even immediate cleanup lets the cancelled will-quit return before re-entry", async () => {
+    const calls: string[] = [];
+    const handler = createGracefulQuitHandler({
+      stop: async () => { calls.push("closed"); },
+      reportFailure: () => { throw new Error("unexpected cleanup failure"); },
+      quit: () => { calls.push("quit"); },
+    });
+    handler({ preventDefault: () => { calls.push("cancelled"); } });
+    setImmediate(() => { calls.push("next turn"); });
+    await tick();
+    expect(calls).toEqual(["cancelled", "closed", "next turn", "quit"]);
+  });
+
   test("repeated quit waits once, then allows the guarded app.quit re-entry", async () => {
     let finish = () => {};
     let closes = 0;

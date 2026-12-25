@@ -38,8 +38,8 @@ export interface ChangeFootprintDialogProps {
   componentId: string;
   /** Pin numbers the footprint must cover (symbol pins). */
   symbolPinNumbers: readonly string[];
-  /** Called after a successful commit. */
-  onDone: () => void;
+  /** Called after a successful commit, with the component's new default footprint. */
+  onDone: (footprintId: string) => void;
   onCancel: () => void;
   /** Built-in components: called with the editable copy's id after cloning. */
   onCloned?: (newComponentId: string) => void;
@@ -49,7 +49,7 @@ async function sendJson(
   url: string,
   method: "PATCH" | "POST",
   body: unknown,
-): Promise<{ data?: { componentId?: string } } | null> {
+): Promise<{ data?: { componentId?: string; footprintId?: string } } | null> {
   const response = await fetch(url, {
     method,
     headers: { "content-type": "application/json" },
@@ -57,7 +57,7 @@ async function sendJson(
   });
   const payload = (await response.json().catch(() => null)) as {
     ok?: boolean;
-    data?: { componentId?: string };
+    data?: { componentId?: string; footprintId?: string };
   } | null;
   if (!response.ok || payload?.ok === false) {
     throw new Error(toUserError(payload, `Request failed (HTTP ${response.status})`));
@@ -116,12 +116,11 @@ export function ChangeFootprintDialog({
   const base = `${backendURL}/api/modules/${moduleId}/components/${componentId}`;
 
   const commit = useCallback(
-    async (run: () => Promise<void>) => {
+    async (run: () => Promise<string>) => {
       setBusy(true);
       setCommitError(null);
       try {
-        await run();
-        onDone();
+        onDone(await run());
       } catch (error) {
         setCommitError(
           error instanceof Error ? error.message : "Failed to change footprint",
@@ -136,15 +135,19 @@ export function ChangeFootprintDialog({
   const useExisting = () =>
     commit(async () => {
       await sendJson(base, "PATCH", { defaultFootprintId: effectiveId });
+      return effectiveId;
     });
   const useGenerated = (g: GeneratedFootprintPayload) =>
     commit(async () => {
-      await sendJson(`${base}/footprints`, "POST", {
+      const payload = await sendJson(`${base}/footprints`, "POST", {
         mode: g.mode,
         source: { source: g.source, metadata: g.metadata },
         generator: g.generator,
         setDefault: true,
       });
+      const footprintId = payload?.data?.footprintId;
+      if (!footprintId) throw new Error("The library returned no footprint id");
+      return footprintId;
     });
 
   const isBuiltin = detail?.component.isBuiltin ?? false;

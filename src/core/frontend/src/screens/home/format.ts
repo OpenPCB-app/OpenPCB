@@ -28,3 +28,15 @@ export function formatRelativeTime(iso: string): string {
   if (days < 7) return `${days}d ago`;
   return formatDate(iso);
 }
+
+export const MAX_DESIGN_NAME = 120;
+
+/** "Board copy", then "Board copy 2", and so on: a name that no design has yet. */
+export function copyName(name: string, taken: readonly string[]): string {
+  const used = new Set(taken);
+  for (let count = 1; ; count += 1) {
+    const suffix = count === 1 ? " copy" : ` copy ${count}`;
+    const candidate = name.slice(0, MAX_DESIGN_NAME - suffix.length) + suffix;
+    if (!used.has(candidate)) return candidate;
+  }
+}

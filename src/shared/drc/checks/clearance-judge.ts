@@ -30,16 +30,21 @@ import {
   traceTraceGap,
   traceViaGap,
   viaViaGap,
+  copperHoleGap,
+  type DrcCopperItem,
   type PairGap,
 } from "../pair-gap";
 import {
   aabbGap,
-  fabMinClearanceMm,
+  fabPairReachMm,
+  viaHole,
   type DrcPad,
   type DrcTrace,
   type DrcViaGeom,
   type LegalityContext,
 } from "../drc-context";
+import { FAB_PRESETS, fabPresetOn, type PcbFabPreset } from "../fab-presets";
+import { isInternalCopperLayer } from "../ipc2221-spacing";
 import { ruleSuffix } from "../rule-message";
 import { DEFAULT_SEVERITY_BY_CODE, severityRank } from "../severity";
 import type { DrcViolationDraft } from "../types";
@@ -169,6 +174,8 @@ interface PairVerdict {
   minRequired: number;
   minLocation: PcbPointMm;
   minLayer: PcbCopperLayerId;
+  /** Every layer that has this smallest gap: the fab floor differs by layer. */
+  minLayers: readonly PcbCopperLayerId[];
   /** The reported ORDINARY breach, or null when every candidate clears. */
   breach: {
     gap: number;
@@ -273,6 +280,7 @@ function summarize(
     minRequired: min.required,
     minLocation: min.location,
     minLayer: min.layer,
+    minLayers: candidates.filter((c) => c.gap === min.gap).map((c) => c.layer),
     breach:
       reported === null || value === null || severity === null
         ? null
@@ -417,23 +425,24 @@ export interface PairJudgeOptions {
 
 /**
  * Copper clearance + short detection for every copper pair kind on shared
- * layers (different nets). One geometric pass yields three ORDINARY TIERS per
- * pair, in this order — the first that fires is the only one of the three that
+ * layers (different nets). One geometric pass yields the ORDINARY TIERS per
+ * pair, in this order — the first that fires is the only one of them that
  * reports:
  *   gap ≤ SHORT_EPS (different known nets) → NET_SHORT_CIRCUIT (error)
  *   clearanceViolated(gap, required)       → <pair>_CLEARANCE  (error)
  *   below(gap, fabMin)                     → FAB_CLEARANCE     (warning)
+ *   below(copper to drill wall, fab row)   → FAB_HOLE_TO_COPPER (warning)
  *
- * …plus, BESIDE whichever of the three fired, the IPC-2221 spacing CONSTITUENT
+ * …plus, BESIDE whichever of them fired, the IPC-2221 spacing CONSTITUENT
  * (electrical contract 13 §3.3): `CREEPAGE_DISTANCE`, aggregated independently,
  * with its own id, waiver and severity. A pair below both requirements reports
  * two rows, so waiving one never hides the other reason.
  *
- * Pads of ONE placement run the SHORT tier only (batch-DRC contract 06 §4):
- * spacing inside a footprint is the library's business, but a different-net
- * overlap inside one is a dead short on the finished board — symmetric with the
- * hole↔hole rule, which likewise keeps overlapping drills of one footprint. The
- * voltage constituent is the BOARD's business, so it applies there too, and it
+ * Pads of ONE placement skip the CLEARANCE tier only (batch-DRC contract 06
+ * §4): the board's spacing rule inside a footprint is the library's business,
+ * but a different-net overlap is a dead short on the finished board and a gap
+ * the fabricator cannot etch stays one whoever drew it — symmetric with the
+ * hole↔hole rule. The voltage constituent is the BOARD's business, so it applies there too, and it
  * is the one tier an inexact (`custom` / `trapezoid`) intra-footprint pair gets
  * at all — on the bounding rectangle, a declared superset (13 §3.3).
  *
@@ -462,9 +471,50 @@ export function createPairJudge(
   opts: PairJudgeOptions = {},
 ): PairJudge {
   const resolver = ctx.resolver;
-  const fabMin = fabMinClearanceMm(ctx.fabricator);
+  const fabReachMm = fabPairReachMm(ctx.board);
   const bridges: BridgeMap = opts.bridges ?? new Map();
   const recordOnly = opts.recordOnly === true;
+
+  const fabPreset =
+    ctx.fabricator === "custom" ? null : (FAB_PRESETS[ctx.fabricator] ?? null);
+  const outerFloorMm = fabPresetOn("F.Cu", ctx.board)?.minClearanceMm ?? 0;
+  const innerFloorMm = fabPresetOn("In1.Cu", ctx.board)?.minClearanceMm ?? 0;
+  /** The fabricator's clearance at the copper weight of a layer. */
+  const fabFloorMm = (layer: PcbCopperLayerId): number =>
+    isInternalCopperLayer(layer) ? innerFloorMm : outerFloorMm;
+
+  /**
+   * Copper of one item too close to the other's drill wall for the fabricator:
+   * the drill can wander into it, however wide the ring between them is. With a
+   * hole on both sides, the one further below its limit is reported.
+   */
+  const drillWallBreach = (
+    preset: PcbFabPreset,
+    [u, v]: readonly [DrcCopperItem, DrcCopperItem],
+  ): Omit<DrcViolationDraft, "anchors"> | null => {
+    let worst: Omit<DrcViolationDraft, "anchors"> | null = null;
+    let deficit = 0;
+    for (const [copper, owner] of [[u, v], [v, u]] as const) {
+      if ("pointsMm" in owner) continue;
+      const hole = "via" in owner ? viaHole(owner) : ctx.padDrills.get(owner);
+      if (!hole) continue;
+      const via = hole.kind === "via";
+      const required = via ? preset.minViaHoleToCopperMm : preset.minPthToCopperMm;
+      if (required === undefined) continue;
+      const { gap, location } = copperHoleGap(copper, hole);
+      if (!below(gap, required) || required - gap <= deficit) continue;
+      deficit = required - gap;
+      worst = {
+        code: "FAB_HOLE_TO_COPPER",
+        message: `Copper ${gap < 0 ? `runs ${(-gap).toFixed(3)} mm into` : `is ${gap.toFixed(3)} mm from the wall of`} a ${via ? "via" : "plated"} hole (${preset.name} min ${required.toFixed(3)} mm)`,
+        locationMm: location,
+        ...("pointsMm" in copper ? { layer: copper.layer } : {}),
+        measuredMm: gap,
+        requiredMm: required,
+      };
+    }
+    return worst;
+  };
 
   const recordBridge = (side: PairSide, netId: string): void => {
     const existing = bridges.get(anchorKey(side.anchor));
@@ -487,11 +537,13 @@ export function createPairJudge(
     sideA: PairSide;
     sideB: PairSide;
     label: string;
+    /** The two items, for the fab's drill-wall row. */
+    items: readonly [DrcCopperItem, DrcCopperItem];
     /**
-     * Pads of one placement: the short tier is the only ORDINARY one that
-     * applies. The IPC-2221 constituent applies regardless (13 §3.3).
+     * Pads of one placement: the board's clearance rule does not apply. Every
+     * other tier does, and so does the IPC-2221 constituent (13 §3.3).
      */
-    shortTierOnly?: boolean;
+    sameFootprint?: boolean;
   }): void => {
     const { verdict, netA, netB } = params;
     const anchors: DrcAnchor[] = [params.sideA.anchor, params.sideB.anchor];
@@ -524,6 +576,13 @@ export function createPairJudge(
     // items with one non-null tier are either (null, named) or (null, null) —
     // `differentKnownNet` is false for both, so there was no short to hide.
     if (params.tierA !== null && params.tierA === params.tierB) return;
+    // The same for a conductor that has no net at all: the chords of a net-less
+    // arc lie closer to each other than the clearance without touching.
+    if (netA === null && netB === null) {
+      const { componentOf } = ctx.effectiveNets;
+      const component = componentOf.get(params.items[0]);
+      if (component && component === componentOf.get(params.items[1])) return;
+    }
     if (recordOnly) return;
     // A short (different-net copper overlap) is flagged independent of the
     // configured clearance: a 0 mm rule (custom fab / no net class) must NOT
@@ -552,33 +611,36 @@ export function createPairJudge(
       }
       return;
     }
-    // Pads of ONE placement run the SHORT tier only — but the IPC-2221
-    // constituent is the BOARD's business, not the library's, so it applies
-    // inside a footprint too (§3.3).
-    if (!params.shortTierOnly) {
-      if (verdict.breach) {
-        const b = verdict.breach;
-        out.push({
-          code: params.clearanceCode,
-          ruleSeverity: b.ruleSeverity,
-          message: `Clearance ${b.gap.toFixed(3)} mm between ${params.label} is below the required ${b.resolved.mm.toFixed(3)} mm${ruleSuffix(b.resolved)}`,
-          anchors,
-          locationMm: b.location,
-          layer: b.layer,
-          measuredMm: b.gap,
-          requiredMm: b.resolved.mm,
-        });
-      } else if (fabMin > 0 && below(verdict.minGap, fabMin)) {
-        out.push({
-          code: "FAB_CLEARANCE",
-          message: `Clearance ${verdict.minGap.toFixed(3)} mm between ${params.label} is below the fabricator minimum ${fabMin.toFixed(3)} mm`,
-          anchors,
-          locationMm: verdict.minLocation,
-          layer: verdict.minLayer,
-          measuredMm: verdict.minGap,
-          requiredMm: fabMin,
-        });
-      }
+    let fabLayer = verdict.minLayer;
+    for (const layer of verdict.minLayers) {
+      if (fabFloorMm(layer) > fabFloorMm(fabLayer)) fabLayer = layer;
+    }
+    const fabMin = fabFloorMm(fabLayer);
+    if (verdict.breach && !params.sameFootprint) {
+      const b = verdict.breach;
+      out.push({
+        code: params.clearanceCode,
+        ruleSeverity: b.ruleSeverity,
+        message: `Clearance ${b.gap.toFixed(3)} mm between ${params.label} is below the required ${b.resolved.mm.toFixed(3)} mm${ruleSuffix(b.resolved)}`,
+        anchors,
+        locationMm: b.location,
+        layer: b.layer,
+        measuredMm: b.gap,
+        requiredMm: b.resolved.mm,
+      });
+    } else if (below(verdict.minGap, fabMin)) {
+      out.push({
+        code: "FAB_CLEARANCE",
+        message: `Clearance ${verdict.minGap.toFixed(3)} mm between ${params.label} is below the fabricator minimum ${fabMin.toFixed(3)} mm`,
+        anchors,
+        locationMm: verdict.minLocation,
+        layer: fabLayer,
+        measuredMm: verdict.minGap,
+        requiredMm: fabMin,
+      });
+    } else if (fabPreset) {
+      const wall = drillWallBreach(fabPreset, params.items);
+      if (wall) out.push({ ...wall, anchors });
     }
     // The second CONSTITUENT, always beside the first (§3.3): one row per
     // reason, so a waiver of the clearance row cannot hide the IPC breach.
@@ -739,6 +801,7 @@ export function createPairJudge(
         sideA: traceSide(u),
         sideB: traceSide(v),
         label: "two traces",
+        items: [u, v],
       });
     },
 
@@ -799,6 +862,7 @@ export function createPairJudge(
         sideA: traceSide(t),
         sideB: padSide(pad),
         label: "trace and pad",
+        items: [t, pad],
       });
     },
 
@@ -855,6 +919,7 @@ export function createPairJudge(
         sideA: traceSide(t),
         sideB: viaSide(vg),
         label: "trace and via",
+        items: [t, vg],
       });
     },
 
@@ -890,6 +955,7 @@ export function createPairJudge(
         sideA: viaSide(u),
         sideB: viaSide(v),
         label: "two vias",
+        items: [u, v],
       });
     },
 
@@ -899,6 +965,15 @@ export function createPairJudge(
         a.anchor.kind === "pad" &&
         b.anchor.kind === "pad" &&
         a.anchor.placementId === b.anchor.placementId;
+      // Shapes of one pin are one item, wired or not. Pads without a number are
+      // separate mechanical pads.
+      if (
+        sameFootprint &&
+        a.anchor.kind === "pad" &&
+        a.anchor.padNumber !== "" &&
+        anchorKey(a.anchor) === anchorKey(b.anchor)
+      )
+        return;
       const shared = a.layers.filter((l) => b.layers.includes(l));
       if (shared.length === 0) return;
       const [u, v] = orient(a, b, a.anchor, b.anchor);
@@ -948,8 +1023,9 @@ export function createPairJudge(
         clearanceCode: "PAD_TO_PAD_CLEARANCE",
         sideA: padSide(u),
         sideB: padSide(v),
-        label: "two pads",
-        ...(sameFootprint ? { shortTierOnly: true } : {}),
+        label: sameFootprint ? "two pads of one part" : "two pads",
+        items: [u, v],
+        sameFootprint,
       });
     },
 
@@ -980,6 +1056,7 @@ export function createPairJudge(
         sideA: padSide(pad),
         sideB: viaSide(vg),
         label: "pad and via",
+        items: [pad, vg],
       });
     },
 
@@ -1007,7 +1084,7 @@ export function createPairJudge(
           : resolver.clearanceBound(pairKind, netA, netB);
       return (
         aabbGap(boundsA, boundsB) >
-        Math.max(bound, fabMin, SHORT_EPS_MM) + GEOM_EPS_MM
+        Math.max(bound, fabReachMm, SHORT_EPS_MM) + GEOM_EPS_MM
       );
     },
 

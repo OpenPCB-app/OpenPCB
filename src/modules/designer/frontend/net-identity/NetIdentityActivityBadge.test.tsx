@@ -19,7 +19,7 @@ function append(backend: string, designId: string, revision: number) {
 it("counts only the coordinator's backend/design and clears on scoped markRead", async () => {
   append(scope, "a", 1); append(scope, "a", 2); append(scope, "b", 1); append("other", "a", 1);
   await act(async () => root.render(<NetIdentityActivityBadge scope={scope} designId="a" />));
-  expect(host.querySelector('[aria-label="2 unread net changes"]')?.textContent).toBe("Nets 2");
+  expect(host.querySelector('[aria-label="2 unread net changes"]')?.textContent).toBe("2 net changes");
   expect(host.innerHTML).toContain("text-status-warning");
   expect(host.innerHTML).not.toContain("text-status-danger");
   await act(async () => useNetIdentityActivityStore.getState().markRead(scope, "a"));

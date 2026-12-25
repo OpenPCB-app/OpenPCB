@@ -26,7 +26,7 @@ const report: KicadProjectInspectReport = {
       references: ["J1"],
       status: "missing",
       componentId: null,
-      reason: "Component not found in OpenPCB library; will be deferred until library ingestion is wired.",
+      reason: "Not in the library. The import adds it with the project's own symbol and footprint.",
     },
   ],
   counts: {

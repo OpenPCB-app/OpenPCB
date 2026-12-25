@@ -116,6 +116,16 @@ const overlayShape: Complete<Omit<DesignerPcbAddOverlayShapeCommand, "type">> = 
 };
 
 const COMPLETE: CompleteCommands = {
+  pcb_set_reference_texts: {
+    type: "pcb_set_reference_texts",
+    updates: [
+      {
+        placementId: "p",
+        text: { atMm: point, rotationDeg: 90, heightMm: 0.8, hidden: true },
+      },
+      { placementId: "q", text: null },
+    ],
+  },
   pcb_rebind_net_references: {
     type: "pcb_rebind_net_references",
     bindings: [{ fromNetId: "a", fromNetName: "A", toNetId: "b" }],
@@ -134,7 +144,13 @@ const COMPLETE: CompleteCommands = {
     pinId: "p",
     intent: "no_connect",
   },
-  create_wire: { type: "create_wire", sourcePinId: "a", targetPinId: "b", pointsNm: points },
+  create_wire: {
+    type: "create_wire",
+    sourcePinId: "a",
+    targetPinId: "b",
+    pointsNm: points,
+    confirmMerge: false,
+  },
   create_wire_junction: {
     type: "create_wire_junction",
     sourcePinId: "a",
@@ -157,6 +173,7 @@ const COMPLETE: CompleteCommands = {
     reference: "R1",
     value: "10k",
     propertiesJson: { tolerance: "1%" },
+    propertiesPatch: { notes: null },
   },
   update_parts_properties: {
     type: "update_parts_properties",
@@ -164,7 +181,15 @@ const COMPLETE: CompleteCommands = {
     value: "10k",
     propertiesJson: { tolerance: "1%" },
   },
-  refresh_part_footprint: { type: "refresh_part_footprint", partIds: ["p"] },
+  refresh_part_footprint: {
+    type: "refresh_part_footprint",
+    partIds: ["p"],
+    footprintIds: { p: "f" },
+  },
+  replace_part: {
+    type: "replace_part",
+    replacements: [{ partId: "p", componentId: "c", pinMap: { "1": "VIN" } }],
+  },
   delete_entity: { type: "delete_entity", entityId: "e", entityKind: "wire" },
   upsert_label: {
     type: "upsert_label",
@@ -177,6 +202,7 @@ const COMPLETE: CompleteCommands = {
     type: "place_gnd_port",
     positionNm: point,
     rotationDeg: 90,
+    lead: { pinId: "p:0", pointsNm: [point, point] },
     confirmMerge: true,
   },
   place_pwr_port: {
@@ -184,6 +210,7 @@ const COMPLETE: CompleteCommands = {
     positionNm: point,
     rotationDeg: 90,
     railText: "+5V",
+    lead: { pinId: "p:0", pointsNm: [point, point] },
     confirmMerge: true,
   },
   place_net_portal: {
@@ -191,6 +218,7 @@ const COMPLETE: CompleteCommands = {
     positionNm: point,
     rotationDeg: 90,
     portalText: "SDA",
+    lead: { pinId: "p:0", pointsNm: [point, point] },
     confirmMerge: true,
   },
   move_primitive: {
@@ -222,6 +250,11 @@ const COMPLETE: CompleteCommands = {
     widthMm: 60,
     heightMm: 40,
     centerMm: point,
+    layerCount: 4,
+    fabricator: "jlcpcb_4l",
+    solderMaskExpansionMm: 0.05,
+    solderPasteExpansionMm: -0.05,
+    tracePresets: [0.2, 0.5],
   },
   pcb_set_board_outline: {
     type: "pcb_set_board_outline",
@@ -275,6 +308,12 @@ const COMPLETE: CompleteCommands = {
     traceId: "t",
     pointsNm: points,
     legality: "report",
+  },
+  pcb_move_copper: {
+    type: "pcb_move_copper",
+    traces: [{ traceId: "t", pointsNm: points }],
+    vias: [{ viaId: "v", centerMm: point }],
+    legality: "off",
   },
   pcb_cleanup_pour_traces: { type: "pcb_cleanup_pour_traces" },
   pcb_set_view_state: { type: "pcb_set_view_state", patch: { viewSide: "bottom" } },
@@ -343,6 +382,7 @@ const COMPLETE: CompleteCommands = {
     traceId: "t",
     widthMm: 0.3,
     layer: "B.Cu",
+    netId: "n",
     legality: "report",
   },
   pcb_update_via: {
@@ -354,6 +394,7 @@ const COMPLETE: CompleteCommands = {
     toLayer: "In1.Cu",
     viaType: "blind",
     protection: "tented",
+    netId: "n",
     legality: "report",
   },
   batch_commands: {

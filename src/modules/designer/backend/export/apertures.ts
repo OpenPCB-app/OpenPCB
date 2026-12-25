@@ -68,9 +68,9 @@ function needsRotationMacro(shape: ApertureShape): boolean {
  *  - ViaPad               — copper annulus around a via drill.
  *  - Conductor            — trace segment.
  *  - Profile              — board outline (Edge.Cuts only).
- *  - NonConductor         — silkscreen / fab notes.
- *  - SolderMask           — mask aperture.
- *  - SolderPaste          — paste aperture.
+ *
+ * Mask, paste and legend apertures carry none: their file function says it all,
+ * and `NonConductor` is for copper that carries no signal. KiCad does the same.
  */
 export type AperFunction =
   | "SMDPad,CuDef"
@@ -78,15 +78,12 @@ export type AperFunction =
   | "WasherPad"
   | "ViaPad"
   | "Conductor"
-  | "Profile"
-  | "NonConductor"
-  | "SolderMask"
-  | "SolderPaste";
+  | "Profile";
 
 export interface AllocatedAperture {
   code: number; // D-code, starts at 10
   shape: ApertureShape;
-  aperFunction: AperFunction;
+  aperFunction?: AperFunction;
 }
 
 export class ApertureTable {
@@ -99,7 +96,7 @@ export class ApertureTable {
    * Allocate or reuse an aperture matching (shape, aperFunction).
    * Returns the stable D-code.
    */
-  allocate(shape: ApertureShape, aperFunction: AperFunction): number {
+  allocate(shape: ApertureShape, aperFunction?: AperFunction): number {
     const key = canonicalKey(shape, aperFunction);
     const existing = this.byKey.get(key);
     if (existing) return existing.code;
@@ -127,9 +124,9 @@ export class ApertureTable {
       (a, b) => a.code - b.code,
     );
     for (const a of sorted) {
-      lines.push(`%TA.AperFunction,${a.aperFunction}*%`);
+      if (a.aperFunction) lines.push(`%TA.AperFunction,${a.aperFunction}*%`);
       lines.push(formatAperture(a));
-      lines.push(`%TD*%`);
+      if (a.aperFunction) lines.push(`%TD*%`);
     }
     return lines;
   }
@@ -305,7 +302,7 @@ function rotatedMacroName(shape: ApertureShape, angleDeg: number): string {
   }
 }
 
-function canonicalKey(shape: ApertureShape, fn: AperFunction): string {
+function canonicalKey(shape: ApertureShape, fn = ""): string {
   // The rotation is part of the aperture's identity: two pads that differ only
   // in a non-orthogonal angle are two different macros. Key strings are
   // internal (never emitted), so appending it changes no output byte for the

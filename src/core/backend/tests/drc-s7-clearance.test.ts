@@ -1,6 +1,6 @@
 /**
  * S7 — the four clearance-side decisions of batch-DRC contract 06:
- *   §4 intra-footprint pads run the SHORT tier only,
+ *   §4 intra-footprint pads run the short tier and the fab tier,
  *   §4 an unassigned item touching two known nets bridges them,
  *   §2 a circular pad is judged on its exact disc, not the 48-gon that
  *      circumscribes it,
@@ -33,7 +33,7 @@ function of(report: { violations: DrcViolation[] }, code: DrcRuleCode) {
   return report.violations.filter((v) => v.code === code);
 }
 
-describe("intra-footprint pads run the short tier only (§4)", () => {
+describe("intra-footprint pads run the short and the fab tier (§4)", () => {
   /** Two 1x1 pads of ONE placement, `dx` apart, on different nets. */
   const oneFootprint = (dx: number): DesignerPcbProjection =>
     projection({
@@ -61,17 +61,20 @@ describe("intra-footprint pads run the short tier only (§4)", () => {
       { kind: "net", netId: "a" },
       { kind: "net", netId: "b" },
     ]);
-    // The other two tiers stay the library's business.
+    // The short is the pair's one row.
     expect(codes(report)).not.toContain("PAD_TO_PAD_CLEARANCE");
     expect(codes(report)).not.toContain("FAB_CLEARANCE");
   });
 
-  test("a 0.05 mm intra-footprint gap reports nothing at all", () => {
-    // 0.05 mm is below the 0.25 mm board rule AND below JLCPCB's fab minimum.
+  test("an intra-footprint gap answers to the fabricator, not to the board rule", () => {
+    // Both gaps are below the 0.25 mm board rule. JLCPCB makes the second one.
     const report = runDrc(oneFootprint(1.05));
     expect(codes(report)).not.toContain("NET_SHORT_CIRCUIT");
     expect(codes(report)).not.toContain("PAD_TO_PAD_CLEARANCE");
-    expect(codes(report)).not.toContain("FAB_CLEARANCE");
+    expect(of(report, "FAB_CLEARANCE")).toHaveLength(1);
+    const wider = codes(runDrc(oneFootprint(1.15)));
+    expect(wider).not.toContain("PAD_TO_PAD_CLEARANCE");
+    expect(wider).not.toContain("FAB_CLEARANCE");
   });
 });
 
@@ -291,4 +294,29 @@ test("reordering every input array cannot change the report (§7)", () => {
   expect(codes(forward)).toContain("PAD_TO_PAD_CLEARANCE");
   expect(codes(forward)).toContain("VIA_TO_VIA_CLEARANCE");
   expect(JSON.stringify(reversed)).toBe(JSON.stringify(forward));
+});
+
+describe("net-less copper that touches is one conductor", () => {
+  const chain = (last: [number, number]) =>
+    projection({
+      board: boardWithRules({}),
+      traces: [
+        trace("a", null, [[0, 0], [0.3, 0]]),
+        trace("b", null, [[0.3, 0], [0.3, 0.3]]),
+        trace("c", null, [[0.3, 0.3], last]),
+      ],
+    });
+
+  test("its pieces have no clearance to each other", () => {
+    // `a` and `c` are 0.1 mm apart and joined through `b`.
+    expect(codes(runDrc(chain([0, 0.3])))).not.toContain(
+      "TRACE_TO_TRACE_CLEARANCE",
+    );
+  });
+
+  test("two separate pieces still have", () => {
+    const input = chain([0, 0.3]);
+    input.traces = input.traces.filter((t) => t.id !== "b");
+    expect(of(runDrc(input), "TRACE_TO_TRACE_CLEARANCE")).toHaveLength(1);
+  });
 });

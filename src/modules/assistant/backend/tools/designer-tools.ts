@@ -15,8 +15,10 @@ import {
   type DesignerSchematicProjection,
   type DesignerPcbProjection,
 } from "../../../../sdks";
+import type { LibraryComponentPlacementDetail } from "../../../../sdks/library";
 import type { ContextResolver } from "../context-resolver";
 import { ACTION_ID_DESC, isValidActionId } from "./action-id";
+import { partFieldPatch } from "./part-fields";
 import {
   buildProjectionIndex,
   describeSchematicEntity,
@@ -29,10 +31,15 @@ import {
 } from "./schematic-targeting";
 
 import { SCHEMATIC_GRID_NM } from "../../../../shared/domain/editor-grid";
+import { boxesMeet, partBoxNm, pinTipBoxNm, rotatePoint, type PortBoxNm } from "../../../../shared/schematic-routing/port-extent";
 
 const AI_DESIGNER_SESSION_ID = "designer-ui-session";
 const DEFAULT_GRID_SPACING_X_NM = 24_000_000;
 const DEFAULT_GRID_SPACING_Y_NM = 16_000_000;
+/** Between symbols that are too large for the default spacing. */
+const GRID_GAP_NM = 5_080_000;
+/** Starts a warning about an edit that is made in full, only not quite as asked. */
+export const PROPOSAL_NOTE = "Note: ";
 const MAX_PLACEMENTS_PER_PROPOSAL = 20;
 
 export interface ProposalConversationPort {
@@ -758,6 +765,8 @@ interface DesignerGetPartDetailOutput {
     positionNm: { x: number; y: number };
     rotationDeg: number;
     mirrored: boolean;
+    /** What the BOM and the value field read: part numbers, tolerance, notes. */
+    properties: Record<string, unknown>;
     pins: Array<{
       id: string;
       number: string | null;
@@ -932,6 +941,7 @@ export function makeDesignerGetPartDetailTool(
           positionNm: part.positionNm,
           rotationDeg: part.rotationDeg,
           mirrored: part.mirrored,
+          properties: part.propertiesJson,
           pins,
           footprint: {
             footprintId: part.footprint.footprintId,
@@ -1097,15 +1107,15 @@ function snapNm(value: number): number {
   return Math.round(value / SCHEMATIC_GRID_NM) * SCHEMATIC_GRID_NM;
 }
 
-function resolvePlacementStart(projection: DesignerSchematicProjection): {
-  x: number;
-  y: number;
-} {
-  if (projection.parts.length === 0) return { x: 0, y: 0 };
+function resolvePlacementStart(
+  projection: DesignerSchematicProjection,
+  reserved: readonly PortBoxNm[],
+): { x: number; y: number } {
+  if (projection.parts.length === 0 && reserved.length === 0) return { x: 0, y: 0 };
   // Start to the right of every existing part's actual right edge (pin extent),
   // not just its origin — otherwise a wide part can overlap new placements.
-  let rightEdge = -Infinity;
-  let topEdge = Infinity;
+  let rightEdge = Math.max(...reserved.map((box) => box.maxX));
+  let topEdge = Math.min(...reserved.map((box) => box.minY));
   for (const part of projection.parts) {
     const xs = part.pins.map((pin) => pin.worldPositionNm.x);
     const ys = part.pins.map((pin) => pin.worldPositionNm.y);
@@ -1116,6 +1126,53 @@ function resolvePlacementStart(projection: DesignerSchematicProjection): {
     x: snapNm(rightEdge + DEFAULT_GRID_SPACING_X_NM),
     y: snapNm(Number.isFinite(topEdge) ? topEdge : 0),
   };
+}
+
+/**
+ * Places for new parts beside the ones that are there. Pins that meet are
+ * connected, so the grid grows with symbols that would reach into a neighbour.
+ */
+function placementGrid(
+  projection: DesignerSchematicProjection,
+  columns: number,
+  parts: ReadonlyArray<{ detail: LibraryComponentPlacementDetail; rotationDeg?: number }>,
+  reserved: readonly PortBoxNm[] = [],
+): (index: number) => { x: number; y: number } {
+  const start = resolvePlacementStart(projection, reserved);
+  const reach = { x: 0, y: 0 };
+  for (const { detail, rotationDeg = 0 } of parts) {
+    const box = detail.symbol.preview?.bounds;
+    if (!box) continue;
+    const across = Math.max(-box.minX, box.maxX) * 1e6;
+    const along = Math.max(-box.minY, box.maxY) * 1e6;
+    const isTurned = rotationDeg % 180 !== 0;
+    reach.x = Math.max(reach.x, isTurned ? along : across);
+    reach.y = Math.max(reach.y, isTurned ? across : along);
+  }
+  const pitchX = Math.max(DEFAULT_GRID_SPACING_X_NM, 2 * reach.x + GRID_GAP_NM);
+  const pitchY = Math.max(DEFAULT_GRID_SPACING_Y_NM, 2 * reach.y + GRID_GAP_NM);
+  const startX = projection.parts.length === 0 && reserved.length === 0
+    ? start.x
+    : start.x + Math.max(0, reach.x + GRID_GAP_NM - DEFAULT_GRID_SPACING_X_NM);
+  return (index) => ({
+    x: snapNm(startX + (index % columns) * pitchX),
+    y: snapNm(start.y + Math.floor(index / columns) * pitchY),
+  });
+}
+
+/** From pin tip to pin tip, for a part that is not on the sheet yet. */
+function newPartBox(
+  detail: LibraryComponentPlacementDetail,
+  at: { x: number; y: number },
+  rotationDeg: number,
+  mirrored: boolean,
+) {
+  return pinTipBoxNm(
+    detail.symbol.pins.map(({ localPositionMm: { x, y } }) => {
+      const tip = rotatePoint({ x: (mirrored ? -x : x) * 1e6, y: y * 1e6 }, rotationDeg);
+      return { x: at.x + Math.round(tip.x), y: at.y + Math.round(tip.y) };
+    }),
+  );
 }
 
 function expandPlacementInputs(input: DesignerPlaceComponentsInput): Array<{
@@ -1271,9 +1328,10 @@ export function makeDesignerPlaceComponentsTool(
           8,
         ),
       );
-      const start = resolvePlacementStart(projection);
-      const placements: AssistantPlacementProposal["placements"] = [];
       const skipped: AssistantPlacementProposal["skipped"] = [];
+      const found: Array<
+        (typeof requested)[number] & { detail: LibraryComponentPlacementDetail }
+      > = [];
 
       for (const item of requested) {
         const detail = await designer.resolveLibraryComponentForPlacement(
@@ -1286,23 +1344,21 @@ export function makeDesignerPlaceComponentsTool(
           });
           continue;
         }
-        const idx = placements.length;
-        placements.push({
+        found.push({ ...item, detail });
+      }
+      const positionOf = placementGrid(projection, columns, found);
+      const placements: AssistantPlacementProposal["placements"] = found.map(
+        ({ detail, note, ...item }, index) => ({
           componentId: item.componentId,
           componentName: detail.component.name,
-          positionNm: {
-            x: snapNm(start.x + (idx % columns) * DEFAULT_GRID_SPACING_X_NM),
-            y: snapNm(
-              start.y + Math.floor(idx / columns) * DEFAULT_GRID_SPACING_Y_NM,
-            ),
-          },
+          positionNm: positionOf(index),
           rotationDeg: item.rotationDeg,
           mirrored: item.mirrored,
           value: item.value,
           properties: item.properties,
-          warnings: item.note ? [item.note] : [],
-        });
-      }
+          warnings: note ? [note] : [],
+        }),
+      );
 
       if (placements.length === 0) {
         return {
@@ -1930,32 +1986,67 @@ export function makeDesignerProposeSchematicEditsTool(
         );
         if (dedup) return dedup;
       }
-      // Need the projection to wire pins and to pick a non-overlapping start
-      // for parts that omit positionNm (the common case — placement is then
+      // Need the projection to wire pins and to keep new parts off the ones that
+      // are there (without positionNm, the common case, placement is then
       // auto-arranged from connectivity by the appended arrange op).
       const needsProjection =
-        (input.wires?.length ?? 0) > 0 ||
-        (input.parts ?? []).some((part) => !part.positionNm);
+        (input.wires?.length ?? 0) > 0 || (input.parts?.length ?? 0) > 0;
       const schematic = needsProjection
         ? await designer.getSchematicProjection(designId)
         : null;
-      if (input.wires?.length && !schematic) {
+      if (needsProjection && !schematic) {
         return failedTool(
           `Schematic projection not found: ${designId}`,
           execCtx.limits,
         );
       }
       const index = schematic ? buildProjectionIndex(schematic) : null;
-      const placementStart = schematic
-        ? resolvePlacementStart(schematic)
-        : { x: 0, y: 0 };
-      const autoPlaceCount = (input.parts ?? [])
-        .slice(0, 20)
-        .filter((part) => !part.positionNm).length;
-      const autoPlaceCols = Math.max(
-        1,
-        Math.min(8, Math.ceil(Math.sqrt(Math.max(1, autoPlaceCount)))),
+      const placeWarnings: string[] = [];
+      const parts: Array<{
+        part: NonNullable<typeof input.parts>[number];
+        detail: LibraryComponentPlacementDetail | null;
+        rotationDeg?: number;
+      }> = [];
+      for (const part of (input.parts ?? []).slice(0, 20)) {
+        const detail = await designer.resolveLibraryComponentForPlacement(
+          part.componentId,
+        );
+        parts.push({ part, detail, rotationDeg: part.rotationDeg });
+      }
+      // Pins that meet are connected, so a wanted place that touches another symbol is not used.
+      const taken = (schematic?.parts ?? []).flatMap((part) => {
+        const box = partBoxNm(part);
+        return box ? [{ name: part.reference, box }] : [];
+      });
+      const reserved: PortBoxNm[] = [];
+      const wanted = new Map<(typeof parts)[number], { x: number; y: number }>();
+      for (const item of parts) {
+        if (!item.detail || !item.part.positionNm) continue;
+        const at = snapPoint(item.part.positionNm);
+        const box = newPartBox(item.detail, at, item.part.rotationDeg ?? 0, item.part.mirrored === true);
+        const name = item.detail.component.name;
+        const neighbour = box && taken.find((other) => boxesMeet(other.box, box));
+        if (neighbour) {
+          placeWarnings.push(`${PROPOSAL_NOTE}${name} at ${at.x}, ${at.y} nm would touch ${neighbour.name}, and pins that touch are connected. It was put in a free place instead.`);
+          continue;
+        }
+        wanted.set(item, at);
+        if (!box) continue;
+        taken.push({ name, box });
+        reserved.push(box);
+      }
+      const autoPlaced = parts.filter(
+        (item): item is typeof item & { detail: LibraryComponentPlacementDetail } =>
+          item.detail !== null && !wanted.has(item),
       );
+      const positionOf = schematic
+        ? placementGrid(
+            schematic,
+            Math.max(1, Math.min(8, Math.ceil(Math.sqrt(autoPlaced.length)))),
+            autoPlaced,
+            reserved,
+          )
+        : null;
       let autoPlaceIndex = 0;
 
       const proposalId = crypto.randomUUID();
@@ -1967,7 +2058,7 @@ export function makeDesignerProposeSchematicEditsTool(
           label: designRecord.head.name,
         },
       ];
-      const warnings: string[] = [...idempotencyWarnings];
+      const warnings: string[] = [...idempotencyWarnings, ...placeWarnings];
       const operations: SchematicProposalEnvelope["operations"] = [];
       if ((input.parts?.length ?? 0) > 20)
         warnings.push("Only the first 20 part operation(s) were included.");
@@ -1980,35 +2071,17 @@ export function makeDesignerProposeSchematicEditsTool(
       if ((input.wires?.length ?? 0) > 20)
         warnings.push("Only the first 20 wire operation(s) were included.");
 
-      for (const part of (input.parts ?? []).slice(0, 20)) {
-        const detail = await designer.resolveLibraryComponentForPlacement(
-          part.componentId,
-        );
+      for (const item of parts) {
+        const { part, detail } = item;
         if (!detail) {
           warnings.push(
             `${part.componentId}: Installed library component not found.`,
           );
           continue;
         }
-        // Use the model's coordinates only if given; otherwise drop the part on
-        // a temporary non-overlapping grid (the arrange pass relays it anyway).
-        let positionNm: { x: number; y: number };
-        if (part.positionNm) {
-          positionNm = snapPoint(part.positionNm);
-        } else {
-          positionNm = {
-            x: snapNm(
-              placementStart.x +
-                (autoPlaceIndex % autoPlaceCols) * DEFAULT_GRID_SPACING_X_NM,
-            ),
-            y: snapNm(
-              placementStart.y +
-                Math.floor(autoPlaceIndex / autoPlaceCols) *
-                  DEFAULT_GRID_SPACING_Y_NM,
-            ),
-          };
-          autoPlaceIndex += 1;
-        }
+        // Without usable coordinates the part goes on a temporary
+        // non-overlapping grid (the arrange pass relays it anyway).
+        const positionNm = wanted.get(item) ?? positionOf!(autoPlaceIndex++);
         const placeCommand: DesignerCommandEnvelope["command"] = {
           type: "place_part",
           componentId: part.componentId,
@@ -2060,7 +2133,6 @@ export function makeDesignerProposeSchematicEditsTool(
           type: "upsert_label",
           text,
           positionNm: snapPoint(label.positionNm),
-          confirmMerge: true,
         };
         operations.push({
           id: `${proposalId}:label:${operations.length}`,
@@ -2089,21 +2161,19 @@ export function makeDesignerProposeSchematicEditsTool(
         }
         const command: DesignerCommandEnvelope["command"] =
           port.kind === "gnd"
-            ? { type: "place_gnd_port", positionNm, rotationDeg, confirmMerge: true }
+            ? { type: "place_gnd_port", positionNm, rotationDeg }
             : port.kind === "pwr"
               ? {
                   type: "place_pwr_port",
                   positionNm,
                   rotationDeg,
                   railText: port.text?.trim() || "VCC",
-                  confirmMerge: true,
                 }
               : {
                   type: "place_net_portal",
                   positionNm,
                   rotationDeg,
                   portalText: port.text?.trim() || "NET",
-                  confirmMerge: true,
                 };
         operations.push({
           id: `${proposalId}:port:${operations.length}`,
@@ -2117,6 +2187,8 @@ export function makeDesignerProposeSchematicEditsTool(
         });
       }
 
+      /** The schematic including the ports this call has planned so far. */
+      let planned: DesignerSchematicProjection | null = null;
       for (const wire of (input.wires ?? []).slice(0, 20)) {
         if (!schematic || !index) {
           warnings.push("Skipped wire: schematic projection unavailable.");
@@ -2153,11 +2225,12 @@ export function makeDesignerProposeSchematicEditsTool(
             );
             continue;
           }
-          const plan = planNetConnect(schematic, pinId, netName, index);
+          const plan = planNetConnect(planned ?? schematic, pinId, netName);
           if (!plan.ok) {
             warnings.push(`Skipped net connect: ${plan.error}`);
             continue;
           }
+          planned = plan.plan.after;
           operations.push({
             id: `${proposalId}:net:${operations.length}`,
             kind: `designer.${plan.plan.primitiveCommand.type}`,
@@ -2181,6 +2254,7 @@ export function makeDesignerProposeSchematicEditsTool(
             type: "create_wire",
             sourcePinId: src.pinId,
             targetPinId: tgt.pinId,
+            confirmMerge: false,
           },
           sources: [],
           warnings: [],
@@ -2532,6 +2606,8 @@ export function makeDesignerProposeSchematicWiresTool(
         },
       ];
 
+      /** The schematic including the ports this call has planned so far. */
+      let planned: DesignerSchematicProjection | null = null;
       for (const wire of (input.wires ?? []).slice(0, 40)) {
         const src = resolveWireEndpoint(schematic, wire.source, index);
         if (!src.ok) {
@@ -2568,11 +2644,12 @@ export function makeDesignerProposeSchematicWiresTool(
             );
             continue;
           }
-          const plan = planNetConnect(schematic, pinId, netName, index);
+          const plan = planNetConnect(planned ?? schematic, pinId, netName);
           if (!plan.ok) {
             warnings.push(`Skipped net connect: ${plan.error}`);
             continue;
           }
+          planned = plan.plan.after;
           operations.push({
             id: `${proposalId}:net:${operations.length}`,
             kind: `designer.${plan.plan.primitiveCommand.type}`,
@@ -2596,6 +2673,7 @@ export function makeDesignerProposeSchematicWiresTool(
             type: "create_wire",
             sourcePinId: src.pinId,
             targetPinId: tgt.pinId,
+            confirmMerge: false,
           },
           sources,
           warnings: [],
@@ -2886,6 +2964,15 @@ export function makeDesignerProposeSchematicUpdatesTool(
         );
         if (dedup) return dedup;
       }
+      for (const { positionNm } of [
+        ...(input.partUpdates ?? []),
+        ...(input.labelUpdates ?? []),
+        ...(input.primitiveUpdates ?? []),
+      ]) {
+        if (positionNm && (!Number.isSafeInteger(positionNm.x) || !Number.isSafeInteger(positionNm.y))) {
+          return failedTool("positionNm requires integer nanometres. For 25.4 mm use 25400000.", execCtx.limits);
+        }
+      }
       const proposalId = crypto.randomUUID();
       const warnings: string[] = [...idempotencyWarnings];
       const operations: SchematicProposalEnvelope["operations"] = [];
@@ -2999,7 +3086,7 @@ export function makeDesignerProposeSchematicUpdatesTool(
                 : {}),
               ...(update.value !== undefined ? { value: update.value } : {}),
               ...(update.properties !== undefined
-                ? { propertiesJson: update.properties }
+                ? { propertiesPatch: partFieldPatch(update.properties) }
                 : {}),
             },
             `Update ${part.reference}`,
@@ -3032,7 +3119,6 @@ export function makeDesignerProposeSchematicUpdatesTool(
             positionNm: update.positionNm
               ? snapPoint(update.positionNm)
               : label.positionNm,
-            confirmMerge: true,
           },
           `Update label ${label.text}`,
           update.reason ?? `Update label ${label.text} to ${text}.`,
@@ -3619,6 +3705,14 @@ export async function applySchematicProposalOperations(input: {
 
   for (const operation of input.envelope.operations) {
     const revisionBefore = baseRevision;
+    // Arrange only after a successful edit. A rejected connection must leave
+    // positions, wire paths and undo history alone.
+    if (operation.payload.type === "auto_arrange_schematic" &&
+        input.envelope.toolName !== "designer_arrange_schematic" &&
+        !operations.some((op) => op.status === "applied" && !op.error)) {
+      stoppedAtOperationId = operation.id;
+      break;
+    }
     const result = await dispatch(operation.payload);
     if (result.ok !== true) {
       operations.push({
@@ -3653,7 +3747,7 @@ export async function applySchematicProposalOperations(input: {
           ? { value: operation.updatePartAfterCreate.value }
           : {}),
         ...(operation.updatePartAfterCreate.propertiesJson !== undefined
-          ? { propertiesJson: operation.updatePartAfterCreate.propertiesJson }
+          ? { propertiesPatch: partFieldPatch(operation.updatePartAfterCreate.propertiesJson) }
           : {}),
       });
       if (updateResult.ok !== true) {
@@ -3674,6 +3768,7 @@ export async function applySchematicProposalOperations(input: {
         type: "create_wire",
         sourcePinId: operation.linkWireToCreatedPrimitive.sourcePinId,
         targetPinId: `primitive:${result.createdEntityId}`,
+        confirmMerge: false,
       });
       if (wireResult.ok !== true) {
         failedFollowUp = { error: wireResult.code, result: wireResult };
@@ -3853,17 +3948,6 @@ export async function applyDesignerPlaceComponentsProposal(input: {
       placedResult.createdEntityId &&
       (placement.value !== undefined || placement.properties !== undefined)
     ) {
-      const propertiesJson =
-        placement.properties !== undefined
-          ? {
-              ...placement.properties,
-              ...(placement.value !== undefined
-                ? { intendedValue: placement.value }
-                : {}),
-            }
-          : placement.value !== undefined
-            ? { intendedValue: placement.value }
-            : undefined;
       const updateEnvelope: DesignerCommandEnvelope = {
         commandId: crypto.randomUUID(),
         sessionId: AI_DESIGNER_SESSION_ID,
@@ -3874,7 +3958,9 @@ export async function applyDesignerPlaceComponentsProposal(input: {
           type: "update_part_properties",
           partId: placedResult.createdEntityId,
           ...(placement.value !== undefined ? { value: placement.value } : {}),
-          ...(propertiesJson ? { propertiesJson } : {}),
+          ...(placement.properties !== undefined
+            ? { propertiesPatch: partFieldPatch(placement.properties) }
+            : {}),
         },
       };
       const updateResult = await (input.dispatchCommand

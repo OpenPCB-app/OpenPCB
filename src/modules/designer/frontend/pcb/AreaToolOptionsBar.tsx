@@ -6,6 +6,7 @@ import type {
   PcbZonePadConnection,
 } from "../../../../sdks";
 import { copperLayersForCount } from "../../../../sdks/designer";
+import { layerName } from "./pcb-layer-name";
 import type {
   KeepoutToolOptions,
   ZoneToolOptions,
@@ -94,7 +95,7 @@ export function AreaToolOptionsBar({
               >
                 {stackup.map((l) => (
                   <option key={l} value={l}>
-                    {l}
+                    {layerName(l)}
                   </option>
                 ))}
               </select>
@@ -148,7 +149,7 @@ export function AreaToolOptionsBar({
                 >
                   <input
                     type="checkbox"
-                    aria-label={`Keepout layer ${l}`}
+                    aria-label={`Keepout layer ${layerName(l)}`}
                     checked={keepoutOptions.layers.includes(l)}
                     onChange={(e) => {
                       const next = e.target.checked
@@ -162,7 +163,7 @@ export function AreaToolOptionsBar({
                     }}
                     className="accent-[var(--selection)]"
                   />
-                  {l}
+                  {layerName(l)}
                 </label>
               ))}
             </div>

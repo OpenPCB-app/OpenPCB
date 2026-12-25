@@ -6,7 +6,6 @@ import {
   MessageSquarePlus,
   ScanSearch,
   Search,
-  ShieldCheck,
   Undo2,
   Redo2,
   Zap,
@@ -16,7 +15,6 @@ import {
   Toolbar,
   ToolbarButton,
   ToolbarSeparator,
-  ToolbarSpacer,
 } from "@shared/frontend/ui/toolbar";
 
 interface SchematicToolbarProps {
@@ -34,12 +32,6 @@ interface SchematicToolbarProps {
   onPlaceNetPortal?: () => void;
   commentMode?: boolean;
   onToggleCommentMode?: () => void;
-  /** Opens the right dock's ERC tab. */
-  onOpenErc?: () => void;
-  /** Outstanding ERC errors + warnings; omitted until a report exists. */
-  ercCount?: number;
-  /** Whether the dock is currently showing the ERC tab. */
-  ercPanelOpen?: boolean;
 }
 
 /**
@@ -61,9 +53,6 @@ export function SchematicToolbar({
   onPlaceNetPortal,
   commentMode = false,
   onToggleCommentMode,
-  onOpenErc,
-  ercCount,
-  ercPanelOpen = false,
 }: SchematicToolbarProps): ReactElement {
   return (
     <Toolbar aria-label="Schematic tools" data-canvas-controls>
@@ -156,29 +145,6 @@ export function SchematicToolbar({
             onClick={onToggleCommentMode}
           >
             Comment
-          </ToolbarButton>
-        </>
-      ) : null}
-
-      {onOpenErc ? (
-        <>
-          <ToolbarSpacer />
-          {/* Mirrors the PCB toolbar's DRC button: a dock-tab toggle whose
-              count flags outstanding violations. */}
-          <ToolbarButton
-            label="ERC"
-            title="Electrical rules check"
-            icon={<ShieldCheck />}
-            active={ercPanelOpen}
-            pressable
-            onClick={onOpenErc}
-          >
-            ERC
-            {ercCount !== undefined && ercCount > 0 ? (
-              <span className="font-mono text-2xs text-status-danger">
-                {ercCount}
-              </span>
-            ) : null}
           </ToolbarButton>
         </>
       ) : null}

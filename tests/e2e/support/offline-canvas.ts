@@ -6,6 +6,18 @@ export function isRemoteFontRequest(url: string): boolean {
   return url.startsWith(TROIKA_FONT_RESOLVER) || /\.(?:woff2?|[ot]tf)$/i.test(new URL(url).pathname);
 }
 
+/** Sample both rectangles in one frame. Separate browser round trips can
+ * straddle R3F's resize and the first (expensive) shader compilation. */
+export function canvasFillsArea(area: Locator): Promise<boolean> {
+  return area.evaluate((host) => {
+    const actual = host.querySelector("canvas")?.getBoundingClientRect();
+    const expected = host.getBoundingClientRect();
+    return !!actual && actual.width > 0 && actual.height > 0 &&
+      Math.abs(actual.width - expected.width) < 2 &&
+      Math.abs(actual.height - expected.height) < 2;
+  });
+}
+
 interface CanvasPaint { pixels: number; painted: number }
 
 /**

@@ -12,6 +12,10 @@ import {
   type SymbolPinsLike,
 } from "@openpcb/kicad-import";
 import type { SymbolRenderSource } from "@openpcb/rendering-core";
+import { footprintPadRingMm } from "../../../../shared/pcb-geometry/footprint-pads";
+import { GEOM_EPS_MM } from "../../../../shared/pcb-geometry/tolerance";
+import { padDrillFields } from "../../../../shared/rendering/pcb/pcb-drills";
+import type { FootprintRenderSourcePad } from "../../../../shared/rendering/types";
 import { ImportValidationError } from "./import-validation-error";
 
 export type { FootprintWithPads, PadValidationOptions, SymbolPinsLike };
@@ -45,25 +49,30 @@ export function validateSymbolPinsCoverFootprintPads(
   }
 }
 
-interface PadSize {
-  readonly number: string;
-  readonly widthMm: number;
-  readonly heightMm: number;
-  readonly drillDiameterMm?: number;
+/** A non-plated hole: it belongs to no pin and has no number. */
+export function isBareHole(pad: FootprintRenderSourcePad): boolean {
+  return pad.number.trim() === "" && !padDrillFields(pad).plated;
 }
 
-/** Refuses a drawn pad that has no size, or whose hole leaves no copper around it. */
-export function validateDrawnPads(pads: readonly PadSize[]): void {
+/** Refuses a drawn pad that has no size, or whose hole or slot leaves no copper around it. */
+export function validateDrawnPads(
+  pads: readonly FootprintRenderSourcePad[],
+): void {
   pads.forEach((pad, index) => {
     const label = pad.number.trim() ? `Pad ${pad.number}` : `Pad #${index + 1}`;
     if (!(pad.widthMm > 0 && pad.heightMm > 0))
       throw new ImportValidationError(
         `${label} needs a width and height above zero.`,
       );
-    const drill = pad.drillDiameterMm ?? 0;
-    if (drill > 0 && drill >= Math.min(pad.widthMm, pad.heightMm))
+    const ring = footprintPadRingMm(pad);
+    if (ring === null || ring > GEOM_EPS_MM) return;
+    const slot = padDrillFields(pad).drillSlotMm;
+    if (slot)
       throw new ImportValidationError(
-        `${label} is ${Math.min(pad.widthMm, pad.heightMm)} mm wide, but its hole is ${drill} mm. Make the pad larger than its hole.`,
+        `${label} is ${pad.widthMm} x ${pad.heightMm} mm, but its slot is ${slot.widthMm} x ${slot.heightMm} mm. Make the pad larger than its slot on every side.`,
       );
+    throw new ImportValidationError(
+      `${label} is ${Math.min(pad.widthMm, pad.heightMm)} mm wide, but its hole is ${pad.drillDiameterMm} mm. Make the pad larger than its hole.`,
+    );
   });
 }

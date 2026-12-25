@@ -207,7 +207,6 @@ function pourParams(
     clearanceForItem: () => 0,
     copperToBoardEdgeMm: 0.5,
     // Default off so geometry is predictable; specific tests opt in.
-    cornerRadiusMm: 0,
     minThicknessMm: 0,
     ...p,
   };
@@ -275,10 +274,10 @@ describe("copper fill geometry", () => {
   });
 
   // S5: the extent is the S2 board region offset inward by `e + ε`
-  // (ε = CLEARANCE_SAFETY_EPS_MM = 0.01), not the old analytic parametric
-  // inset by `e` — so a 20×10 board insets to 18.98×8.98 = 170.44 mm², not
+  // (ε = CLEARANCE_SAFETY_EPS_MM = 0.004), not the old analytic parametric
+  // inset by `e` — so a 20×10 board insets to 18.992×8.992 = 170.78 mm², not
   // 19×9 = 171 (copper-pour contract §3.1).
-  const INSET_AREA_MM2 = 18.98 * 8.98;
+  const INSET_AREA_MM2 = 18.992 * 8.992;
 
   test("empty board floods to the edge-clearance inset", () => {
     const shapes = buildPour();
@@ -337,14 +336,6 @@ describe("copper fill geometry", () => {
       ],
     });
     expect(holeCount(shapes)).toBeGreaterThanOrEqual(1);
-  });
-
-  test("aesthetic corner fillet trims the pour corners (clearance-safe)", () => {
-    const sharp = buildPour();
-    const filleted = buildPour({ cornerRadiusMm: 0.5 });
-    // Rounding only removes copper at convex corners → strictly smaller.
-    expect(pourArea(filleted)).toBeLessThan(pourArea(sharp));
-    expect(pourArea(filleted)).toBeGreaterThan(pourArea(sharp) - 2);
   });
 
   test("every pour edge sample stays >= clearance from different-net copper", () => {
@@ -641,7 +632,7 @@ describe("copper fill zone padConnection override", () => {
     expect(memberKeys(p)).toEqual([]);
   });
 
-  test("'thruHoleThermal' relieves a drilled pad and drops an SMD one", () => {
+  test("'thruHoleThermal' relieves a drilled pad and floods an SMD one", () => {
     const drilled = { ...tht, padConnection: "thruHoleThermal" as const };
     const shapes = buildPour(drilled);
     // 4 relief-gap arcs (the spokes bridge the gap) + the drill aperture.
@@ -657,12 +648,11 @@ describe("copper fill zone padConnection override", () => {
     );
 
     const smdPad = { ...smd, padConnection: "thruHoleThermal" as const };
-    // No drill ⇒ resolves to "none": a clearance halo, no relief, no anchor.
-    expect(holeCount(buildPour(smdPad))).toBe(1);
-    expect(anchored(smdPad)).toEqual([false]);
-    expect(memberKeys(smdPad)).toEqual([]);
+    // KiCad's `thru_hole_only` joins a pad without a drill solidly.
+    expect(anchored(smdPad)).toEqual([true]);
+    expect(memberKeys(smdPad)).toEqual([padKey]);
     expect(buildCopperFillPourPaths(pourParams(smdPad))).toEqual(
-      buildCopperFillPourPaths(pourParams({ ...smd, padConnection: "none" })),
+      buildCopperFillPourPaths(pourParams({ ...smd, padConnection: "solid" })),
     );
   });
 });
@@ -702,11 +692,15 @@ describe("copper fill zone islandRemoval override", () => {
     expect(buildPour({ ...split, islandRemoval: "never" })).toHaveLength(2);
   });
 
-  test("'always' removes every unanchored island", () => {
-    expect(buildPour({ ...split, islandRemoval: "always" })).toHaveLength(0);
+  test("'always' keeps a zone that nothing touches, as KiCad does", () => {
+    expect(buildPour({ ...split, islandRemoval: "always" })).toHaveLength(2);
+    const withoutNet = { ...split, pourNetId: null };
+    expect(
+      buildPour({ ...withoutNet, islandRemoval: "always" }),
+    ).toHaveLength(2);
   });
 
-  test("'always' still keeps an anchored island", () => {
+  test("'always' removes the unanchored island beside an anchored one", () => {
     expect(
       buildPour({
         ...split,
@@ -734,8 +728,13 @@ describe("copper fill zone islandRemoval override", () => {
       }),
     ).toHaveLength(2);
     expect(
-      buildPour({ ...split, minIslandAreaMm2: 0, islandRemoval: "always" }),
-    ).toHaveLength(0);
+      buildPour({
+        ...split,
+        traces: [splitter, anchor],
+        minIslandAreaMm2: 0,
+        islandRemoval: "always",
+      }),
+    ).toHaveLength(1);
   });
 });
 

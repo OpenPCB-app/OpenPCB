@@ -211,17 +211,6 @@
       "whiteBlack": 1,
       "heavyShadow": 1
     },
-    "src/modules/designer/frontend/three-d/Board3DCanvas.tsx": {
-      "palette": 12
-    },
-    "src/modules/designer/frontend/three-d/Board3DOverlay.tsx": {
-      "palette": 49,
-      "tinyText": 2,
-      "nativeSelect": 1,
-      "backdropBlur": 4,
-      "heavyShadow": 4,
-      "whiteBlack": 1
-    },
     "src/modules/knowledge/frontend/Space.tsx": {
       "palette": 2
     },

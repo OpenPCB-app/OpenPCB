@@ -3,7 +3,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PcbHitCandidate } from "./pcb-hit";
-import { PcbDisambiguationPopup } from "./PcbDisambiguationPopup";
+import { PcbDisambiguationPopup, formatCandidateLabel } from "./PcbDisambiguationPopup";
 
 let host: HTMLDivElement;
 let root: Root;
@@ -63,6 +63,42 @@ function press(
   });
   return event;
 }
+
+describe("PcbDisambiguationPopup pointer", () => {
+  const pointerDown = (target: EventTarget, init: PointerEventInit = {}) =>
+    act(() => {
+      target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, ...init }));
+    });
+
+  it("closes on a press on the canvas, which cancels the mouse events", () => {
+    const canvas = document.createElement("div");
+    // As the canvas does: nobody above it sees the press.
+    canvas.addEventListener("pointerdown", (event) => event.stopPropagation());
+    document.body.append(canvas);
+    pointerDown(canvas, { altKey: true });
+    expect(onClose).not.toHaveBeenCalled();
+    pointerDown(host.querySelector('[role="option"]')!);
+    expect(onClose).not.toHaveBeenCalled();
+    pointerDown(canvas);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("formatCandidateLabel", () => {
+  it("names nets, parts and layers instead of ids", () => {
+    const projection = {
+      netNames: { "net-1": "GND" },
+      placements: [{ id: "placement-1", reference: "U1" }],
+    } as never;
+    const label = (candidate: unknown) =>
+      formatCandidateLabel(candidate as PcbHitCandidate, projection);
+    expect(label({ kind: "pad", hit: { padNumber: "2", placementId: "placement-1" } })).toBe("Pad 2 · U1");
+    expect(label({ kind: "trace", hit: { trace: { layer: "B.Cu", netId: "net-1" } } })).toBe(
+      "Trace · GND · Bottom Copper",
+    );
+    expect(label({ kind: "via", via: { netId: null } })).toBe("Via");
+  });
+});
 
 describe("PcbDisambiguationPopup keyboard", () => {
   it("cycles with arrows and picks the active item with Enter", () => {

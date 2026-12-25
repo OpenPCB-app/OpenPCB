@@ -135,6 +135,8 @@ export function getNetMergePolicy(command: DesignerCommand): NetMergePolicy | nu
     const policies = command.commands.map(getNetMergePolicy);
     return policies.includes("naming") ? "naming" : policies.includes("geometry") ? "geometry" : null;
   }
+  // Drawing a wire is itself the decision to join its ends, so it is judged only where the caller asks for it.
+  if (command.type === "create_wire") return command.confirmMerge === false ? "geometry" : null;
   if (!isNetMergeGatedCommand(command) || command.confirmMerge === true) return null;
   return NAMING_COMMANDS.some((type) => command.type === type) ? "naming" : "geometry";
 }

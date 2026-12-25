@@ -21,6 +21,7 @@ import {
   validateImportedSymbol,
 } from "./inspect-kicad";
 import type { CommitKicadRequest, CommitKicadResponse } from "./types";
+import type { SymbolPinRules } from "./validate-symbol";
 import {
   type FootprintWithPads,
   validateFootprintPads,
@@ -138,7 +139,7 @@ export function validateImportedFootprint(
 ): void {
   if (blockers && blockers.length > 0) {
     throw new ImportValidationError(
-      `Footprint "${footprint.name}" can't be imported correctly yet: ${blockers.join("; ")}.`,
+      `Footprint "${footprint.name}" can't be imported correctly yet: ${blockers.join("; ")}. Use another footprint, or draw this one in OpenPCB.`,
     );
   }
   validateFootprintPads(footprint, { allowUnnumberedPads: true });
@@ -153,6 +154,7 @@ function dedupeTags(values: readonly string[]): string[] {
 export function commitKicadImport(
   ctx: CoreBackendModuleContext,
   input: CommitKicadRequest,
+  symbolRules?: SymbolPinRules,
 ): CommitKicadResponse {
   const parsed = parseImportBundle(input);
 
@@ -174,7 +176,7 @@ export function commitKicadImport(
       "Selected symbol is not present in import payload",
     );
   }
-  validateImportedSymbol(parsed, selectedSymbol);
+  validateImportedSymbol(parsed, selectedSymbol, symbolRules);
 
   const selectedFootprint = symbolOnlyImport
     ? null

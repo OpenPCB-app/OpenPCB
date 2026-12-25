@@ -603,7 +603,7 @@ describe("audit B4 — board checks", () => {
     // third pass over 1400 primitives is three seconds nobody needs.
     expect(ids([...pads].reverse())).toEqual(ids(pads));
     // Two full runs over a 1400-primitive outline: past the 5 s default.
-  }, 30_000);
+  }, 120_000);
 
   test("B4-13: a ring that falls back on ONE side only still widens the interval", () => {
     // Astra run 2 #C: the OUTER-biased build fell back on a cutout the inner

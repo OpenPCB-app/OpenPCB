@@ -5,15 +5,21 @@
  * UNCHANGED engine on a structured clone of the projection, so its report is
  * the same bytes `runDrc` produces in-thread (§6). It imports only from
  * `src/shared/**` (plus `src/sdks/designer` types) and `node:worker_threads`:
- * no `src/core`, no `src/modules`, no database, no environment. It never
+ * no `src/core`, no `src/modules`, no database, no environment. The autorouter
+ * uses the same entry in a second worker of its own (contract 16 §6). It never
  * calls `process.exit` — the client owns the thread's lifetime.
  */
 import { parentPort } from "node:worker_threads";
 import type { RawFootprintLookup } from "../../pcb-geometry/courtyard";
+import { planRoutes } from "../../pcb-routing/autoroute/plan-routes";
+import { fillFromKey } from "../../rendering/copper-fill/copper-fill-geometry";
 import { runDrc } from "../drc-engine";
 import { DrcCancelledError, type DrcStage, type DrcTick } from "../types";
 import {
   PROGRESS_MIN_MS,
+  type AutorouteWorkerRequest,
+  type AutorouteWorkerResponse,
+  type DrcWorkerFillRequest,
   type DrcWorkerRequest,
   type DrcWorkerResponse,
 } from "./protocol";
@@ -23,8 +29,25 @@ if (!parentPort) {
 }
 const port = parentPort;
 
-function post(message: DrcWorkerResponse): void {
+function post(message: DrcWorkerResponse | AutorouteWorkerResponse): void {
   port.postMessage(message);
+}
+
+function postError(runId: string, error: unknown): void {
+  post({
+    type: "error",
+    runId,
+    message: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack : undefined,
+  });
+}
+
+function fillOne({ runId, keys }: DrcWorkerFillRequest): void {
+  try {
+    post({ type: "done", runId, fills: keys.map(fillFromKey) });
+  } catch (error) {
+    postError(runId, error);
+  }
 }
 
 function runOne(request: DrcWorkerRequest): void {
@@ -76,19 +99,47 @@ function runOne(request: DrcWorkerRequest): void {
       post({ type: "cancelled", runId });
       return;
     }
-    post({
-      type: "error",
-      runId,
-      message: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-    });
+    postError(runId, error);
   }
 }
 
-port.on("message", (request: DrcWorkerRequest) => {
-  if (request.type !== "run") return;
-  runOne(request);
-});
+function autorouteOne(message: AutorouteWorkerRequest): void {
+  const { runId, projection, request, cancel } = message;
+  const flag = new Int32Array(cancel);
+  let lastPhase: string | null = null;
+  let lastPostMs = Number.NEGATIVE_INFINITY;
+  try {
+    const result = planRoutes(projection, request, {
+      shouldCancel: () => Atomics.load(flag, 0) === 1,
+      onProgress: (progress) => {
+        const now = performance.now();
+        if (
+          progress.phase === lastPhase &&
+          now - lastPostMs < PROGRESS_MIN_MS
+        ) {
+          return;
+        }
+        lastPhase = progress.phase;
+        lastPostMs = now;
+        post({ type: "progress", runId, progress });
+      },
+    });
+    post({ type: "done", runId, result });
+  } catch (error) {
+    postError(runId, error);
+  }
+}
+
+port.on(
+  "message",
+  (
+    request: DrcWorkerRequest | DrcWorkerFillRequest | AutorouteWorkerRequest,
+  ) => {
+    if (request.type === "run") runOne(request);
+    else if (request.type === "fill") fillOne(request);
+    else if (request.type === "autoroute") autorouteOne(request);
+  },
+);
 
 // Last, so the client only unblocks once the engine graph is imported.
 post({ type: "ready" });

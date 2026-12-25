@@ -37,7 +37,7 @@ and the vendor READMEs. Do not label these candidates as published releases.
 | Stop/Continue/recovery | Canonical cancel/resume, cumulative budgets and manual recovery; boot never initiates inference or repeats domain writes | Host, real HTTP crash/domain recovery and parity tests |
 | Tasks | Visible paged monitor over the same canonical DB, maximum 50 rows/page, chat links, meaningful empty/errors, lifecycle actions | `tasks-monitor.test.ts`, mounted Tasks tests, HTTP paging test |
 | Renderer stream | Canonical React client, durable replay cursor, lost-response retry identity, remount and selected-chat isolation | Mounted conversation transport tests and isolated browser harness |
-| MCP | Public AgentKit protocol adapter; actual catalog, prompts, concrete resource reads, live actor isolation, native guarded writes; no inference surface | `native-mcp.test.ts`, catalog fixture |
+| MCP | Public AgentKit protocol adapter; actual catalog, prompts, concrete resource reads, live actor isolation, native guarded writes; tools for boards, parts and files that only MCP clients get; no inference surface | `native-mcp.test.ts`, catalog fixture |
 
 The app provider DTO and SQLite rows have no persisted custom-header field. Historical extra headers
 were transient managed-cloud attribution, not ordinary API-key/local settings. The desktop host

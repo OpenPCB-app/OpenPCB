@@ -119,6 +119,8 @@ export interface ProjectionPoursOptions {
   records?: CopperRecords;
   /** Fill only the zones on this layer. */
   layer?: PcbCopperLayerId;
+  /** Fill only these zones; the others still carve them. */
+  zoneIds?: ReadonlySet<string>;
   /** Checkpoint before every zone (execution contract 09 §6). */
   tick?: (index: number, total: number) => void;
 }
@@ -140,10 +142,11 @@ export function buildProjectionPours(
     knownNetIds: new Set(Object.keys(p.netNames)),
   });
   const { keepouts } = collectKeepouts({ keepouts: p.keepouts, layerCount });
-  const selected =
-    opts.layer === undefined
-      ? zones
-      : zones.filter((zone) => zone.layer === opts.layer);
+  const selected = zones.filter(
+    (zone) =>
+      (opts.layer === undefined || zone.layer === opts.layer) &&
+      (opts.zoneIds === undefined || opts.zoneIds.has(zone.id)),
+  );
   if (selected.length === 0) return [];
   const base = pourBaseParams(p);
   const records =

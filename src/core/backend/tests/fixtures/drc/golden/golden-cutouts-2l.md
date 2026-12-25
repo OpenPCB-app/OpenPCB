@@ -43,7 +43,7 @@ Deliberate violation-bearing items:
 Ordinary routing (U1/J1/J2/R1-R6, a GND pour zone) pads out the primitive
 count comfortably past the >=80 gate and contributes incidental realistic
 violations (`NETCLASS_TRACE_WIDTH`, `TRACK_DANGLING`, `VIA_DANGLING`,
-`ISOLATED_COPPER_ISLAND`) that are not part of this fixture's contract but are
+`MASK_BRIDGE`, `ISOLATED_COPPER_ISLAND`) that are not part of this fixture's contract but are
 expected of a board this size.
 
 ## Pads without a net that a named net touches

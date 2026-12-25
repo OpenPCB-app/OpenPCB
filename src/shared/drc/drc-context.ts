@@ -58,7 +58,7 @@ import { DEFAULT_COURTYARD_FALLBACK_MM } from "./checks/courtyard";
 import type { BridgeEntry } from "./checks/clearance-judge";
 import { outlineProblems } from "./checks/outline";
 import { anchorKey } from "./violation-id";
-import { FAB_PRESETS } from "./fab-presets";
+import { FAB_PRESETS, fabPresetOn } from "./fab-presets";
 import { GEOM_EPS_MM, SHORT_EPS_MM } from "../pcb-geometry/tolerance";
 import {
   boardMinimumFor,
@@ -318,6 +318,8 @@ export interface LegalityContext {
    * pair, and on the interactive path (R1 #2).
    */
   holeKeys: readonly string[];
+  /** The plated hole through a pad shape, for the fab's drill-wall row. */
+  padDrills: ReadonlyMap<DrcPad, DrcHole>;
   /** Finished board thickness (mm); for via aspect-ratio. */
   boardThicknessMm: number;
   /** Minimum drill-edge-to-board-edge spacing (mm). */
@@ -763,18 +765,21 @@ export function itemsFromRecords(
     });
   }
 
-  for (const vg of vias) {
-    holes.push({
-      anchor: { kind: "via", viaId: vg.via.id },
-      kind: "via",
-      netId: vg.netId,
-      copper: vg,
-      center: vg.center,
-      drillMm: vg.via.drillMm,
-    });
-  }
+  for (const vg of vias) holes.push(viaHole(vg));
 
   return { traces, pads, vias, holes };
+}
+
+/** The barrel of a via as a hole. */
+export function viaHole(vg: DrcViaGeom): DrcHole {
+  return {
+    anchor: { kind: "via", viaId: vg.via.id },
+    kind: "via",
+    netId: vg.netId,
+    copper: vg,
+    center: vg.center,
+    drillMm: vg.via.drillMm,
+  };
 }
 
 /** Every pair kind a clearance can resolve for; `maxClearanceBoundMm` maxes them. */
@@ -791,11 +796,30 @@ const DRC_PAIR_KINDS: readonly DrcPairKind[] = [
   "pourToPour",
 ];
 
-/** The fabricator's clearance floor, or 0 for `custom` (its own opt-out). */
+/**
+ * The fabricator's clearance floor at 1 oz copper, or 0 for `custom` (its own
+ * opt-out). A verdict on one layer reads `fabPresetOn`, which knows the weight.
+ */
 export function fabMinClearanceMm(fabricator: PcbFabricatorId): number {
   return fabricator === "custom"
     ? 0
     : (FAB_PRESETS[fabricator]?.minClearanceMm ?? 0);
+}
+
+/**
+ * The widest copper gap a fab row can judge for a copper pair: the clearance
+ * floor of either copper weight, and the drill-wall rows of plated holes, which
+ * lie inside the copper the gap is measured to.
+ */
+export function fabPairReachMm(board: PcbBoardSettings): number {
+  const preset =
+    board.fabricator === "custom" ? null : FAB_PRESETS[board.fabricator];
+  return Math.max(
+    fabPresetOn("F.Cu", board)?.minClearanceMm ?? 0,
+    fabPresetOn("In1.Cu", board)?.minClearanceMm ?? 0,
+    preset?.minViaHoleToCopperMm ?? 0,
+    preset?.minPthToCopperMm ?? 0,
+  );
 }
 
 /**
@@ -813,7 +837,7 @@ function maxClearanceBound(
   // is judged at its TIER net, which may be the board's widest HV class.
   let max = Math.max(
     SHORT_EPS_MM,
-    fabMinClearanceMm(board.fabricator),
+    fabPairReachMm(board),
     maxCreepageBound(board),
   );
   for (const kind of DRC_PAIR_KINDS) {
@@ -838,6 +862,7 @@ function maxHoleBound(board: PcbBoardSettings): number {
     copperToHoleClearanceMm(board.designRules),
     boardMinimumFor("holeToHole", board.designRules),
     preset ? Math.max(preset.holeToHoleViaMm, preset.holeToHolePthMm) : 0,
+    preset?.minNpthToCopperMm ?? 0,
   );
   for (const rule of board.drcRules ?? []) {
     if (rule.constraint.kind === "holeToHole") {
@@ -1037,6 +1062,11 @@ export function buildDrcItems(
     vias,
     holes,
     holeKeys: holes.map((h) => anchorKey(h.anchor)),
+    padDrills: new Map(
+      holes.flatMap((h) =>
+        h.copper && !("via" in h.copper) ? [[h.copper, h] as const] : [],
+      ),
+    ),
     boardThicknessMm: board.boardThicknessMm ?? DEFAULT_BOARD_THICKNESS_MM,
     holeToBoardEdgeMm,
     // Already canonicalised by buildBoardRegion — no second flatten.

@@ -300,6 +300,46 @@ describe("DRC P1 — C4 via-in-pad hole skip", () => {
       }),
     );
     expect(codes(report)).not.toContain("HOLE_TO_HOLE");
+    expect(codes(report)).toContain("HOLES_CO_LOCATED");
+  });
+
+  test("two vias of one net at one point are one hole too many, whatever their drills", () => {
+    for (const drillMm of [0.4, 0.6]) {
+      const report = runDrc(
+        projection({
+          vias: [
+            via("v1", { netId: "n1", drillMm: 0.4 }),
+            via("v2", { netId: "n1", drillMm }),
+          ],
+        }),
+      );
+      const found = report.violations.filter((v) => v.code === "HOLES_CO_LOCATED");
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatchObject({
+        severity: "warning",
+        anchors: [
+          { kind: "via", viaId: "v1" },
+          { kind: "via", viaId: "v2" },
+        ],
+        locationMm: { x: 0, y: 0 },
+      });
+      expect(codes(report)).not.toContain("HOLE_TO_HOLE");
+    }
+  });
+
+  test("stacked blind vias are drilled apart; spans that overlap are not", () => {
+    const colocated = (fromLayer: "In1.Cu" | "F.Cu") =>
+      runDrc(
+        projection({
+          board: board({ layerCount: 4 }),
+          vias: [
+            via("v1", { netId: "n1", viaType: "micro", fromLayer: "F.Cu", toLayer: "In1.Cu" }),
+            via("v2", { netId: "n1", viaType: "blind", fromLayer, toLayer: "In2.Cu" }),
+          ],
+        }),
+      ).violations.filter((v) => v.code === "HOLES_CO_LOCATED");
+    expect(colocated("In1.Cu")).toHaveLength(0);
+    expect(colocated("F.Cu")).toHaveLength(1);
   });
 
   test("coincident holes on different nets are still flagged", () => {

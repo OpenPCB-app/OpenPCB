@@ -295,9 +295,10 @@ each of which still leaves ≥ 4 mm to the neighbouring row.
 | `TRACE_OVERLAP` | 1 | F, the two coincident `D6_N` records (10.000 mm) — the DFM twin of that region's `loop` |
 | `TRACK_DANGLING` | 3 | C's two fragment caps (`t3n1`, `t3n2`) and G's stub (`t7ps`). Regions C and G are the two places this fixture deliberately leaves copper with a free end; every other trace ends in a pad, which is what gives every other net a routed length at all (§2.1) |
 | `UNCONNECTED_NET` | 1 | C, `D3_N` — the 6 mm hole leaves one airwire. DRC derives its own ratsnest, so the fixture needs no `computeRatsnest` flag |
+| `MASK_BRIDGE` | 16 | the two pads of each `U*` part stand closer than twice the default mask expansion, so their openings merge (11 §4). Not what this fixture is about |
 
-Summary: **3 errors / 21 warnings / 24 violations**. `DIFF_PAIR_GAP` is the
-only error code this board raises; the corpus keeps provoking it from here AND
+Summary: **19 errors / 21 warnings / 40 violations**. Without the merged
+openings `DIFF_PAIR_GAP` is the only error; the corpus keeps provoking it from here AND
 from `golden-census-2l`'s 2 mm parallel run at a 0.5 mm gap against a 0.2 mm
 target, which the 15° gate leaves untouched.
 

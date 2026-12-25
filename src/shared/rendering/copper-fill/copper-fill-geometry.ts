@@ -29,7 +29,7 @@ import {
   ensureCcwRing,
   ringSignedArea,
 } from "../../pcb-geometry/ring-utils";
-import { ringStrictlyInside } from "../../pcb-geometry/region-rings";
+import { pointInPolygon } from "../../pcb-geometry/pcb-clearance-geometry";
 import { ringsOverlapPositiveArea } from "../../pcb-geometry/area-overlap";
 import {
   buildBoardRegion,
@@ -39,7 +39,6 @@ import {
   buildCopperRecords,
   type CopperRecords,
   type PadCopperRecord,
-  type TraceCopperRecord,
 } from "../../pcb-connectivity/copper-records";
 import {
   freePadItemKey,
@@ -62,6 +61,14 @@ import {
   type DrillInstance,
 } from "../pcb/pcb-drills";
 import { placementPads } from "../../pcb-geometry/pad-geometry";
+import { indexRings } from "../../pcb-geometry/region-index";
+import {
+  boundsMeet,
+  boundsOfPoints,
+  ringStrictlyInside,
+} from "../../pcb-geometry/region-rings";
+import type { RingBounds } from "../../pcb-geometry/pad-outline";
+import { segmentToSegmentDistance } from "../../pcb-geometry/pcb-trace-geometry";
 import {
   buildDiscRing,
   buildThermalSpokes,
@@ -70,6 +77,7 @@ import {
   isSameNetAsPour,
   type ClipperPolygon,
   type ClipperRing,
+  type ThermalSpoke,
 } from "./copper-fill-trace-geometry";
 import {
   ARC_TOLERANCE_MM,
@@ -81,11 +89,16 @@ import {
   offsetRound,
   polyToPathsD,
   PRECISION,
-  removeOnlyFillet,
   splitIslands,
   union,
 } from "./copper-geometry-kernel";
+import { ContentCache } from "./content-cache";
 import { islandMemberKeys, type IslandMemberCandidate } from "./island-members";
+import {
+  islandThermalSpokes,
+  type ThermalPad,
+  type ThermalSpokes,
+} from "./thermal-spokes";
 
 // Minimum disconnected pour-island area below which the island is pruned
 // (KiCad `min_island_area`). Connected islands are always kept.
@@ -93,18 +106,17 @@ const DEFAULT_MIN_POUR_ISLAND_AREA_MM2 = 1.0;
 // Minimum copper width — necks thinner than this are removed by the min-width
 // open. Sourced from `designRules.minimums.traceWidthMm` at the call site.
 const DEFAULT_MIN_COPPER_THICKNESS_MM = 0.2;
-// Aesthetic convex-corner fillet on the pour boundary (Flux look). Clearance
-// stays safe because the fillet is a remove-only (anti-extensive) open.
-const DEFAULT_POUR_CORNER_RADIUS_MM = 0.4;
 // Thermal-relief defaults (IPC-2221: 2–4 spokes, 0.2–0.5 mm). Applied only when
 // `padConnection` is `"thermal"` or `"thruHoleThermal"` (drilled pads only);
 // the default `"solid"` floods same-net pads.
-const DEFAULT_THERMAL_SPOKE_WIDTH_MM = 0.4;
-const DEFAULT_THERMAL_RELIEF_GAP_MM = 0.4;
+export const DEFAULT_THERMAL_SPOKE_WIDTH_MM = 0.4;
+export const DEFAULT_THERMAL_RELIEF_GAP_MM = 0.4;
 const DEFAULT_THERMAL_SPOKE_COUNT = 4;
 // PAD-LOCAL angle of the first spoke (contract §6): 90° puts the four spokes on
 // the edge midpoints of a rect / roundrect / oval pad instead of its corners.
 const DEFAULT_THERMAL_SPOKE_ANGLE_DEG = 90;
+// A round pad has no edges; between the pads of a row its diagonals stay free.
+const ROUND_PAD_THERMAL_SPOKE_ANGLE_DEG = 45;
 // Slight under-erosion so the chamfer-deflate/round-inflate min-width pass never
 // quite reaches the clearance boundary before the re-clip.
 const MIN_THICKNESS_EPS_MM = 0.001;
@@ -184,8 +196,8 @@ export interface ThermalConfig {
   spokeWidthMm: number;
   gapMm: number;
   spokeCount: number;
-  /** Pad-LOCAL angle of the first spoke (deg). */
-  angleDeg: number;
+  /** Pad-LOCAL angle of the first spoke (deg); absent = by the pad's shape. */
+  angleDeg?: number;
 }
 
 /** `padConnection` for ONE pad, after `"thruHoleThermal"` is resolved. */
@@ -194,10 +206,10 @@ export type ResolvedPadConnection = "solid" | "thermal" | "none";
 /**
  * Resolve `padConnection` for one same-net pad (contract §4).
  * `"thruHoleThermal"` is `"thermal"` for a drilled (through-hole) pad and
- * `"none"` for an undrilled (SMD) one. `"none"` means the pad is treated as
- * DIFFERENT-net copper: it leaves the same-net set entirely — no member, a full
- * clearance halo — which is the fail-safe direction (fewer connections, never
- * more). An absent override keeps `"solid"`.
+ * `"solid"` for an undrilled (SMD) one, as KiCad's `thru_hole_only`. `"none"`
+ * means the pad is treated as DIFFERENT-net copper: it leaves the same-net set
+ * entirely — no member, a full clearance halo. An absent override keeps
+ * `"solid"`.
  */
 export function resolvePadConnection(
   connection: PcbZonePadConnection | undefined,
@@ -209,33 +221,94 @@ export function resolvePadConnection(
     case "thermal":
       return "thermal";
     case "thruHoleThermal":
-      return drilled ? "thermal" : "none";
+      return drilled ? "thermal" : "solid";
     default:
       return "solid";
   }
 }
 
+/** Copper or a hole as the few numbers its polygon is drawn from. */
+type PourShape =
+  | { ring: ClipperRing }
+  | { disc: { center: PcbPointMm; radiusMm: number } }
+  | { segment: { a: PcbPointMm; b: PcbPointMm; halfWidthMm: number } };
+
+/**
+ * Circumscribed where it is round: neither the halo of a sampled barrel or
+ * trace cap nor a sampled hole may ever be short (§4, §5). Null when nothing is
+ * left to draw.
+ */
+function shapeRing(shape: PourShape): ClipperRing | null {
+  if ("ring" in shape) return shape.ring;
+  if ("disc" in shape) {
+    const { center, radiusMm } = shape.disc;
+    return buildDiscRing(center, radiusMm, undefined, true);
+  }
+  const { a, b, halfWidthMm } = shape.segment;
+  return buildTraceSegmentStadium(a, b, halfWidthMm, undefined, true);
+}
+
 /** One different-net obstacle plus the clearance ITS net resolves to (§5). */
 interface ObstacleCopper {
   clearanceMm: number;
-  poly: ClipperPolygon;
+  shape: PourShape;
+}
+
+/** Same-net copper under its connectivity item key (`copper-items.ts`). */
+type PourMember = PourShape &
+  Pick<IslandMemberCandidate, "key" | "pad" | "rounded"> & {
+    /** The exact circle of a round pad. */
+    round?: { center: PcbPointMm; radiusMm: number };
+  };
+
+function memberCandidate(member: PourMember): IslandMemberCandidate[] {
+  const ring = shapeRing(member);
+  if (!ring) return [];
+  const { key, pad, rounded } = member;
+  const disc = "disc" in member ? member.disc : member.round;
+  return [
+    {
+      key,
+      poly: [ring],
+      ...(pad ? { pad } : {}),
+      ...(disc ? { disc } : {}),
+      ...(rounded ? { rounded } : {}),
+      ...("segment" in member ? { segment: member.segment } : {}),
+    },
+  ];
 }
 
 interface BareCopper {
   /** Different-net / unknown-net / layer-invalid copper on this layer. */
   diffNet: ObstacleCopper[];
   /**
-   * Every same-net bare-copper polygon tagged with its connectivity item key
-   * (`copper-items.ts`), for island membership. A trace contributes one entry
-   * per stadium, so keys repeat — membership dedupes.
+   * All same-net bare copper, for island membership. A trace contributes one
+   * entry per segment, so keys repeat — membership dedupes.
    */
-  sameNetItems: IslandMemberCandidate[];
+  members: PourMember[];
+  /** Same-net pads that join the pour through thermal spokes only. */
+  relieved: RelievedPad[];
+}
+
+interface RelievedPad {
+  key: string;
+  ring: ClipperRing;
+  center: PcbPointMm;
+  rotationDeg: number;
+  mirrored: boolean;
+  /** Pad-LOCAL angle of the first spoke (deg). */
+  angleDeg: number;
+}
+
+interface ThermalReliefs {
   /**
-   * Thermal-relief knockouts (exact `PathsD`, no clearance halo): the relief gap
-   * ring around each same-net pad with the spoke bridges carved out. Subtracted
-   * from the pour so it reconnects to the pad only through the spokes.
+   * Exact knockout, no clearance halo: the relief gap ring around each pad with
+   * the spoke bridges carved out. Subtracted from the pour so it reconnects to
+   * the pad only through the spokes.
    */
-  thermalKnockouts: PathsD[];
+  knockout: PathsD;
+  /** The pads behind that knockout, by item key. */
+  pads: Map<string, ThermalPad>;
 }
 
 /**
@@ -295,30 +368,6 @@ function padRecordKey(record: PadCopperRecord): string {
     : freePadItemKey(record.anchor.freePadId);
 }
 
-/** Stadium chain of one trace record (already mm, contract §4). */
-function traceRecordStadiums(
-  record: TraceCopperRecord,
-): Array<{ poly: ClipperPolygon; midpointMm: PcbPointMm }> {
-  if (record.pointsMm.length < 2 || record.halfWidthMm <= 0) return [];
-  const out: Array<{ poly: ClipperPolygon; midpointMm: PcbPointMm }> = [];
-  for (let i = 1; i < record.pointsMm.length; i += 1) {
-    const a = record.pointsMm[i - 1]!;
-    const b = record.pointsMm[i]!;
-    // Circumscribed caps: a trace obstacle's halo must never be short (§4);
-    // the same superset is harmless for same-net copper (R1 finding 2).
-    const ring = buildTraceSegmentStadium(a, b, record.halfWidthMm, undefined, true);
-    // The segment MIDPOINT is the evaluation point of this obstacle's area
-    // membership (rule-semantics §6): one resolution per segment, so a
-    // polyline that leaves an area is cleared per segment, not as a whole.
-    if (ring)
-      out.push({
-        poly: [ring],
-        midpointMm: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-      });
-  }
-  return out;
-}
-
 /** Max distance from `center` to any vertex of `ring` (mm). */
 function ringRadius(ring: ClipperRing, center: PcbPointMm): number {
   let r = 0;
@@ -343,8 +392,17 @@ function toCcw(ring: ClipperRing): ClipperRing {
   return tupleRingSignedArea(ring) < 0 ? [...ring].reverse() : ring;
 }
 
+interface ThermalRelief {
+  center: PcbPointMm;
+  /** The pad grown by the relief gap. */
+  around: PathsD;
+  /** `around` without the pad copper and its spokes. */
+  gap: PathsD;
+  spokes: ThermalSpoke[];
+}
+
 /**
- * Thermal-relief knockout for one same-net pad: the relief gap (pad inflated by
+ * Thermal relief of one same-net pad: the relief gap (pad inflated by
  * `gap`) minus the pad copper and the spoke bridges, so subtracting it leaves a
  * gap ring crossed by `spokeCount` necks.
  *
@@ -362,17 +420,18 @@ function toCcw(ring: ClipperRing): ClipperRing {
  * NEVER catches: a lost knockout floods the pad solid, which silently defeats
  * the relief. Any boolean failure fails the whole pour instead (§3, §8).
  */
-function buildThermalKnockout(
+function buildThermalRelief(
   worldRing: ClipperRing,
   center: PcbPointMm,
   rotationDeg: number,
   mirrored: boolean,
   thermal: ThermalConfig,
-): PathsD {
+  angleDeg: number,
+): ThermalRelief {
   // A mirrored (bottom-side) pad's local frame is reflected: its first spoke
   // sits at `180° − angle` in the reflected frame (R1 finding 6), which the
   // default 90° maps onto itself.
-  const localAngleDeg = mirrored ? 180 - thermal.angleDeg : thermal.angleDeg;
+  const localAngleDeg = mirrored ? 180 - angleDeg : angleDeg;
   const padCcw = toCcw(worldRing);
   const padPaths = polyToPathsD([padCcw]);
   const padInflated = dilateOrFail(
@@ -388,13 +447,51 @@ function buildThermalKnockout(
     thermal.spokeWidthMm,
     thermal.spokeCount,
     localAngleDeg + rotationDeg,
-  ).map((poly): ClipperPolygon => poly.map(toCcw));
+  ).map((spoke) => ({ ...spoke, poly: spoke.poly.map(toCcw) }));
   const carve = unionOrFail(
     "thermal spoke",
     padPaths,
-    multiPolyToPathsD(spokes),
+    multiPolyToPathsD(spokes.map(({ poly }) => poly)),
   );
-  return difference(padInflated, carve);
+  return {
+    center,
+    around: padInflated,
+    gap: difference(padInflated, carve),
+    spokes,
+  };
+}
+
+/**
+ * The relief gaps of all pads together. At a fine pitch they overlap, and there
+ * the gap of one pad must not cut a spoke of the next: a spoke stays whole when
+ * its end is in the pour, in another pad or on another spoke. One that ends in
+ * the gap of another pad leads nowhere and is cut.
+ */
+function thermalKnockout(reliefs: readonly ThermalRelief[]): PathsD {
+  const boxes = reliefs.map(({ around }) => boundsOfPoints(around.flat()));
+  const kept = reliefs.flatMap(({ center, around, spokes }, i) => {
+    const near = reliefs.filter(
+      (_, j) => j !== i && boundsMeet(boxes[i]!, boxes[j]!, 0),
+    );
+    if (near.length === 0) return [];
+    return spokes.flatMap(({ poly, direction: d }) => {
+      const spoke = intersection(around, polyToPathsD(poly));
+      const reach = Math.max(
+        ...spoke
+          .flat()
+          .map((p) => (p.x - center.x) * d.x + (p.y - center.y) * d.y),
+      );
+      const end = { x: center.x + d.x * reach, y: center.y + d.y * reach };
+      const isCut = near.some(({ gap }) =>
+        gap.reduce((inside, ring) => inside !== pointInPolygon(end, ring), false),
+      );
+      return isCut ? [] : spoke;
+    });
+  });
+  return difference(
+    reliefs.flatMap(({ gap }) => gap),
+    kept,
+  );
 }
 
 /** Tier net per record, in `records.traces` / `.pads` / `.vias` order. */
@@ -456,22 +553,18 @@ function collectBareCopper(input: BareCopperInput): BareCopper {
   // the copper the judge measures.
   const tiers = pourTierNets(records, input.layerCount);
   const diffNet: ObstacleCopper[] = [];
-  const sameNetItems: BareCopper["sameNetItems"] = [];
-  const thermalKnockouts: PathsD[] = [];
-  // Every obstacle as an independent CCW solid: pad rings arrive CCW, a
-  // mirrored pad ring and every stadium arrive CW, and the NonZero union would
-  // cancel a CW ring inside a CCW one into a hole — an un-clearanced void the
-  // pour then floods (Astra S5 run 2 #1, the keepout lesson of S4 again).
+  const members: PourMember[] = [];
+  const relieved: RelievedPad[] = [];
   const pushObstacle = (
     kind: CopperFillObstacle["kind"],
     netId: string | null,
     tierNetId: string | null,
     pointMm: PcbPointMm,
-    poly: ClipperPolygon,
+    shape: PourShape,
   ): void => {
     diffNet.push({
       clearanceMm: input.obstacleClearanceMm({ kind, netId, tierNetId, pointMm }),
-      poly: poly.map(toCcw),
+      shape,
     });
   };
 
@@ -481,9 +574,9 @@ function collectBareCopper(input: BareCopperInput): BareCopper {
     if (!padRecordHasCopper(record)) continue;
     const onLayer = record.resolvedLayers.includes(layer);
     if (!onLayer && !record.declaredLayerInvalid) continue;
-    const poly: ClipperPolygon = [ringToClipperRing(record.ring)];
+    const ring = ringToClipperRing(record.ring);
     if (record.declaredLayerInvalid) {
-      pushObstacle("pad", record.netId, tierNetId, record.center, poly);
+      pushObstacle("pad", record.netId, tierNetId, record.center, { ring });
       continue;
     }
     // A `std` free pad is drilled by definition (S3a) whatever `drillMm` says.
@@ -505,24 +598,29 @@ function collectBareCopper(input: BareCopperInput): BareCopper {
         ? resolvePadConnection(padConnection, drilled)
         : "none";
     if (mode === "none") {
-      pushObstacle("pad", record.netId, tierNetId, record.center, poly);
+      pushObstacle("pad", record.netId, tierNetId, record.center, { ring });
       continue;
     }
-    sameNetItems.push({
-      key: padRecordKey(record),
-      poly,
-      ...(record.disc ? { disc: record.disc } : {}),
+    const key = padRecordKey(record);
+    members.push({
+      key,
+      ring,
+      pad: true,
+      ...(record.disc ? { round: record.disc } : { rounded: record.rounded }),
     });
-    if (thermal && mode === "thermal" && poly[0]) {
-      thermalKnockouts.push(
-        buildThermalKnockout(
-          poly[0],
-          record.center,
-          record.rotationDeg,
-          record.mirrored,
-          thermal,
-        ),
-      );
+    if (thermal && mode === "thermal") {
+      relieved.push({
+        key,
+        ring,
+        center: record.center,
+        rotationDeg: record.rotationDeg,
+        mirrored: record.mirrored,
+        angleDeg:
+          thermal.angleDeg ??
+          (record.disc
+            ? ROUND_PAD_THERMAL_SPOKE_ANGLE_DEG
+            : DEFAULT_THERMAL_SPOKE_ANGLE_DEG),
+      });
     }
   }
 
@@ -533,28 +631,24 @@ function collectBareCopper(input: BareCopperInput): BareCopper {
     // net widens a halo, it never welds a pour to copper the connectivity
     // kernel does not join.
     const same = isSameNetAsPour(record.netId, pourNetId);
-    if (!same) {
-      for (const stadium of traceRecordStadiums(record))
+    const { pointsMm, halfWidthMm } = record;
+    if (halfWidthMm <= 0) continue;
+    for (let i = 1; i < pointsMm.length; i += 1) {
+      const a = pointsMm[i - 1]!;
+      const b = pointsMm[i]!;
+      const segment = { a, b, halfWidthMm };
+      if (same) members.push({ key: traceItemKey(record.id), segment });
+      else
+        // The segment MIDPOINT is the evaluation point of this obstacle's area
+        // membership (rule-semantics §6): one resolution per segment, so a
+        // polyline that leaves an area is cleared per segment, not as a whole.
         pushObstacle(
           "trace",
           record.netId,
           tiers.traces[ti]!,
-          stadium.midpointMm,
-          stadium.poly,
+          { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+          { segment },
         );
-      continue;
-    }
-    if (record.pointsMm.length < 2 || record.halfWidthMm <= 0) continue;
-    for (let i = 1; i < record.pointsMm.length; i += 1) {
-      const a = record.pointsMm[i - 1]!;
-      const b = record.pointsMm[i]!;
-      const ring = buildTraceSegmentStadium(a, b, record.halfWidthMm, undefined, true);
-      if (!ring) continue;
-      sameNetItems.push({
-        key: traceItemKey(record.id),
-        poly: [ring],
-        segment: { a, b, halfWidthMm: record.halfWidthMm },
-      });
     }
   }
 
@@ -563,48 +657,56 @@ function collectBareCopper(input: BareCopperInput): BareCopper {
     if (!(record.radiusMm > 0)) continue;
     const onLayer = record.span.includes(layer);
     if (!onLayer && !record.layerSpanInvalid) continue;
-    // Circumscribed: the halo of a sampled barrel must never be short (§4).
-    const poly: ClipperPolygon = [
-      buildDiscRing(record.center, record.radiusMm, undefined, true),
-    ];
+    const disc = { center: record.center, radiusMm: record.radiusMm };
     if (record.layerSpanInvalid || !isSameNetAsPour(record.netId, pourNetId)) {
-      pushObstacle("via", record.netId, tiers.vias[vi]!, record.center, poly);
+      pushObstacle("via", record.netId, tiers.vias[vi]!, record.center, { disc });
       continue;
     }
-    sameNetItems.push({
-      key: viaItemKey(record.via.id),
-      poly,
-      disc: { center: record.center, radiusMm: record.radiusMm },
-    });
+    members.push({ key: viaItemKey(record.via.id), disc });
   }
 
-  return { diffNet, sameNetItems, thermalKnockouts };
+  return { diffNet, members, relieved };
+}
+
+function buildThermalReliefs(
+  relieved: ReadonlyArray<RelievedPad>,
+  thermal: ThermalConfig | undefined,
+): ThermalReliefs {
+  const reliefs: ThermalRelief[] = [];
+  const pads: ThermalReliefs["pads"] = new Map();
+  if (!thermal) return { knockout: [], pads };
+  for (const { key, ring, center, rotationDeg, mirrored, angleDeg } of relieved) {
+    reliefs.push(
+      buildThermalRelief(ring, center, rotationDeg, mirrored, thermal, angleDeg),
+    );
+    const [midGapRing] = dilateOrFail(
+      polyToPathsD([toCcw(ring)]),
+      thermal.gapMm / 2,
+      "thermal relief gap",
+    );
+    if (thermal.gapMm > 0 && midGapRing) pads.set(key, { key, midGapRing });
+  }
+  return { knockout: thermalKnockout(reliefs), pads };
 }
 
 /**
- * One drill aperture: the circumscribed disc of a round hole, or — when the
- * drill is oblong — the circumscribed stadium of its centreline. A slot is
- * ROUTED from cap centre to cap centre, so clearing only the central disc
- * leaves pour copper over the metal the fab removes.
- *
- * Circumscribed: a sampled drill must enclose the true hole (§5), else the pour
- * overhangs it by up to 4.8 ‰ of the radius. The stadium arrives clockwise, so
- * it is normalised like every other ring the NonZero unions consume.
+ * One drill aperture: the disc of a round hole, or — when the drill is oblong —
+ * the stadium of its centreline. A slot is ROUTED from cap centre to cap
+ * centre, so clearing only the central disc leaves pour copper over the metal
+ * the fab removes.
  */
-function drillAperture(drill: DrillInstance): ClipperPolygon {
-  if (!drill.slot) {
-    return [buildDiscRing(drill.centerMm, drill.radiusMm, undefined, true)];
-  }
-  const ring = buildTraceSegmentStadium(
-    drill.slot.a,
-    drill.slot.b,
-    drill.slot.widthMm / 2,
-    undefined,
-    true,
-  );
-  return ring
-    ? [toCcw(ring)]
-    : [buildDiscRing(drill.centerMm, drill.radiusMm, undefined, true)];
+function drillAperture({ centerMm, radiusMm, slot }: DrillInstance): PourShape {
+  const segment = slot && { a: slot.a, b: slot.b, halfWidthMm: slot.widthMm / 2 };
+  return segment && shapeRing({ segment })
+    ? { segment }
+    : { disc: { center: centerMm, radiusMm } };
+}
+
+function aperturePolygons(shapes: ReadonlyArray<PourShape>): ClipperPolygon[] {
+  return shapes.flatMap((shape) => {
+    const ring = shapeRing(shape);
+    return ring ? [[toCcw(ring)]] : [];
+  });
 }
 
 /** Drill apertures (real holes) as bare shapes — subtracted from every layer. */
@@ -613,7 +715,7 @@ function collectApertures(
   placements: ReadonlyArray<PcbPlacedPart>,
   freeHoles: ReadonlyArray<PcbFreeHole>,
   freePads: ReadonlyArray<PcbFreePad>,
-): ClipperPolygon[] {
+): PourShape[] {
   return collectDrills(vias, placements, freeHoles, freePads).map(drillAperture);
 }
 
@@ -633,8 +735,8 @@ function collectNonPlatedApertures(
   freeHoles: ReadonlyArray<PcbFreeHole>,
   freePads: ReadonlyArray<PcbFreePad>,
   placements: ReadonlyArray<PcbPlacedPart>,
-): ClipperPolygon[] {
-  const out: ClipperPolygon[] = [];
+): PourShape[] {
+  const out: PourShape[] = [];
   for (const hole of freeHoles) {
     const drill = freeHoleDrill(hole);
     if (!drill) continue;
@@ -851,20 +953,19 @@ export interface CopperFillPourParams {
   /**
    * Zone override for unattached ("floating") islands — contract §8.
    * `"never"` keeps them all (min area 0); `{ minAreaMm2 }` keeps one when
-   * `area ≥ minAreaMm2`; `"always"` removes every unattached island. Attached
-   * islands are kept in all three cases. When present this WINS over an
-   * explicit `minIslandAreaMm2`; absent ⇒ `minIslandAreaMm2` / the default.
+   * `area ≥ minAreaMm2`; `"always"` removes every unattached island, unless
+   * none is attached. Attached islands are kept in all three cases. When present
+   * this WINS over an explicit `minIslandAreaMm2`; absent ⇒ `minIslandAreaMm2` /
+   * the default.
    */
   islandRemoval?: PcbZoneIslandRemoval;
   /** Minimum copper width (mm) — necks below this are removed. */
   minThicknessMm?: number;
-  /** Aesthetic convex-corner fillet radius (mm). */
-  cornerRadiusMm?: number;
   /**
    * How same-net pads connect to the pour — contract §4. `"solid"` (default)
    * floods over the pad; `"thermal"` leaves a relief gap crossed by spokes
    * (IPC-2221); `"thruHoleThermal"` is `"thermal"` for drilled pads and
-   * `"none"` for SMD ones; `"none"` treats same-net pads as different-net
+   * `"solid"` for SMD ones; `"none"` treats same-net pads as different-net
    * copper (full clearance halo, no island membership).
    */
   padConnection?: PcbZonePadConnection;
@@ -874,7 +975,7 @@ export interface CopperFillPourParams {
   thermalReliefGapMm?: number;
   /** Number of spokes per pad. Default 4. */
   thermalSpokeCount?: number;
-  /** PAD-LOCAL angle of the first spoke (deg). Default 90 (edge midpoints). */
+  /** PAD-LOCAL angle of the first spoke (deg). Default 90 (edge midpoints), 45 on a round pad. */
   thermalSpokeAngleDeg?: number;
   /**
    * Outer ring (mm) of the zone the pour is clipped to. The fillable region
@@ -925,6 +1026,8 @@ export interface CopperFillIsland {
    * (§8), not an electrical claim. `memberKeys.length > 0`.
    */
   attached: boolean;
+  /** Bridges of each thermal pad this island joins (§6); absent without one. */
+  thermalSpokes?: ThermalSpokes[];
 }
 
 export type CopperFillResult =
@@ -1104,7 +1207,8 @@ function canonicalRing(
   }
   if (points.length < 3) return null;
   const signed = ringSignedArea(points);
-  if (signed === 0) return null;
+  // Zero, or NaN from a coordinate that is no number.
+  if (!signed) return null;
   const oriented =
     (winding === "ccw" ? signed < 0 : signed > 0) ? [...points].reverse() : points;
   let start = 0;
@@ -1169,12 +1273,25 @@ function canonicalIsland(
 /** The canonical island plus its S1 membership verdict. */
 function toFillIsland(
   island: CopperIsland,
-  items: BareCopper["sameNetItems"],
+  sameNetItems: ReadonlyArray<IslandMemberCandidate>,
+  thermalPads: ThermalReliefs["pads"],
 ): CopperFillIsland | null {
   const canonical = canonicalIsland(island);
   if (!canonical) return null;
-  const memberKeys = islandMemberKeys(canonical.rings, items);
-  return { ...canonical, memberKeys, attached: memberKeys.length > 0 };
+  const indexed = indexRings(canonical.rings);
+  const memberKeys = islandMemberKeys(canonical.rings, sameNetItems, indexed);
+  const thermalSpokes = islandThermalSpokes(
+    indexed,
+    memberKeys,
+    thermalPads,
+    sameNetItems,
+  );
+  return {
+    ...canonical,
+    memberKeys,
+    attached: memberKeys.length > 0,
+    ...(thermalSpokes.length > 0 ? { thermalSpokes } : {}),
+  };
 }
 
 /**
@@ -1215,6 +1332,11 @@ function ringArea(ring: ReadonlyArray<PcbPointMm>): number {
 
 // --- The pour ---------------------------------------------------------------
 
+type IslandRemovalParams = Pick<
+  CopperFillPourParams,
+  "islandRemoval" | "minIslandAreaMm2"
+>;
+
 /**
  * Minimum unattached-island area (mm²) for the prune, resolving the zone
  * `islandRemoval` override onto the existing `minIslandAreaMm2` input
@@ -1222,7 +1344,7 @@ function ringArea(ring: ReadonlyArray<PcbPointMm>): number {
  * can meet — so the prune keeps only attached islands. `islandRemoval` wins
  * over an explicit `minIslandAreaMm2`.
  */
-function resolveMinIslandAreaMm2(params: CopperFillPourParams): number {
+function resolveMinIslandAreaMm2(params: IslandRemovalParams): number {
   const removal = params.islandRemoval;
   if (removal === "always") return Number.POSITIVE_INFINITY;
   if (removal === "never") return 0;
@@ -1239,6 +1361,21 @@ function resolveMinIslandAreaMm2(params: CopperFillPourParams): number {
   );
 }
 
+/**
+ * The island-removal rule (contract §8). Exported so a report can fill a zone
+ * once with every island kept and still tell which ones the board loses.
+ */
+export function keptIslands<
+  T extends Pick<CopperFillIsland, "areaMm2" | "attached">,
+>(islands: readonly T[], params: IslandRemovalParams): T[] {
+  // As in KiCad: a zone that nothing touches yet, like a plane before its first
+  // via, keeps its copper. Every piece of it would be an island.
+  const keepsAll =
+    params.islandRemoval === "always" && !islands.some((i) => i.attached);
+  const minAreaMm2 = keepsAll ? 0 : resolveMinIslandAreaMm2(params);
+  return islands.filter((i) => i.attached || i.areaMm2 >= minAreaMm2);
+}
+
 function sortWarnings(warnings: CopperFillWarning[]): CopperFillWarning[] {
   return [...warnings].sort(
     (a, b) => a.code.localeCompare(b.code) || a.ringIndex - b.ringIndex,
@@ -1252,7 +1389,7 @@ function sortWarnings(warnings: CopperFillWarning[]): CopperFillWarning[] {
  *   1. extent  = board region inset by the edge clearance (S2, inward-biased),
  *                clipped to the zone polygon minus its holes, minus every
  *                higher-or-equal-priority zone of another net, minus every
- *                `copperPour` keepout, then the remove-only fillet.
+ *                `copperPour` keepout.
  *   2. halo    = per-obstacle-net round-inflated different-net copper (§5),
  *                plus drill apertures, NPTH rings and thermal knockouts.
  *   3. raw     = extent − halo.
@@ -1269,36 +1406,136 @@ function sortWarnings(warnings: CopperFillWarning[]): CopperFillWarning[] {
 export function buildCopperFillIslands(
   params: CopperFillPourParams,
 ): CopperFillResult {
-  const warnings: CopperFillWarning[] = [];
+  return fillPrepared(preparePour(params));
+}
+
+/** One zone before the slow part: its copper follows from `input` alone. */
+export interface PreparedPour {
+  removal: IslandRemovalParams;
+  input: PourInput | CopperFillResult;
+  /** The whole input as text; null when it cannot be written down. */
+  key: string | null;
+}
+
+export function preparePour(params: CopperFillPourParams): PreparedPour {
   try {
-    return computePourIslands(params, warnings);
+    const input = collectPourInput(params);
+    return { removal: params, input, key: pourKey(input) };
   } catch (error) {
-    return {
-      status: "failed",
-      reason: error instanceof Error ? error.message : String(error),
-      islands: [],
-      warnings: sortWarnings(warnings),
-    };
+    return { removal: params, input: failed(error, []), key: null };
   }
 }
 
-function computePourIslands(
-  params: CopperFillPourParams,
+/** The key when the fill is not known yet: `fillFromKey` answers it on any thread. */
+export function missingFillKey({ key }: PreparedPour): string | null {
+  return key === null || fills.has(key) ? null : key;
+}
+
+export function fillPrepared({
+  removal,
+  input,
+  key,
+}: PreparedPour): CopperFillResult {
+  if ("status" in input) return input;
+  const filled = (key !== null && fills.get(key)) || fillPour(input, key);
+  return filled.status === "failed"
+    ? filled
+    : ok(
+        keptIslands(filled.islands, removal),
+        filled.warnings,
+      );
+}
+
+/** Every island of the zone, those the board loses included. */
+export function fillFromKey(key: string): CopperFillResult {
+  return fills.get(key) ?? fillPour(JSON.parse(key) as PourInput, key);
+}
+
+export function rememberFill(key: string, result: CopperFillResult): void {
+  if (result.status === "failed") return;
+  let points = 0;
+  for (const island of result.islands)
+    for (const ring of island.rings) points += ring.length;
+  fills.set(key, result, points * BYTES_PER_POINT);
+}
+
+/** A point object and its place in the ring, roughly. */
+const BYTES_PER_POINT = 48;
+
+/**
+ * The fills of the last boards. An edit changes the input of the zones it can
+ * reach and of no other, so the others are found here.
+ */
+const fills = new ContentCache<CopperFillResult>({
+  maxBytes: 64 * 1024 * 1024,
+  minEntries: 32,
+});
+
+/**
+ * Everything the copper of one zone on one layer follows from, as plain data.
+ * Which islands the board loses (§8) is decided on the result.
+ */
+interface PourInput extends BareCopper {
+  extent: Pick<
+    CopperFillPourParams,
+    | "outline"
+    | "cutouts"
+    | "clipPolygonMm"
+    | "clipHolesMm"
+    | "excludeZonesMm"
+    | "excludePolygonsMm"
+  >;
+  edgeMm: number;
+  minThicknessMm: number;
+  copperToHoleMm: number;
+  /** Absent when same-net pads are flooded solid. */
+  thermal?: ThermalConfig;
+  apertures: PourShape[];
+  nonPlatedApertures: PourShape[];
+}
+
+/**
+ * JSON writes every finite number so that it reads back as itself, and one that
+ * is not finite as null, which the input holds nowhere else: such an input has
+ * no key.
+ */
+function pourKey(input: PourInput): string | null {
+  const key = JSON.stringify(input);
+  return key.includes("null") ? null : key;
+}
+
+function fillPour(input: PourInput, key: string | null): CopperFillResult {
+  const warnings: CopperFillWarning[] = [];
+  let result: CopperFillResult;
+  try {
+    result = computePourIslands(input, warnings);
+  } catch (error) {
+    return failed(error, warnings);
+  }
+  if (key !== null) rememberFill(key, result);
+  return result;
+}
+
+function failed(
+  error: unknown,
   warnings: CopperFillWarning[],
 ): CopperFillResult {
-  const edge = Math.max(0, params.copperToBoardEdgeMm);
+  return {
+    status: "failed",
+    reason: error instanceof Error ? error.message : String(error),
+    islands: [],
+    warnings: sortWarnings(warnings),
+  };
+}
+
+function collectPourInput(params: CopperFillPourParams): PourInput {
+  const edgeMm = Math.max(0, params.copperToBoardEdgeMm);
   const zoneClearance = Math.max(0, params.clearanceMm);
-  const cornerRadius = Math.max(
-    0,
-    params.cornerRadiusMm ?? DEFAULT_POUR_CORNER_RADIUS_MM,
-  );
-  const minThickness = Math.max(
+  const minThicknessMm = Math.max(
     0,
     params.minThicknessMm ?? DEFAULT_MIN_COPPER_THICKNESS_MM,
   );
-  const minIslandArea = resolveMinIslandAreaMm2(params);
-  const thermal = resolveThermalConfig(params, minThickness);
-
+  const thermal = resolveThermalConfig(params, minThicknessMm);
   const freePads = params.freePads ?? [];
   const freeHoles = params.freeHoles ?? [];
   const records =
@@ -1317,46 +1554,78 @@ function computePourIslands(
     // thermal bond (R1 #3).
     freePads.filter((p) => p.padType === "std").map((p) => p.id),
   );
-  const bare = collectBareCopper({
-    layer: params.layer,
-    layerCount: params.layerCount,
-    records,
-    pourNetId: params.pourNetId,
-    thermal,
-    padConnection: params.padConnection,
-    stdFreePadIds,
-    obstacleClearanceMm: (item) =>
-      Math.max(zoneClearance, params.clearanceForItem(item)),
-  });
+  const { outline, cutouts, clipPolygonMm, clipHolesMm } = params;
+  const { excludeZonesMm, excludePolygonsMm } = params;
+  return {
+    ...collectBareCopper({
+      layer: params.layer,
+      layerCount: params.layerCount,
+      records,
+      pourNetId: params.pourNetId,
+      thermal,
+      padConnection: params.padConnection,
+      stdFreePadIds,
+      obstacleClearanceMm: (item) =>
+        Math.max(zoneClearance, params.clearanceForItem(item)),
+    }),
+    extent: {
+      outline,
+      cutouts,
+      clipPolygonMm,
+      clipHolesMm,
+      excludeZonesMm,
+      excludePolygonsMm,
+    },
+    edgeMm,
+    minThicknessMm,
+    // The value is DRC's `copperToHoleClearanceMm`, which defaults to the
+    // board-edge rule — so an absent key reproduces the pre-S7 artwork exactly.
+    copperToHoleMm: Math.max(0, params.copperToHoleMm ?? edgeMm),
+    ...(thermal ? { thermal } : {}),
+    apertures: collectApertures(
+      params.vias,
+      params.placements,
+      freeHoles,
+      freePads,
+    ),
+    nonPlatedApertures: collectNonPlatedApertures(
+      freeHoles,
+      freePads,
+      params.placements,
+    ),
+  };
+}
 
-  const extent = buildPourExtent(params, edge, cornerRadius, warnings);
+function computePourIslands(
+  input: PourInput,
+  warnings: CopperFillWarning[],
+): CopperFillResult {
+  const reliefs = buildThermalReliefs(input.relieved, input.thermal);
+  const extent = buildPourExtent(input, warnings);
   if (extent.length === 0) return ok([], warnings);
 
   // Fail CLOSED, not open: for the *obstacle* set an empty result means "no
   // clearance hole", so a silent collapse would let the pour flood different-net
   // copper un-clearanced (a DRC short). `unionOrFail` / `dilateOrFail` refuse
   // the two collapses that cannot happen geometrically.
-  const halos = buildObstacleHalos(bare.diffNet);
+  const halos = buildObstacleHalos(
+    input.diffNet,
+    boundsOfPoints(extent.flat()),
+  );
 
   // Drill apertures carry the same one-grid-step guard as every other
   // forbidden region (§3.2): rounding must never place pour copper inside a
   // hole, plated or not.
   const aperturePaths = dilateOrFail(
-    multiPolyToPathsD(
-      collectApertures(params.vias, params.placements, freeHoles, freePads),
-    ),
+    multiPolyToPathsD(aperturePolygons(input.apertures)),
     OUTPUT_GRID_STEP_MM,
     "drill aperture",
   );
   // Non-plated holes get a hole-to-copper ring (§5); the bare hole itself is
-  // already subtracted via `aperturePaths`. The value is DRC's
-  // `copperToHoleClearanceMm`, which defaults to the board-edge rule — so an
-  // absent key reproduces the pre-S7 artwork exactly.
+  // already subtracted via `aperturePaths`.
   const npthHalo = dilateOrFail(
-    multiPolyToPathsD(
-      collectNonPlatedApertures(freeHoles, freePads, params.placements),
-    ),
-    forbiddenDeltaMm(Math.max(0, params.copperToHoleMm ?? edge)),
+    multiPolyToPathsD(aperturePolygons(input.nonPlatedApertures)),
+    forbiddenDeltaMm(input.copperToHoleMm),
     "non-plated hole",
   );
 
@@ -1365,23 +1634,24 @@ function computePourIslands(
     ...halos,
     aperturePaths,
     npthHalo,
-    ...bare.thermalKnockouts,
+    reliefs.knockout,
   );
 
   const raw = difference(extent, clearanceHoles);
   if (raw.length === 0) return ok([], warnings);
 
   let fill = raw;
-  const r = minThickness / 2 - MIN_THICKNESS_EPS_MM;
+  const sameNetItems = input.members.flatMap(memberCandidate);
+  const r = input.minThicknessMm / 2 - MIN_THICKNESS_EPS_MM;
   if (r > 0) {
-    const core = offsetChamfer(raw, -r);
+    const { copper, core } = separateCores(raw, r, sameNetItems);
     // The erosion may legitimately empty `core`; the re-inflation of a
     // non-empty core may not (§8 — a positive dilation cannot vanish).
     const restored = dilateOrFail(core, r, "minimum width");
-    // Re-clip: round-inflate may bulge past the chamfer-eroded raw, so clamp
-    // back inside raw ∩ extent and re-subtract the holes → clearance exact.
+    // Re-clip: round-inflate may bulge past the chamfer-eroded copper, so clamp
+    // back inside it and the extent and re-subtract the holes → clearance exact.
     fill = difference(
-      intersection(intersection(restored, raw), extent),
+      intersection(intersection(restored, copper), extent),
       clearanceHoles,
     );
   }
@@ -1389,26 +1659,146 @@ function computePourIslands(
 
   const built: CopperFillIsland[] = [];
   for (const island of splitIslands(fill)) {
-    const made = toFillIsland(island, bare.sameNetItems);
+    const made = toFillIsland(island, sameNetItems, reliefs.pads);
     if (made) built.push(made);
   }
-  const kept = built.filter(
-    (island) => island.areaMm2 >= minIslandArea || island.attached,
+  return ok(sortCopperFillIslands(built), warnings);
+}
+
+/**
+ * The minimum width between the parts of a fill (§7). An erosion by `r` parts
+ * the copper at every neck narrower than `2r`, but two cores less than `2r`
+ * apart grow together again when they are restored, and the neck is back. There
+ * the copper is cut, `2r` wide, so that a neck is either wide enough or gone.
+ * A neck between two parts that a pad, track or via of the net joins at full
+ * width stays: the copper of a thermal spoke that runs onto a pad narrows to
+ * the ring around the hole, and the pad carries it.
+ * Every round takes away a fixed share of a disc of `r`, so the rounds end.
+ */
+function separateCores(
+  raw: PathsD,
+  r: number,
+  sameNetItems: ReadonlyArray<IslandMemberCandidate>,
+): { copper: PathsD; core: PathsD } {
+  let copper = raw;
+  for (;;) {
+    const core = offsetChamfer(copper, -r);
+    const cores = splitIslands(core);
+    const copperNear = ringsNear(copper);
+    const necks = coreNecks(cores, r).flatMap(({ between, overlap }) => {
+      const bounds = boundsOfPoints(overlap.flat());
+      const neck = intersection(overlap, copperNear(bounds));
+      return neck.length > 0 ? [{ between, neck }] : [];
+    });
+    if (necks.length === 0) return { copper, core };
+    const partOf = joinedParts(cores, copper, r, sameNetItems);
+    const cut = necks.flatMap(({ between: [one, two], neck }) =>
+      partOf(one) === partOf(two) ? [] : neck,
+    );
+    if (cut.length === 0) return { copper, core };
+    copper = difference(copper, dilateOrFail(cut, r, "neck"));
+  }
+}
+
+/** For each core, the part that it is of when the items of the net are counted in. */
+function joinedParts(
+  cores: readonly CopperIsland[],
+  copper: PathsD,
+  r: number,
+  sameNetItems: ReadonlyArray<IslandMemberCandidate>,
+): (core: number) => number {
+  const items = multiPolyToPathsD(
+    sameNetItems.map(({ poly }) => poly.map(toCcw)),
   );
-  return ok(sortCopperFillIslands(kept), warnings);
+  const parts = splitIslands(offsetChamfer(union(copper, items), -r)).map(
+    ({ paths }) => indexRings(paths),
+  );
+  const known = new Map<number, number>();
+  return (core) => {
+    let part = known.get(core);
+    if (part === undefined) {
+      // More copper can only make a core grow, so as a rule its first corner
+      // already lies in its part.
+      part = -1;
+      for (const p of cores[core]!.paths[0]!) {
+        part = parts.findIndex((one) => one.reaches(p, p, OUTPUT_GRID_STEP_MM));
+        if (part >= 0) break;
+      }
+      // A core that is in no part is one of its own.
+      if (part < 0) part = -1 - core;
+      known.set(core, part);
+    }
+    return part;
+  };
+}
+
+/** Where two different cores, restored by `r`, cover the same place. */
+function coreNecks(
+  cores: readonly CopperIsland[],
+  r: number,
+): Array<{ between: [number, number]; overlap: PathsD }> {
+  const reachMm = r + OUTPUT_GRID_STEP_MM;
+  const parts = cores.map(({ paths }) => ({
+    paths,
+    near: ringsNear(paths),
+    bounds: boundsOfPoints(paths[0]!),
+    edges: indexRings(paths),
+  }));
+  return parts.flatMap((part, i) =>
+    parts.slice(i + 1).flatMap((other, k) => {
+      if (!boundsMeet(part.bounds, other.bounds, 2 * reachMm)) return [];
+      const near = part.edges
+        .edgesNear(other.bounds, 2 * reachMm)
+        .some(({ a, b, bounds }) =>
+          other.edges
+            .edgesNear(bounds, 2 * reachMm)
+            .some((e) => segmentToSegmentDistance(a, b, e.a, e.b) <= 2 * reachMm),
+        );
+      if (!near) return [];
+      // Only the copper that reaches the other core has a say, and a whole
+      // plane takes long to restore.
+      const [one, two] = [
+        intersection(part.near(other.bounds, 3 * reachMm), boxAround(other.bounds, 3 * reachMm)),
+        intersection(other.near(part.bounds, 3 * reachMm), boxAround(part.bounds, 3 * reachMm)),
+      ].map((paths) => dilateOrFail(paths, reachMm, "neck"));
+      return [{ between: [i, i + 1 + k], overlap: intersection(one!, two!) }];
+    }),
+  );
+}
+
+/** The rings that have a say within `marginMm` of a box; a plane has thousands. */
+function ringsNear(
+  paths: PathsD,
+): (bounds: RingBounds, marginMm?: number) => PathsD {
+  const boxes = paths.map(boundsOfPoints);
+  return (bounds, marginMm = 0) =>
+    paths.filter((_, i) => boundsMeet(boxes[i]!, bounds, marginMm));
+}
+
+function boxAround(bounds: RingBounds, marginMm: number): PathsD {
+  const minX = bounds.minX - marginMm;
+  const minY = bounds.minY - marginMm;
+  const maxX = bounds.maxX + marginMm;
+  const maxY = bounds.maxY + marginMm;
+  return [
+    [
+      { x: minX, y: minY },
+      { x: maxX, y: minY },
+      { x: maxX, y: maxY },
+      { x: minX, y: maxY },
+    ],
+  ];
 }
 
 /**
  * `Extent₃` (contract §3.1–§3.4): the S2 board region inset by the edge
  * clearance, clipped to the zone polygon minus its holes, minus every
  * higher-or-equal-priority zone of another net, minus every `copperPour`
- * keepout, then the aesthetic remove-only fillet. Anti-extensive throughout, so
- * an empty result is a legitimate "this zone pours nothing".
+ * keepout. Anti-extensive throughout, so an empty result is a legitimate "this
+ * zone pours nothing".
  */
 function buildPourExtent(
-  params: CopperFillPourParams,
-  edgeMm: number,
-  cornerRadiusMm: number,
+  { extent: params, edgeMm }: PourInput,
   warnings: CopperFillWarning[],
 ): PathsD {
   const region = buildBoardRegion(params.outline, params.cutouts ?? [], {
@@ -1423,12 +1813,7 @@ function buildPourExtent(
   );
   extent = clipToZone(extent, params.clipPolygonMm, params.clipHolesMm);
   extent = subtractZoneExclusions(extent, params.excludeZonesMm ?? []);
-  extent = subtractKeepouts(extent, params.excludePolygonsMm ?? []);
-  // The round opening is anti-extensive in exact arithmetic; clipping it to
-  // its input makes that hold under clipper's chord error too, so the fillet
-  // can never push copper back into a keepout corner (Astra S5 run 2 Q2).
-  const filleted = removeOnlyFillet(extent, cornerRadiusMm);
-  return cornerRadiusMm > 0 ? intersection(filleted, extent) : filleted;
+  return subtractKeepouts(extent, params.excludePolygonsMm ?? []);
 }
 
 /**
@@ -1468,7 +1853,7 @@ export function resolveThermalConfig(
       1,
       params.thermalSpokeCount ?? DEFAULT_THERMAL_SPOKE_COUNT,
     ),
-    angleDeg: params.thermalSpokeAngleDeg ?? DEFAULT_THERMAL_SPOKE_ANGLE_DEG,
+    angleDeg: params.thermalSpokeAngleDeg,
   };
 }
 
@@ -1478,20 +1863,32 @@ export function resolveThermalConfig(
  * Groups are visited in ascending numeric key order — a Map's insertion order
  * would leak the record order into the result (§12).
  */
-function buildObstacleHalos(obstacles: ReadonlyArray<ObstacleCopper>): PathsD[] {
+function buildObstacleHalos(
+  obstacles: ReadonlyArray<ObstacleCopper>,
+  extent: RingBounds,
+): PathsD[] {
   const byClearance = new Map<number, ClipperPolygon[]>();
-  for (const obstacle of obstacles) {
+  for (const { shape, clearanceMm } of obstacles) {
+    const drawn = shapeRing(shape);
+    if (!drawn) continue;
+    // Every obstacle as an independent CCW solid: pad rings arrive CCW, a
+    // mirrored pad ring and every stadium arrive CW, and the NonZero union would
+    // cancel a CW ring inside a CCW one into a hole — an un-clearanced void the
+    // pour then floods (Astra S5 run 2 #1, the keepout lesson of S4 again).
+    const ring = toCcw(drawn);
     // An obstacle thinner than the output grid quantises to nothing inside the
     // union while the union stays non-empty, so its clearance band silently
     // vanishes (Astra S5 run 2 #8). Positive-area copper the kernel cannot
     // represent is a failure, never an un-clearanced pour.
-    for (const ring of obstacle.poly) {
-      if (!canonicalRing(ring.map(([x, y]) => ({ x, y })), "ccw"))
-        throw new PourFailure("obstacle copper below the output resolution");
-    }
-    const group = byClearance.get(obstacle.clearanceMm);
-    if (group) group.push(obstacle.poly);
-    else byClearance.set(obstacle.clearanceMm, [obstacle.poly]);
+    const canonical = canonicalRing(ring.map(([x, y]) => ({ x, y })), "ccw");
+    if (!canonical)
+      throw new PourFailure("obstacle copper below the output resolution");
+    // A board can carry hundreds of small zones: what is out of reach is left out.
+    const reachMm = forbiddenDeltaMm(clearanceMm);
+    if (!boundsMeet(boundsOfPoints(canonical), extent, reachMm)) continue;
+    const group = byClearance.get(clearanceMm);
+    if (group) group.push([ring]);
+    else byClearance.set(clearanceMm, [[ring]]);
   }
   const halos: PathsD[] = [];
   for (const value of [...byClearance.keys()].sort((a, b) => a - b)) {

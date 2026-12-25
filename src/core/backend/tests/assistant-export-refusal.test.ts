@@ -47,11 +47,33 @@ describe("designer_export_manufacturing", () => {
     ).rejects.toThrow("boom");
   });
 
+  test.each([
+    [{ state: "not_run" }, /was not run/],
+    [{ state: "stale", errors: 0 }, /something changed since/],
+    [{ state: "failed", errors: 2, unchecked: 1 }, /failed with 2 error\(s\) and 1 check\(s\) that did not finish/],
+  ])("a board without a passed DRC is not reported as checked: %p", async (drc, text) => {
+    const manifest = { bundleName: "b", files: [], warnings: ["preflight"], drc };
+    const tool = exportTool(() => Promise.resolve(manifest));
+    const result = await tool.execute({ limits: {} }, { designId: "d1" });
+    expect(result).toMatchObject({ ok: true, data: manifest, summary: expect.stringMatching(text) });
+    expect(result.warnings).toEqual([expect.stringMatching(text), "preflight"]);
+  });
+
+  test("a passed DRC names what it left out", async () => {
+    const drc = { state: "passed", errors: 0, warnings: 3, unchecked: 0, waived: 1, ignoredRuleClasses: ["silkscreen"] };
+    const tool = exportTool(() => Promise.resolve({ bundleName: "b", files: [], warnings: [], drc }));
+    const result = await tool.execute({ limits: {} }, { designId: "d1" });
+    expect(result.warnings).toEqual([]);
+    expect(result).toMatchObject({
+      summary: expect.stringContaining("DRC passed with 3 warning(s), with 1 waived violation(s) and these checks switched off: silkscreen."),
+    });
+  });
+
   test("schema has no includeInnerLayers; a stale input key is accepted and not forwarded", async () => {
     let seen: unknown;
     const tool = exportTool((_id, opts) => {
       seen = opts;
-      return Promise.resolve({ bundleName: "b", files: [], warnings: [] });
+      return Promise.resolve({ bundleName: "b", files: [], warnings: [], drc: { state: "not_run" } });
     });
     expect(JSON.stringify(tool.definition.inputSchema)).not.toContain(
       "includeInnerLayers",

@@ -1235,8 +1235,10 @@ describe("designer PCB view-state persistence", () => {
   test("a dialog-shaped save preserves electrical, the floor and the optional clearances", async () => {
     const { sdk, designId } = await createDesignerSdk("pcb-rules-optional");
     const fresh = await sdk.getPcbProjection(designId);
-    // The read path never invents an optional key a board never stored.
-    expect(fresh?.board.designRules.clearance.copperToHoleMm).toBeUndefined();
+    // A new board stores its copper-to-hole distance; the read path never
+    // invents an optional key a board never stored.
+    expect(fresh?.board.designRules.clearance.copperToHoleMm).toBe(0.25);
+    expect(fresh?.board.designRules.clearance.pourToCopperMm).toBeUndefined();
     const rev0 = fresh?.revision ?? null;
     const seeded = await sdk.dispatchCommand(
       designId,

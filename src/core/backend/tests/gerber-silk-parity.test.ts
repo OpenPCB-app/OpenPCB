@@ -130,7 +130,7 @@ function maskModel(proj: DesignerPcbProjection): MaskOpening[] {
  */
 function primitivesOfShape(shape: ApertureShape): GerberPrimitive[] {
   const table = new ApertureTable();
-  const code = table.allocate(shape, "SolderMask");
+  const code = table.allocate(shape);
   const text = [...table.emitMacros(), ...table.emitDefinitions()].join("\r\n");
   return parseGerber(text).apertures.get(code)!.primitives;
 }
@@ -204,7 +204,7 @@ function assertLegendMatchesModel(
       const actual = parsed.strokes[i]!;
       expectPointsClose(actual.points, stroke.pointsMm, `${name}/${silk}[${i}]`);
       const aperture = parsed.apertures.get(actual.apertureCode);
-      expect(aperture?.aperFunction).toBe("NonConductor");
+      expect(aperture?.aperFunction).toBeNull();
       const prim = aperture!.primitives;
       expect(prim.length).toBe(1);
       expect(prim[0]!.kind).toBe("circle");
@@ -247,7 +247,7 @@ function assertMaskMatchesModel(
         DIM_TOL_MM,
       );
       const aperture = parsed.apertures.get(flash.code);
-      expect(aperture?.aperFunction).toBe("SolderMask");
+      expect(aperture?.aperFunction).toBeNull();
       expectPrimitivesClose(
         aperture!.primitives,
         primitivesOfShape(opening.shape),

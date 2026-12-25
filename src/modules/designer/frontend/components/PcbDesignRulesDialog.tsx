@@ -6,6 +6,7 @@ import type {
   PcbLengthMatchGroup,
   PcbNetClass,
 } from "../../../../sdks";
+import { copperWeightOn } from "../../../../shared/drc/fab-presets";
 import { DEFAULT_POUR_TO_COPPER_MM } from "../../../../shared/drc/rule-resolver";
 import { useFeatureFlag } from "@/feature-flags";
 
@@ -560,7 +561,12 @@ export function PcbDesignRulesDialog({
                 <OptionalNumberField
                   label="inner"
                   unit="oz"
-                  placeholder={String(copper.copperWeightOz ?? 1)}
+                  placeholder={String(
+                    copperWeightOn("In1.Cu", {
+                      fabricator: board.fabricator,
+                      designRules: { ...board.designRules, electrical: {} },
+                    }).oz,
+                  )}
                   value={copper.innerCopperWeightOz}
                   onChange={(v) =>
                     setCopper((c) => ({ ...c, innerCopperWeightOz: v }))

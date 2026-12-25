@@ -78,6 +78,25 @@ export function withPlacementReference(
 }
 
 /**
+ * The model with the value of one part in its value label. The library's label
+ * holds the footprint's own name, which KiCad replaces on the board as well.
+ */
+export function withPartValue(
+  model: FootprintPreviewModel,
+  value: string,
+): FootprintPreviewModel {
+  const isStale = (label: FootprintPreviewLabel): boolean =>
+    label.role === "value" && label.text !== value;
+  if (!model.labels.some(isStale)) return model;
+  return {
+    ...model,
+    labels: model.labels.map((label) =>
+      isStale(label) ? { ...label, text: value } : label,
+    ),
+  };
+}
+
+/**
  * THE text one placement's label carries (DFM contract 11 §1.2), composing the
  * two rules that used to live apart: {@link withPlacementReference}'s
  * role-tagged rewrite, and the shared renderer's `placeholderSubstitutions`

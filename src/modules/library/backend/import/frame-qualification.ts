@@ -1,9 +1,9 @@
 /**
  * K→C transform version of the KiCad intake (H13 §3.2.4, KF1).
  *
- * Reads `KICAD_FOOTPRINT_TRANSFORM_VERSION` off the installed
- * `@openpcb/kicad-import` structurally, so this file typechecks against the
- * pinned 0.1.2 (which predates the K→C conversion and exports no such constant).
+ * Read the producer's optional `KICAD_FOOTPRINT_TRANSFORM_VERSION` directly.
+ * The 0.2.0 importer preserves slots and courtyards but still emits Y-down
+ * coordinates. A package version alone cannot establish the preview frame.
  */
 import * as kicadImport from "@openpcb/kicad-import";
 import type { FootprintFrameProvenance } from "../../../../sdks/library/types";

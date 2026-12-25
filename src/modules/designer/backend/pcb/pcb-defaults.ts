@@ -1,4 +1,5 @@
 import type { PcbBoardSettings, PcbViewState } from "../../../../sdks/designer";
+import { DEFAULT_MASK_EXPANSION_MM } from "../../../../shared/rendering/pcb/artwork/mask-artwork";
 
 export const DEFAULT_PCB_WIDTH_MM = 50;
 export const DEFAULT_PCB_HEIGHT_MM = 30;
@@ -56,6 +57,10 @@ export function createDefaultPcbBoardSettings(
         traceToViaMm: 0.25,
         viaToViaMm: 0.3,
         copperToBoardEdgeMm: 0.5,
+        // KiCad 9's DEFAULT_HOLECLEARANCE (include/board_design_settings.h:
+        // "copper-to-hole clearance (from IPC level A)"). NEW boards only: a
+        // board without the field keeps its edge distance here.
+        copperToHoleMm: 0.25,
       },
       minimums: {
         traceWidthMm: 0.2,
@@ -108,7 +113,7 @@ export function createDefaultPcbBoardSettings(
     layerCount: 2,
     boardThicknessMm: 1.6,
     displayMode: "normal",
-    solderMaskExpansionMm: 0.075,
+    solderMaskExpansionMm: DEFAULT_MASK_EXPANSION_MM,
     solderPasteExpansionMm: -0.05,
     viewState: createDefaultPcbViewState(),
     updatedAt: timestamp,

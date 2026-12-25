@@ -3,14 +3,26 @@ import {
   snapPointNm,
 } from "../../../../shared/domain/editor-grid";
 
-export function duplicateSchematicPositionNm(
-  point: { x: number; y: number },
+/**
+ * Where the copies of `points` go: together, two steps away, or further when one of them
+ * would lie exactly on a point of `taken` and hide it.
+ */
+export function copyPositionsNm(
+  points: readonly { x: number; y: number }[],
+  taken: readonly { x: number; y: number }[],
   snap: boolean,
 ) {
-  return snapPointNm(
-    { x: point.x + 2 * SCHEMATIC_GRID_NM, y: point.y + 2 * SCHEMATIC_GRID_NM },
-    snap ? SCHEMATIC_GRID_NM : 0,
-  );
+  const key = ({ x, y }: { x: number; y: number }) => `${x},${y}`;
+  const used = new Set(taken.map(key));
+  for (let shiftNm = 2 * SCHEMATIC_GRID_NM; ; shiftNm += 2 * SCHEMATIC_GRID_NM) {
+    const copies = points.map((point) =>
+      snapPointNm(
+        { x: point.x + shiftNm, y: point.y + shiftNm },
+        snap ? SCHEMATIC_GRID_NM : 0,
+      ),
+    );
+    if (!copies.some((copy) => used.has(key(copy)))) return copies;
+  }
 }
 
 /** Gesture-only axis alignment; never a normalization pass over stored geometry. */

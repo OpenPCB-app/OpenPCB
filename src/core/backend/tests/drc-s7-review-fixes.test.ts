@@ -252,7 +252,7 @@ describe("Astra S7 #2 — creepage never skips an intra-footprint pair", () => {
 
 describe("Astra S7 #3 — two distinct drills of one pin still overlap", () => {
   test("HOLE_TO_HOLE fires for overlapping same-pin drills, not for one coincident drill", () => {
-    const twoDrills = (dx: number) =>
+    const twoDrills = (dx: number, secondDrillMm = 0.6) =>
       runDrc(
         projection({
           placements: [
@@ -260,7 +260,7 @@ describe("Astra S7 #3 — two distinct drills of one pin still overlap", () => {
               positionMm: { x: 10, y: 10 },
               pads: [
                 pad("1", { x: -dx, y: 0 }, 1.2, 1.2, { drillDiameterMm: 0.6 }),
-                pad("1", { x: dx, y: 0 }, 1.2, 1.2, { drillDiameterMm: 0.6 }),
+                pad("1", { x: dx, y: 0 }, 1.2, 1.2, { drillDiameterMm: secondDrillMm }),
               ],
             }),
           ],
@@ -270,6 +270,9 @@ describe("Astra S7 #3 — two distinct drills of one pin still overlap", () => {
       );
     expect(of(twoDrills(0.15), "HOLE_TO_HOLE")).toHaveLength(1);
     expect(of(twoDrills(0), "HOLE_TO_HOLE")).toHaveLength(0);
+    // One hole drawn twice is one hole; two sizes are two tool hits.
+    expect(of(twoDrills(0), "HOLES_CO_LOCATED")).toHaveLength(0);
+    expect(of(twoDrills(0, 0.8), "HOLES_CO_LOCATED")).toHaveLength(1);
   });
 });
 

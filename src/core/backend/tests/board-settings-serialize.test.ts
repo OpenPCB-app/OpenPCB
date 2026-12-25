@@ -28,7 +28,7 @@ import {
   serializePcbBoardSettings,
   updatePcbActiveLayer,
   updatePcbBoardOutline,
-  updatePcbBoardSize,
+  updatePcbBoardSettings,
   updatePcbDesignRules,
   updatePcbViewState,
   updatePcbVisibleLayers,
@@ -175,6 +175,15 @@ function futureBlob(): Record<string, unknown> {
     ],
   };
 }
+
+test("a stored board without a mask expansion keeps 0.075 mm, a new one starts with 0.05 mm", () => {
+  const db = makeDb();
+  const { solderMaskExpansionMm: _absent, ...stored } =
+    createDefaultPcbBoardSettings(TS);
+  seedRaw(db, "old", stored);
+  expect(ensurePcbBoardSettings(db, "old", TS).solderMaskExpansionMm).toBe(0.075);
+  expect(ensurePcbBoardSettings(db, "new", TS).solderMaskExpansionMm).toBe(0.05);
+});
 
 describe("unknown data survives a board-settings write", () => {
   test("every unknown position is carried through an ordinary rules edit", () => {
@@ -428,13 +437,12 @@ describe("serializeBoardSettings is deterministic and pure", () => {
 describe("every writer preserves an unknown top-level key", () => {
   const writers: Array<[string, (db: PcbDb) => void]> = [
     [
-      "updatePcbBoardSize",
+      "updatePcbBoardSettings",
       (db) =>
-        void updatePcbBoardSize({
+        void updatePcbBoardSettings({
           db,
           designId: "d1",
-          widthMm: 50,
-          heightMm: 40,
+          patch: { widthMm: 50, heightMm: 40, layerCount: 4 },
           timestamp: TS2,
         }),
     ],

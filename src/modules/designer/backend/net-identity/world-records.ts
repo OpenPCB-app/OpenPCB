@@ -1,22 +1,14 @@
-import { asEntityId, type EcsWorld } from "../../../../shared/domain/ecs";
+import { asEntityId, type EcsWorld, type EntityId } from "../../../../shared/domain/ecs";
 import type { DesignerWorldComponent } from "../projection-world";
 import { isDurableNetId, type ActiveNetRecord } from "./types";
 import { requireValid } from "./validation";
 
 const PREFIX = "net_identity:";
 
-export function writeWorldIdentities(
-  world: EcsWorld<DesignerWorldComponent>, active: readonly ActiveNetRecord[],
-): void {
-  const ids = new Set<string>();
-  for (const record of active) {
-    if (!isDurableNetId(record.id)) continue;
-    requireValid(!ids.has(record.id), "world.netIdentity", "duplicate identity id");
-    ids.add(record.id);
-    world.setComponent(asEntityId(`${PREFIX}${record.id}`), {
-      type: "designer.net_identity", payload: structuredClone(record),
-    });
-  }
+export function identityEntries(active: readonly ActiveNetRecord[]): Array<{ entityId: EntityId; component: DesignerWorldComponent }> {
+  const records = active.filter((record) => isDurableNetId(record.id));
+  requireValid(new Set(records.map((record) => record.id)).size === records.length, "world.netIdentity", "duplicate identity id");
+  return records.map((record) => ({ entityId: asEntityId(`${PREFIX}${record.id}`), component: { type: "designer.net_identity", payload: record } }));
 }
 
 export function readWorldIdentities(world: EcsWorld<DesignerWorldComponent>): ActiveNetRecord[] {

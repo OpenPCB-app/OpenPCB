@@ -106,6 +106,32 @@ describe("renderSymbolToSvg", () => {
     expect(svg).toContain("prefers-color-scheme");
     expect(svg).toContain("dark");
   });
+
+  test("an arc runs through its middle point", () => {
+    const at = (turn: number) => ({
+      x: 2 * Math.cos(turn * 2 * Math.PI),
+      y: 2 * Math.sin(turn * 2 * Math.PI),
+    });
+    const flags = (sweep: number) => {
+      const svg = renderSymbolToSvg({
+        ...BASE_SYMBOL,
+        graphics: [
+          {
+            kind: "arc3",
+            start: at(0.1),
+            mid: at(0.1 + sweep / 2),
+            end: at(0.1 + sweep),
+            strokeWidthMm: 0.1,
+          },
+        ],
+        pins: [],
+        bounds: { minX: -2, minY: -2, maxX: 2, maxY: 2 },
+      });
+      return /A 2 2 0 (\d) (\d)/.exec(svg)?.slice(1).join("");
+    };
+    // SVG: first the long way round, then towards growing angles.
+    expect([0.25, 0.75, -0.25, -0.75].map(flags)).toEqual(["01", "11", "00", "10"]);
+  });
 });
 
 describe("renderFootprintToSvg", () => {

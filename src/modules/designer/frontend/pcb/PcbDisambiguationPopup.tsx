@@ -6,6 +6,8 @@ import {
   isModalOpen,
 } from "@shared/frontend/keyboard/shortcut-guard";
 import { useEscapeLayer } from "@shared/frontend/keyboard/use-escape-layer";
+import type { DesignerPcbProjection } from "../../../../sdks";
+import { layerName } from "./pcb-layer-name";
 import type { PcbHitCandidate } from "./pcb-hit";
 
 const POPUP_KEYS = new Set(["ArrowUp", "ArrowDown", "Enter"]);
@@ -17,7 +19,7 @@ const POPUP_KEYS = new Set(["ArrowUp", "ArrowDown", "Enter"]);
  * Alt+click to cycle).
  *
  * Positioning is fixed in screen space at the click location. Closing is
- * any of: pick, Escape, click-outside.
+ * any of: pick, Escape, a press outside it (except Alt+click on the canvas).
  */
 interface PopupItem {
   candidate: PcbHitCandidate;
@@ -74,16 +76,17 @@ export function PcbDisambiguationPopup({
         return;
       }
     };
-    const handleClickOutside = (event: MouseEvent): void => {
-      if (ref.current && !ref.current.contains(event.target as Node)) {
-        onClose();
-      }
+    const handlePressOutside = (event: PointerEvent): void => {
+      // Alt+click cycles through the open stack, so the canvas answers it.
+      if (event.altKey || ref.current?.contains(event.target as Node)) return;
+      onClose();
     };
     window.addEventListener("keydown", handleKey);
-    window.addEventListener("mousedown", handleClickOutside);
+    // Not "mousedown": the canvas cancels that one to keep the focus.
+    window.addEventListener("pointerdown", handlePressOutside, true);
     return () => {
       window.removeEventListener("keydown", handleKey);
-      window.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("pointerdown", handlePressOutside, true);
     };
   }, [activeIndex, onCycle, onClose, onPick]);
 
@@ -93,8 +96,8 @@ export function PcbDisambiguationPopup({
     <div
       ref={ref}
       role="listbox"
-      aria-label="Disambiguation chooser"
-      className="pointer-events-auto absolute z-50 min-w-[220px] rounded-float border border-border bg-surface-raised py-1 text-xs text-text-strong shadow-xl"
+      aria-label="Items under the pointer"
+      className="pointer-events-auto fixed z-50 min-w-[220px] rounded-float border border-border bg-surface-raised py-1 text-xs text-text-strong shadow-xl"
       style={{ left: screenX + 6, top: screenY + 6 }}
     >
       <div className="border-b border-border px-2 py-1 text-[10px] uppercase tracking-wide text-text-caps">
@@ -144,20 +147,29 @@ function kindColor(c: PcbHitCandidate): string {
   }
 }
 
-export function formatCandidateLabel(c: PcbHitCandidate): string {
+export function formatCandidateLabel(
+  c: PcbHitCandidate,
+  projection: Pick<DesignerPcbProjection, "netNames" | "placements"> | null,
+): string {
+  const parts = (...names: ReadonlyArray<string | null | undefined>): string =>
+    names.filter(Boolean).join(" · ");
+  const net = (id: string | null | undefined): string | null =>
+    id ? (projection?.netNames[id] ?? null) : null;
   switch (c.kind) {
-    case "pad":
-      return `Pad ${c.hit.padNumber} on ${c.hit.placementId.slice(0, 6)}`;
+    case "pad": {
+      const part = projection?.placements.find(
+        (placement) => placement.id === c.hit.placementId,
+      );
+      return parts(`Pad ${c.hit.padNumber}`, part?.reference);
+    }
     case "trace":
-      return `Trace on ${c.hit.trace.layer}${
-        c.hit.trace.netId ? ` (net ${c.hit.trace.netId.slice(0, 6)})` : ""
-      }`;
+      return parts("Trace", net(c.hit.trace.netId), layerName(c.hit.trace.layer));
     case "via":
-      return `Via${c.via.netId ? ` (net ${c.via.netId.slice(0, 6)})` : ""}`;
+      return parts("Via", net(c.via.netId));
     case "placement":
-      return `Placement ${c.placement.reference}`;
+      return parts("Part", c.placement.reference);
     case "zone":
-      return `${c.zone.name ?? "Zone"} (${c.zone.layer})`;
+      return parts(c.zone.name ?? "Zone", layerName(c.zone.layer));
     case "keepout":
       return c.keepout.name ?? "Keepout";
   }

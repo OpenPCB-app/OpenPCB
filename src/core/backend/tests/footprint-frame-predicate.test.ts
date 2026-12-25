@@ -6,8 +6,6 @@
  * @cb8299c (Package_TO_SOT_SMD.pretty/SOT-23, Resistor_SMD.pretty/R_0603_1608Metric).
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { buildFootprintPreviewFromParsed } from "@openpcb/kicad-import";
 import { parseKicadFootprint } from "@openpcb/kicad-parsers";
 import { norm360 } from "../../../shared/kicad-frame/angles";
@@ -27,6 +25,7 @@ import type { FootprintRenderModel } from "../../../shared/rendering/types";
 import {
   installedKicadTransformVersion,
   isKicadConversionQualified,
+  kicadIntakeTransformVersion,
   readPreviewFrame,
 } from "../../../modules/library/backend/import/frame-qualification";
 
@@ -76,12 +75,6 @@ const R0603_SRC = `(footprint "R_0603_1608Metric" (version 20260206) (generator 
   (fp_line (start -0.237258 0.5225) (end 0.237258 0.5225) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))
   (pad "1" smd roundrect (at -0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))
   (pad "2" smd roundrect (at 0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25)))`;
-
-/** The installed package's version decides which frame its previews are in. */
-const INSTALLED_KICAD_IMPORT = JSON.parse(
-  readFileSync(join(import.meta.dir, "../../../../node_modules/@openpcb/kicad-import/package.json"), "utf8"),
-) as { version: string };
-const PINNED_PRE_FRAME = INSTALLED_KICAD_IMPORT.version.startsWith("0.1.");
 
 describe("norm360 (KF1 §3.1.2)", () => {
   test.each([
@@ -305,27 +298,21 @@ describe("rawFrameRelation", () => {
     expect(rawFrameRelation(withPaste, sotRaw)).toBe("converted-v1");
   });
 
-  test("installed package previews relate to their own raw", () => {
-    const expected = PINNED_PRE_FRAME ? "verbatim" : "converted-v1";
+  test("the pinned importer preserves KiCad coordinates before OpenPCB intake", () => {
     for (const src of [SOT23_SRC, R0603_SRC]) {
       const parsed = parseKicadFootprint(src);
       const preview = buildFootprintPreviewFromParsed(parsed);
       // SOT-23 decides on copper; the 0603 decides on its one-sided Reference/Value text.
-      expect(rawFrameRelation(preview, parsed.pads, parsed.graphics)).toBe(expected);
+      expect(rawFrameRelation(preview, parsed.pads, parsed.graphics)).toBe("verbatim");
     }
   });
 });
 
 describe("installed-package detection (frame-qualification.ts)", () => {
-  test("transform version follows the installed @openpcb/kicad-import", () => {
-    if (PINNED_PRE_FRAME) {
-      expect(installedKicadTransformVersion()).toBeNull();
-      // The repository converts at intake until the package does.
-      expect(isKicadConversionQualified()).toBe(true);
-    } else {
-      expect(installedKicadTransformVersion()).toBe(1);
-      expect(isKicadConversionQualified()).toBe(true);
-    }
+  test("OpenPCB applies transform v1 while the importer supplies no conversion", () => {
+    expect(installedKicadTransformVersion()).toBeNull();
+    expect(kicadIntakeTransformVersion()).toBe(1);
+    expect(isKicadConversionQualified()).toBe(true);
   });
 
   test("readPreviewFrame parses the producer stamp strictly", () => {

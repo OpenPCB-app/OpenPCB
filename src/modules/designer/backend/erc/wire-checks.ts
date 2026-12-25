@@ -43,6 +43,8 @@ export function checkWiresOverlap(
         wiresByCorner.set(key, [...(wiresByCorner.get(key) ?? []), wire]);
       }
       const horizontal = a.y === b.y;
+      // Diagonal wires, which only an import brings, share no line to compare.
+      if (!horizontal && a.x !== b.x) return;
       const line = horizontal ? `y${a.y}` : `x${a.x}`;
       const ends = horizontal ? [a.x, b.x] : [a.y, b.y];
       const runs = runsByLine.get(line) ?? [];

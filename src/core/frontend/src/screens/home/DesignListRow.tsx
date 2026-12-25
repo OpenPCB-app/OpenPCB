@@ -4,7 +4,10 @@ import { DrcPill, StarButton, type DesignSummary } from "./DesignCard";
 import { formatDate, formatRelativeTime } from "./format";
 
 /** Preview · Name · Rev · DRC · Modified · star (design D3 §4). */
-export const DESIGN_LIST_COLS = "220px 1fr 70px 90px 110px 24px";
+// Both side panels stay open at the 1100px window minimum. Let the
+// thumbnail shrink first so the name remains readable at that width.
+export const DESIGN_LIST_COLS =
+  "minmax(72px, 220px) minmax(120px, 1fr) 40px 102px 82px 24px";
 
 export interface DesignListRowProps {
   design: DesignSummary;
@@ -33,7 +36,7 @@ export function DesignListRow({
       onDoubleClick={onOpen}
       className="cursor-pointer"
     >
-      <div className="h-[52px] w-[220px] overflow-hidden border border-border bg-surface-canvas-well">
+      <div className="h-[52px] w-full overflow-hidden border border-border bg-surface-canvas-well">
         <SchematicThumbnail preview={design.schematicPreview} />
       </div>
       <div className="min-w-0">

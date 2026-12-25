@@ -35,6 +35,7 @@ import {
   polylineIntersectsAabb,
   useMarqueeSelection,
 } from "../../../../shared/frontend/canvas/selection";
+import { boundsFromGraphics } from "../../../../shared/rendering/geometry";
 import type { BoundsMm } from "../../../../shared/rendering/types";
 import {
   labelBoundsMm,
@@ -80,9 +81,17 @@ import {
 } from "../../../../shared/domain/editor-grid";
 import { useGridPreferences } from "../stores/grid-prefs";
 import { useGridHotkeys } from "../hooks/use-grid-hotkeys";
+import { useLiveHandler } from "../hooks/use-live-handler";
 import { usePointerRelease } from "../hooks/use-pointer-release";
 import { useRefreshHold } from "../hooks/use-refresh-hold";
-import { snapWireWaypointNm } from "../lib/grid";
+import { copyPositionsNm, snapWireWaypointNm } from "../lib/grid";
+import {
+  UPRIGHT,
+  mirroredLeftRight,
+  turned,
+  type Orientation,
+} from "../lib/part-orientation";
+import { mirroredSymbol } from "../lib/mirrored-symbol";
 import type { ViewportState } from "../types";
 import { COMPONENT_DND_MIME } from "./DesignerSidebar";
 import { useDesignerHighlight } from "../useDesignerHighlight";
@@ -139,7 +148,7 @@ const PRIMITIVE_PIN_HIT_MM = 0.7;
 const WIRE_HIT_MM = 0.3;
 const LABEL_HIT_MM = 1.2;
 const PART_CENTER_FALLBACK_MM = 2.6;
-/** Around a unit's pin columns: a supply box has its pins in one column. */
+/** Around a unit's pins and shapes: room for its name and pin numbers. */
 const UNIT_HIT_PADDING_MM = 2.54;
 
 // Local-space (mm) AABB per primitive kind, matching the geometry drawn in
@@ -247,6 +256,8 @@ export interface SchematicCanvasHandle {
    * supplying an empty string lets the canvas open its inline picker.
    */
   armPrimitive(kind: DesignerPrimitiveKind, text?: string): void;
+  /** Give the canvas the keyboard. */
+  focus(): void;
   /** Ask for a net name; the next click then places the label. */
   placeNetLabel(): void;
   /**
@@ -263,7 +274,8 @@ export interface SchematicCanvasHandle {
 
 interface SchematicCanvasProps {
   projection: DesignerSchematicProjection | null;
-  selectedPartId: string | null;
+  /** The parts selected here or on the board; the canvas opens with them. */
+  selectedPartIds: ReadonlySet<string>;
   selectedPinId: string | null;
   selectedLabelId: string | null;
   selectionRequest?: {
@@ -273,8 +285,6 @@ interface SchematicCanvasProps {
     nonce: number;
   } | null;
   wireSourcePinId: string | null;
-  canUndo?: boolean;
-  canRedo?: boolean;
   draggingComponentId: string | null;
   dragPlacementLoading: boolean;
   dragPlacementDetail: LibraryComponentPlacementDetail | null;
@@ -424,9 +434,12 @@ function planDrag(
  */
 const HINT_WIRE =
   "Click a pin or wire to connect · click empty space for a corner · Esc cancel";
-const HINT_PLACE = "Click to place · Esc cancel";
+const HINT_WIRE_START = "Click a pin to start the wire · Esc cancel";
+const HINT_PLACE_LABEL = "Click to place · Esc cancel";
+const HINT_PLACE_PORT = "Click to place · R rotate · Esc cancel";
+const HINT_PLACE_PART = "Click to place · R rotate · X mirror · Esc cancel";
 const HINT_SELECT =
-  "Click to select · Shift+click to add · drag to box-select";
+  "Click a pin to start a wire (W) · click to select · drag to box-select";
 
 function emptySelection(): SelectionState {
   return {
@@ -499,15 +512,36 @@ function partHitBoxesMm(part: DesignerPlacedPart): BoundsMm[] {
   if (!bounds) return [];
   const units = unitPins(part);
   if (units.length < 2) return [bounds];
-  return units.map((pins) => {
+  const pinBoxes = units.map((pins): BoundsMm => {
     const xs = pins.map((pin) => Units.nmToMm(pin.localPositionNm.x));
+    const ys = pins.map((pin) => Units.nmToMm(pin.localPositionNm.y));
     return {
-      minX: Math.min(...xs) - UNIT_HIT_PADDING_MM,
-      minY: bounds.minY,
-      maxX: Math.max(...xs) + UNIT_HIT_PADDING_MM,
-      maxY: bounds.maxY,
+      minX: Math.min(...xs),
+      minY: Math.min(...ys),
+      maxX: Math.max(...xs),
+      maxY: Math.max(...ys),
     };
   });
+  // The drawing doesn't say whose a shape is: it goes to the closest pins.
+  const boxes = [...pinBoxes];
+  for (const graphic of part.symbol.preview.graphics) {
+    const shape = boundsFromGraphics([graphic]);
+    if (!shape) continue;
+    const gaps = pinBoxes.map((pins) =>
+      Math.hypot(
+        Math.max(0, pins.minX - shape.maxX, shape.minX - pins.maxX),
+        Math.max(0, pins.minY - shape.maxY, shape.minY - pins.maxY),
+      ),
+    );
+    const closest = gaps.indexOf(Math.min(...gaps));
+    boxes[closest] = unionBoundsMm([boxes[closest]!, shape])!;
+  }
+  return boxes.map((box) => ({
+    minX: Math.max(bounds.minX, box.minX - UNIT_HIT_PADDING_MM),
+    minY: Math.max(bounds.minY, box.minY - UNIT_HIT_PADDING_MM),
+    maxX: Math.min(bounds.maxX, box.maxX + UNIT_HIT_PADDING_MM),
+    maxY: Math.min(bounds.maxY, box.maxY + UNIT_HIT_PADDING_MM),
+  }));
 }
 
 /** The part or port a pin belongs to. */
@@ -526,13 +560,13 @@ function ownerOfPin(
 function worldBoundsForPart(
   part: DesignerPlacedPart,
   positionNm: PointNm,
+  bounds: BoundsMm | null = part.symbol.preview.bounds,
 ): {
   minX: number;
   minY: number;
   maxX: number;
   maxY: number;
 } | null {
-  const bounds = part.symbol.preview.bounds;
   if (!bounds) {
     return null;
   }
@@ -795,14 +829,47 @@ function WireLayer({
   return <primitive object={line} />;
 }
 
+/** A symbol as a part shows it, around the point where it is placed. */
+function PartSymbol({
+  model,
+  rotationDeg,
+  mirrored,
+  selectionColor,
+  ...texts
+}: {
+  model: SymbolRenderModel;
+  rotationDeg: number;
+  mirrored: boolean;
+  referenceText?: string;
+  valueText?: string;
+  /** Drawn around the symbol when given. */
+  selectionColor?: string;
+}) {
+  const shown = useMemo(
+    () => (mirrored ? mirroredSymbol(model) : model),
+    [mirrored, model],
+  );
+  return (
+    <group rotation={[0, 0, (rotationDeg * Math.PI) / 180]}>
+      <SymbolRenderLayer
+        model={shown}
+        counterRotationDeg={rotationDeg}
+        {...texts}
+      />
+      {selectionColor ? (
+        <PartSelectionOutline bounds={shown.bounds} color={selectionColor} />
+      ) : null}
+    </group>
+  );
+}
+
 function PartSelectionOutline({
-  part,
+  bounds,
   color,
 }: {
-  part: DesignerPlacedPart;
+  bounds: BoundsMm | null;
   color: string;
 }) {
-  const bounds = part.symbol.preview.bounds;
   const positions = useMemo(() => {
     if (!bounds) {
       return null;
@@ -861,6 +928,7 @@ function InvalidateOnCanvasChange({
   marqueeRect,
   wireSession,
   armedComponentDetail,
+  placing,
   highlightedNetId,
 }: {
   projection: DesignerSchematicProjection | null;
@@ -871,6 +939,7 @@ function InvalidateOnCanvasChange({
   marqueeRect: { a: PointMm | null; b: PointMm | null } | null;
   wireSession: WireSession | null;
   armedComponentDetail: LibraryComponentPlacementDetail | null;
+  placing: Orientation;
   highlightedNetId: string | null;
 }) {
   const invalidate = useThree((state) => state.invalidate);
@@ -886,6 +955,7 @@ function InvalidateOnCanvasChange({
     marqueeRect,
     wireSession,
     armedComponentDetail,
+    placing,
     highlightedNetId,
   ]);
   return null;
@@ -949,8 +1019,6 @@ export const SchematicCanvas = forwardRef<
 >(function SchematicCanvas(props, ref): ReactElement {
   const {
     projection,
-    canUndo = false,
-    canRedo = false,
     draggingComponentId,
     dragPlacementLoading,
     dragPlacementDetail,
@@ -991,7 +1059,10 @@ export const SchematicCanvas = forwardRef<
   );
 
   const [cursorNm, setCursorNm] = useState<PointNm | null>(null);
-  const [selection, setSelection] = useState<SelectionState>(emptySelection);
+  const [selection, setSelection] = useState<SelectionState>(() => ({
+    ...emptySelection(),
+    partIds: new Set(props.selectedPartIds),
+  }));
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   // Move-drag machine lives in a ref (stable identity across pointermove
@@ -1016,6 +1087,30 @@ export const SchematicCanvas = forwardRef<
   const [armedPrimitive, setArmedPrimitive] = useState<ArmedPrimitive>(null);
   const [armedComponentDetail, setArmedComponentDetail] =
     useState<LibraryComponentPlacementDetail | null>(null);
+  /** Which way the part or port on the cursor faces. */
+  const [placing, setPlacing] = useState<Orientation>(UPRIGHT);
+  // A toolbar button, the library or a name field had the keyboard; R, X and Escape
+  // now belong to what is on the cursor.
+  useEffect(() => {
+    if (armedComponentDetail || armedPrimitive || armedLabelText)
+      wrapperRef.current?.focus({ preventScroll: true });
+  }, [armedComponentDetail, armedPrimitive, armedLabelText]);
+  useEffect(() => setPlacing(UPRIGHT), [armedComponentDetail, armedPrimitive]);
+  /** W was pressed: the next click on a pin starts a wire, any other click waits. */
+  const [wireArmed, setWireArmed] = useState(false);
+  const placingAnything =
+    !!armedComponentDetail || !!armedPrimitive || !!armedLabelText;
+  useEffect(() => {
+    if (placingAnything) setWireArmed(false);
+  }, [placingAnything]);
+  /**
+   * Copies that were ordered and did not arrive yet: the new parts in the places of the
+   * last order become the selection. A part placed just before can arrive with them, so
+   * being new is not enough.
+   */
+  const copiesRef = useRef<
+    { before: ReadonlySet<string>; at: readonly { x: number; y: number }[] }[]
+  >([]);
   /** The open "which name?" dialog. A net name is never guessed. */
   const [namePicker, setNamePicker] = useState<NetNameKind | null>(null);
   const armGround = useCallback(() => {
@@ -1336,6 +1431,9 @@ export const SchematicCanvas = forwardRef<
       camera.updateProjectionMatrix();
       onZoomChange?.(camera.zoom * 2);
     },
+    focus() {
+      wrapperRef.current?.focus({ preventScroll: true });
+    },
     armPrimitive(kind, text) {
       setArmedComponentDetail(null);
       setArmedLabelText(null);
@@ -1442,11 +1540,12 @@ export const SchematicCanvas = forwardRef<
 
   const statusHint = useMemo(() => {
     if (wireSession) return HINT_WIRE;
-    if (armedComponentDetail || armedPrimitive || armedLabelText) {
-      return HINT_PLACE;
-    }
+    if (armedComponentDetail) return HINT_PLACE_PART;
+    if (armedPrimitive) return HINT_PLACE_PORT;
+    if (armedLabelText) return HINT_PLACE_LABEL;
+    if (wireArmed) return HINT_WIRE_START;
     if (singleSelectedPart) {
-      return `${singleSelectedPart.reference} — drag to move · R rotate · Del delete`;
+      return `${singleSelectedPart.reference} — drag to move · R rotate · X mirror · ${formatShortcut("Mod+D")} duplicate · Del delete`;
     }
     return HINT_SELECT;
   }, [
@@ -1454,6 +1553,7 @@ export const SchematicCanvas = forwardRef<
     armedLabelText,
     armedPrimitive,
     singleSelectedPart,
+    wireArmed,
     wireSession,
   ]);
 
@@ -1517,11 +1617,15 @@ export const SchematicCanvas = forwardRef<
     applyMarqueeHits: ({ rect, mode, baseSelection }) => {
       const next = cloneSelection(baseSelection);
       if (!effectiveProjection) return next;
-      const partTest = (b: BoundsMm) =>
-        mode === "window" ? aabbContains(rect, b) : aabbOverlap(b, rect);
       for (const part of effectiveProjection.parts) {
-        const b = worldBoundsForPart(part, renderedPartPositionNm(part));
-        if (b && partTest(b)) next.partIds.add(part.id);
+        const boxes = partHitBoxesMm(part).map(
+          (box) => worldBoundsForPart(part, renderedPartPositionNm(part), box)!,
+        );
+        const isHit =
+          mode === "window"
+            ? boxes.length > 0 && boxes.every((box) => aabbContains(rect, box))
+            : boxes.some((box) => aabbOverlap(box, rect));
+        if (isHit) next.partIds.add(part.id);
       }
       for (const wire of effectiveProjection.wires) {
         if (wire.pointsNm.length === 0) continue;
@@ -1962,6 +2066,15 @@ export const SchematicCanvas = forwardRef<
     [actions],
   );
 
+  const startWire = useCallback(
+    (pinId: string) => {
+      setWireArmed(false);
+      setWireSession({ sourcePinId: pinId, waypointsNm: [] });
+      actions.setWireSourcePinId(pinId);
+    },
+    [actions],
+  );
+
   const gestureActive = (): boolean =>
     Boolean(wireSession || marquee.marqueeSession || dragRef.current);
   useRefreshHold(
@@ -1985,9 +2098,171 @@ export const SchematicCanvas = forwardRef<
       setArmedLabelText(null);
       setArmedPrimitive(null);
       setArmedComponentDetail(null);
+      setWireArmed(false);
       actions.setWireSourcePinId(null);
     },
   });
+
+  const changeParts = useCallback(
+    (commands: DesignerCommand[], failure: string) => {
+      if (commands.length === 0) return Promise.resolve();
+      return actions
+        .dispatchCommandsBatch(commands)
+        .catch((error) =>
+          actions.setError(error instanceof Error ? error.message : failure),
+        );
+    },
+    [actions],
+  );
+  // Orientations on their way to `projection`: the next press goes on from there.
+  const sentOrientationsRef = useRef(new Map<string, Orientation>());
+  const reorientItems = useCallback(
+    (
+      items: {
+        partIds: ReadonlySet<string>;
+        primitiveIds: ReadonlySet<string>;
+      },
+      change: typeof mirroredLeftRight,
+      failure: string,
+    ) => {
+      if (!projection) return;
+      const sent = sentOrientationsRef.current;
+      const mine = new Map<string, Orientation>();
+      const reorient = (item: {
+        id: string;
+        rotationDeg: number;
+        mirrored: boolean;
+      }) => {
+        const from = sent.get(item.id) ?? item;
+        const to = change(from);
+        mine.set(item.id, to);
+        sent.set(item.id, to);
+        return {
+          ...to,
+          turns: to.rotationDeg !== from.rotationDeg,
+          flips: to.mirrored !== from.mirrored,
+        };
+      };
+      void changeParts(
+        [
+          ...projection.parts.flatMap((part): DesignerCommand[] => {
+            if (!items.partIds.has(part.id)) return [];
+            const { turns, flips, rotationDeg, mirrored } = reorient(part);
+            return [
+              ...(flips
+                ? [{ type: "mirror_part" as const, partId: part.id, mirrored }]
+                : []),
+              ...(turns
+                ? [
+                    {
+                      type: "rotate_part" as const,
+                      partId: part.id,
+                      rotationDeg,
+                    },
+                  ]
+                : []),
+            ];
+          }),
+          ...projection.primitives.flatMap((primitive): DesignerCommand[] =>
+            items.primitiveIds.has(primitive.id) && primitive.kind !== "junction"
+              ? [
+                  {
+                    type: "rotate_primitive",
+                    primitiveId: primitive.id,
+                    rotationDeg: reorient({ ...primitive, mirrored: false })
+                      .rotationDeg,
+                  },
+                ]
+              : [],
+          ),
+        ],
+        failure,
+      ).finally(() => {
+        for (const [id, orientation] of mine)
+          if (sent.get(id) === orientation) sent.delete(id);
+      });
+    },
+    [changeParts, projection],
+  );
+  const rotateItems = useCallback(
+    (items: Pick<SelectionState, "partIds" | "primitiveIds">, byDeg: number) =>
+      reorientItems(
+        items,
+        ({ rotationDeg, mirrored }) => ({
+          rotationDeg: turned(rotationDeg, byDeg),
+          mirrored,
+        }),
+        "Rotate failed",
+      ),
+    [reorientItems],
+  );
+  const mirrorParts = useCallback(
+    (partIds: ReadonlySet<string>) =>
+      reorientItems(
+        { partIds, primitiveIds: new Set() },
+        mirroredLeftRight,
+        "Mirror failed",
+      ),
+    [reorientItems],
+  );
+  const duplicateParts = useCallback(
+    (partIds: ReadonlySet<string>) => {
+      if (!projection || partIds.size === 0) return;
+      const originals = projection.parts.filter((part) => partIds.has(part.id));
+      const ordered = {
+        before: new Set(projection.parts.map(({ id }) => id)),
+        at: copyPositionsNm(
+          originals.map(({ positionNm }) => positionNm),
+          [
+            ...projection.parts.map(({ positionNm }) => positionNm),
+            ...copiesRef.current.flatMap(({ at }) => at),
+          ],
+          gridNm > 0,
+        ),
+      };
+      copiesRef.current.push(ordered);
+      const drop = () => {
+        copiesRef.current = copiesRef.current.filter((item) => item !== ordered);
+      };
+      void actions
+        .dispatchCommand({
+          type: "batch_commands",
+          commands: originals.map((part, index) => ({
+            type: "duplicate_part",
+            partId: part.id,
+            positionNm: ordered.at[index]!,
+          })),
+        })
+        .then((result) => {
+          if (!result.ok) drop();
+        })
+        .catch((error) => {
+          drop();
+          actions.setError(
+            error instanceof Error ? error.message : "Duplicate failed",
+          );
+        });
+    },
+    [actions, gridNm, projection],
+  );
+  // The copies become the selection, ready to be dragged into place.
+  useEffect(() => {
+    const last = copiesRef.current.at(-1);
+    for (const ordered of copiesRef.current) {
+      const copies = projection?.parts.filter(
+        ({ id, positionNm }) =>
+          !ordered.before.has(id) &&
+          ordered.at.some(({ x, y }) => x === positionNm.x && y === positionNm.y),
+      );
+      if (!copies?.length) continue;
+      copiesRef.current = copiesRef.current.filter((item) => item !== ordered);
+      if (ordered === last)
+        setSelection({
+          ...emptySelection(),
+          partIds: new Set(copies.map((part) => part.id)),
+        });
+    }
+  }, [projection]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -2009,7 +2284,6 @@ export const SchematicCanvas = forwardRef<
           commentMode
         )
           return;
-        if ((undo && !canUndo) || (redo && !canRedo)) return;
         void (undo ? actions.undo() : actions.redo()).catch((error: unknown) =>
           actions.setError(
             error instanceof Error ? error.message : "History action failed",
@@ -2024,10 +2298,12 @@ export const SchematicCanvas = forwardRef<
           armedLabelText ||
           armedPrimitive ||
           armedComponentDetail ||
+          wireArmed ||
           namePicker
         ) {
           event.preventDefault();
           setWireSession(null);
+          setWireArmed(false);
           marquee.cancelMarquee();
           // Cancelled — finalize removes the gesture's window listeners, so
           // a late pointerup can never commit it.
@@ -2141,41 +2417,44 @@ export const SchematicCanvas = forwardRef<
         return;
       }
 
-      if (
-        (matchesShortcut(event, "R") || matchesShortcut(event, "Shift+R")) &&
-        selection.partIds.size > 0 &&
-        projection
-      ) {
+      const turn = matchesShortcut(event, "R")
+        ? 90
+        : matchesShortcut(event, "Shift+R")
+          ? -90
+          : 0;
+      if (turn !== 0) {
         event.preventDefault();
-        const delta = event.shiftKey ? -90 : 90;
-        const commands: DesignerCommand[] = [];
-        for (const partId of selection.partIds) {
-          const part = projection.parts.find(
-            (candidate) => candidate.id === partId,
-          );
-          if (!part) {
-            continue;
-          }
-          const next = (((part.rotationDeg + delta) % 360) + 360) % 360;
-          if (next !== 0 && next !== 90 && next !== 180 && next !== 270) {
-            continue;
-          }
-          commands.push({
-            type: "rotate_part",
-            partId,
-            rotationDeg: next,
-          });
-        }
-        if (commands.length === 0) {
-          return;
-        }
-        void actions
-          .dispatchCommandsBatch(commands)
-          .catch((error) =>
-            actions.setError(
-              error instanceof Error ? error.message : "Rotate failed",
-            ),
-          );
+        if (armedComponentDetail || armedPrimitive)
+          setPlacing((facing) => ({
+            ...facing,
+            rotationDeg: turned(facing.rotationDeg, turn),
+          }));
+        else if (!gestureActive()) rotateItems(selection, turn);
+        return;
+      }
+
+      if (matchesShortcut(event, "X")) {
+        event.preventDefault();
+        if (armedComponentDetail) setPlacing(mirroredLeftRight);
+        else if (!gestureActive()) mirrorParts(selection.partIds);
+        return;
+      }
+
+      if (matchesShortcut(event, "Mod+D")) {
+        event.preventDefault();
+        if (!gestureActive()) duplicateParts(selection.partIds);
+        return;
+      }
+
+      if (matchesShortcut(event, "W")) {
+        event.preventDefault();
+        if (gestureActive() || commentMode) return;
+        setArmedComponentDetail(null);
+        setArmedPrimitive(null);
+        setArmedLabelText(null);
+        const pin = cursorNm ? hitPin(cursorNm) : null;
+        if (pin) startWire(pin.id);
+        else setWireArmed(true);
         return;
       }
 
@@ -2217,14 +2496,19 @@ export const SchematicCanvas = forwardRef<
   }, [
     actions,
     onToggleCommentMode,
-    canUndo,
-    canRedo,
     commentMode,
     draggingComponentId,
     armedLabelText,
     armedPrimitive,
     armedComponentDetail,
+    cursorNm,
+    duplicateParts,
+    hitPin,
+    mirrorParts,
     namePicker,
+    rotateItems,
+    startWire,
+    wireArmed,
     marquee,
     projection,
     selection,
@@ -2566,6 +2850,7 @@ export const SchematicCanvas = forwardRef<
               type: "place_part",
               componentId: armedComponentDetail.component.id,
               positionNm: snappedWorldNm,
+              ...placing,
             })
             .then(() => {
               setArmedComponentDetail(null);
@@ -2613,16 +2898,19 @@ export const SchematicCanvas = forwardRef<
               ? {
                   type: "place_gnd_port" as const,
                   positionNm,
+                  rotationDeg: placing.rotationDeg,
                 }
               : armedPrimitive.kind === "pwr"
                 ? {
                     type: "place_pwr_port" as const,
                     positionNm,
+                    rotationDeg: placing.rotationDeg,
                     railText: armedPrimitive.railText,
                   }
                 : {
                     type: "place_net_portal" as const,
                     positionNm,
+                    rotationDeg: placing.rotationDeg,
                     portalText: armedPrimitive.portalText,
                   };
           void actions
@@ -2699,13 +2987,10 @@ export const SchematicCanvas = forwardRef<
         }
 
         if (pin) {
-          setWireSession({
-            sourcePinId: pin.id,
-            waypointsNm: [],
-          });
-          actions.setWireSourcePinId(pin.id);
+          startWire(pin.id);
           return;
         }
+        if (wireArmed) return;
 
         if (pick?.kind === "part") {
           const partId = pick.id;
@@ -2952,62 +3237,40 @@ export const SchematicCanvas = forwardRef<
           const pinsToMark = openPins.some((pin) => pin.id === pick?.id)
             ? openPins.filter((pin) => pin.id === pick?.id)
             : openPins.filter(mayStayOpen);
-          if (!selection.partIds.has(partId)) {
-            setSelection({
-              partIds: new Set([partId]),
-              wireIds: new Set(),
-              labelIds: new Set(),
-              primitiveIds: new Set(),
-            });
-          }
+          const items = selection.partIds.has(partId)
+            ? selection
+            : { ...emptySelection(), partIds: new Set([partId]) };
+          if (items !== selection) setSelection(items);
           groups.push({
             id: "part-actions",
             items: [
               {
                 kind: "action",
-                id: "rotate-cw",
-                label: "Rotate 90° clockwise",
+                id: "rotate-ccw",
+                label: "Rotate 90° counter-clockwise",
                 shortcut: "R",
-                onSelect: () => {
-                  const part = projection.parts.find((p) => p.id === partId);
-                  if (!part) return;
-                  const next = ((((part.rotationDeg + 90) % 360) + 360) %
-                    360) as 0 | 90 | 180 | 270;
-                  void actions
-                    .dispatchCommand({
-                      type: "rotate_part",
-                      partId,
-                      rotationDeg: next,
-                    })
-                    .catch((err) =>
-                      actions.setError(
-                        err instanceof Error ? err.message : "Rotate failed",
-                      ),
-                    );
-                },
+                onSelect: () => rotateItems(items, 90),
               },
               {
                 kind: "action",
-                id: "rotate-ccw",
-                label: "Rotate 90° counter-clockwise",
+                id: "rotate-cw",
+                label: "Rotate 90° clockwise",
                 shortcut: "Shift+R",
-                onSelect: () => {
-                  const part = projection.parts.find((p) => p.id === partId);
-                  if (!part) return;
-                  const next = ((((part.rotationDeg - 90) % 360) + 360) %
-                    360) as 0 | 90 | 180 | 270;
-                  void actions
-                    .dispatchCommand({
-                      type: "rotate_part",
-                      partId,
-                      rotationDeg: next,
-                    })
-                    .catch((err) =>
-                      actions.setError(
-                        err instanceof Error ? err.message : "Rotate failed",
-                      ),
-                    );
-                },
+                onSelect: () => rotateItems(items, -90),
+              },
+              {
+                kind: "action",
+                id: "mirror",
+                label: "Mirror",
+                shortcut: "X",
+                onSelect: () => mirrorParts(items.partIds),
+              },
+              {
+                kind: "action",
+                id: "duplicate",
+                label: "Duplicate",
+                shortcut: formatShortcut("Mod+D"),
+                onSelect: () => duplicateParts(items.partIds),
               },
               ...(pinsToMark.length > 0
                 ? [
@@ -3125,61 +3388,26 @@ export const SchematicCanvas = forwardRef<
             ],
           });
         } else if (primitiveId) {
-          if (!selection.primitiveIds.has(primitiveId)) {
-            setSelection({
-              partIds: new Set(),
-              wireIds: new Set(),
-              labelIds: new Set(),
-              primitiveIds: new Set([primitiveId]),
-            });
-          }
-          const primitive = projection.primitives.find(
-            (p) => p.id === primitiveId,
-          );
+          const items = selection.primitiveIds.has(primitiveId)
+            ? selection
+            : { ...emptySelection(), primitiveIds: new Set([primitiveId]) };
+          if (items !== selection) setSelection(items);
           groups.push({
             id: "primitive-actions",
             items: [
               {
                 kind: "action",
-                id: "rotate-cw",
-                label: "Rotate 90° clockwise",
-                onSelect: () => {
-                  if (!primitive) return;
-                  const next = ((((primitive.rotationDeg + 90) % 360) + 360) %
-                    360) as 0 | 90 | 180 | 270;
-                  void actions
-                    .dispatchCommand({
-                      type: "rotate_primitive",
-                      primitiveId,
-                      rotationDeg: next,
-                    })
-                    .catch((err) =>
-                      actions.setError(
-                        err instanceof Error ? err.message : "Rotate failed",
-                      ),
-                    );
-                },
+                id: "rotate-ccw",
+                label: "Rotate 90° counter-clockwise",
+                shortcut: "R",
+                onSelect: () => rotateItems(items, 90),
               },
               {
                 kind: "action",
-                id: "rotate-ccw",
-                label: "Rotate 90° counter-clockwise",
-                onSelect: () => {
-                  if (!primitive) return;
-                  const next = ((((primitive.rotationDeg - 90) % 360) + 360) %
-                    360) as 0 | 90 | 180 | 270;
-                  void actions
-                    .dispatchCommand({
-                      type: "rotate_primitive",
-                      primitiveId,
-                      rotationDeg: next,
-                    })
-                    .catch((err) =>
-                      actions.setError(
-                        err instanceof Error ? err.message : "Rotate failed",
-                      ),
-                    );
-                },
+                id: "rotate-cw",
+                label: "Rotate 90° clockwise",
+                shortcut: "Shift+R",
+                onSelect: () => rotateItems(items, -90),
               },
               {
                 kind: "separator",
@@ -3373,6 +3601,12 @@ export const SchematicCanvas = forwardRef<
       dragPlacementLoading,
       dragGhostNm,
       draggingComponentId,
+      duplicateParts,
+      mirrorParts,
+      placing,
+      rotateItems,
+      startWire,
+      wireArmed,
       effectiveProjection,
       finalizeDrag,
       hitPin,
@@ -3393,6 +3627,7 @@ export const SchematicCanvas = forwardRef<
       wireSession,
     ],
   );
+  const liveHandler = useLiveHandler(interactionHandler);
 
   // Wires as displayed: effectiveProjection already carries any pending-move
   // geometry; the live drag re-route layers on top (merge, not replace — a
@@ -3592,15 +3827,16 @@ export const SchematicCanvas = forwardRef<
     if (!armedPrimitive || !cursorNm) return null;
     const snapped = hitPin(cursorNm)?.worldPositionNm ?? snap(cursorNm);
     const id = "primitive-ghost";
+    const { rotationDeg } = placing;
     if (armedPrimitive.kind === "gnd") {
-      return { id, kind: "gnd", positionNm: snapped, rotationDeg: 0 };
+      return { id, kind: "gnd", positionNm: snapped, rotationDeg };
     }
     if (armedPrimitive.kind === "pwr") {
       return {
         id,
         kind: "pwr",
         positionNm: snapped,
-        rotationDeg: 0,
+        rotationDeg,
         railText: armedPrimitive.railText,
       };
     }
@@ -3608,10 +3844,10 @@ export const SchematicCanvas = forwardRef<
       id,
       kind: "net_portal",
       positionNm: snapped,
-      rotationDeg: 0,
+      rotationDeg,
       portalText: armedPrimitive.portalText,
     };
-  }, [armedPrimitive, cursorNm, snap, hitPin]);
+  }, [armedPrimitive, cursorNm, placing, snap, hitPin]);
 
   return (
     <section
@@ -3623,7 +3859,7 @@ export const SchematicCanvas = forwardRef<
       <EdaCanvas
         themeMode={mode}
         readOnly={false}
-        interactionHandler={interactionHandler}
+        interactionHandler={liveHandler}
         className="h-full w-full"
         initialZoom={DEFAULT_SCHEMATIC_ZOOM}
         enableDragDrop
@@ -3652,6 +3888,7 @@ export const SchematicCanvas = forwardRef<
           marqueeRect={{ a: marqueeOverlay.a, b: marqueeOverlay.b }}
           wireSession={wireSession}
           armedComponentDetail={armedComponentDetail}
+          placing={placing}
           highlightedNetId={highlightedNetId}
         />
         <SchematicScene
@@ -3676,6 +3913,7 @@ export const SchematicCanvas = forwardRef<
           dragGhostModel={dragGhostModel}
           componentGhostNm={componentGhostNm}
           componentGhostModel={componentGhostModel}
+          placing={placing}
           commentThreads={commentThreads}
           activeCommentThreadId={activeCommentThreadId}
         />
@@ -3758,6 +3996,7 @@ interface SchematicSceneProps {
   dragGhostModel: SymbolRenderModel | null;
   componentGhostNm: { x: number; y: number } | null;
   componentGhostModel: SymbolRenderModel | null;
+  placing: Orientation;
   commentThreads: readonly DesignerCommentThread[];
   activeCommentThreadId: string | null;
 }
@@ -3782,6 +4021,7 @@ function SchematicScene({
   dragGhostModel,
   componentGhostNm,
   componentGhostModel,
+  placing,
   commentThreads,
   activeCommentThreadId,
 }: SchematicSceneProps) {
@@ -3976,31 +4216,22 @@ function SchematicScene({
           ) : null}
 
           {parts.map((part) => {
-            const model = part.symbol.preview;
             const positionNm = renderedPartPositionNm(part);
             const x = Units.nmToMm(positionNm.x);
             const y = Units.nmToMm(positionNm.y);
-            const rotationRad = (part.rotationDeg * Math.PI) / 180;
-            const scaleX = part.mirrored ? -1 : 1;
-            const selected = selection.partIds.has(part.id);
 
             return (
-              <group
-                key={part.id}
-                position={[x, y, 0]}
-                rotation={[0, 0, rotationRad]}
-                scale={[scaleX, 1, 1]}
-              >
-                <SymbolRenderLayer
-                  model={model}
-                  counterRotationDeg={part.rotationDeg}
-                  counterMirrored={part.mirrored}
+              <group key={part.id} position={[x, y, 0]}>
+                <PartSymbol
+                  model={part.symbol.preview}
+                  rotationDeg={part.rotationDeg}
+                  mirrored={part.mirrored}
                   referenceText={part.reference}
                   valueText={part.value}
+                  selectionColor={
+                    selection.partIds.has(part.id) ? t.selectionColor : undefined
+                  }
                 />
-                {selected ? (
-                  <PartSelectionOutline part={part} color={t.selectionColor} />
-                ) : null}
               </group>
             );
           })}
@@ -4155,7 +4386,7 @@ function SchematicScene({
               ]}
               renderOrder={RENDER_ORDER.PREVIEW}
             >
-              <SymbolRenderLayer model={componentGhostModel} />
+              <PartSymbol model={componentGhostModel} {...placing} />
               <mesh>
                 <circleGeometry args={[0.9, 24]} />
                 <meshBasicMaterial

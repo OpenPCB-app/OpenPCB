@@ -39,7 +39,7 @@ import {
 } from "./helpers/footprint-qualification";
 import { pinHeaderGenerator, templatePayload } from "./helpers/template-footprint";
 
-// Legacy pads only exist while the legacy generator (pinned v0.1.3) is installed.
+// These cases build pads with the installed legacy generator.
 const legacyTest = test.if(LEGACY_GENERATOR_INSTALLED);
 
 let sdk: LibrarySDK;
