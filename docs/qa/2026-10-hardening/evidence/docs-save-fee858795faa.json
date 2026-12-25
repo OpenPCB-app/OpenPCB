@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "scope": "Focused Vitest regressions for T-360, T-361, T-362, T-363, T-367, T-372, T-377, T-381, T-382",
+  "evidenceRecordedAtHead": "fee858795faa7f887fd2928b82b662b940d7e561",
+  "regressionCommit": "fee858795faa7f887fd2928b82b662b940d7e561",
+  "startedAt": "2026-12-25T21:56:58+00:00",
+  "environment": {
+    "platform": "Linux x86_64",
+    "node": "v22.24.0",
+    "npm": "10.9.2",
+    "vitest": "4.1.6"
+  },
+  "sources": {
+    "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx": "33053b9ffde25de27ef7ae3f4ed44791f570cd68cf765b6245d8ade963f74721",
+    "src/modules/knowledge/frontend/tests/page-save-coordinator.test.ts": "f4dcc23b13a0b60f231972788554dd53f89f2ba4b7481e1e35bd9740af0d4db2"
+  },
+  "regressions": [
+    {
+      "tid": "T-360",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "delayed title acknowledgement never wipes continuously typed body"
+    },
+    {
+      "tid": "T-361",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "text/PDF/text and deleted-page navigation never use destroyed editors"
+    },
+    {
+      "tid": "T-362",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "switching documents creates independent undo history"
+    },
+    {
+      "tid": "T-363",
+      "path": "src/modules/knowledge/frontend/tests/page-save-coordinator.test.ts",
+      "name": "page switches and late completions never retarget writes"
+    },
+    {
+      "tid": "T-367",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "failed body survives module unmount/reopen and explicit UI retry"
+    },
+    {
+      "tid": "T-372",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "toolbar follows selection and history transactions immediately"
+    },
+    {
+      "tid": "T-377",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "metadata word count resets on document switch"
+    },
+    {
+      "tid": "T-381",
+      "path": "src/modules/knowledge/frontend/tests/page-save-coordinator.test.ts",
+      "name": "viewing and reopening sends zero writes; whitespace title explicitly becomes Untitled"
+    },
+    {
+      "tid": "T-382",
+      "path": "src/modules/knowledge/frontend/tests/editor-lifecycle.test.tsx",
+      "name": "mount and editable changes never emit document writes"
+    }
+  ],
+  "checks": [
+    {
+      "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
+      "exitCode": 0,
+      "filesPassed": 6,
+      "testsPassed": 51,
+      "summary": [
+        "Test Files  6 passed (6)",
+        "Tests  51 passed (51)",
+        "Duration  5.90s (transform 1.67s, setup 0ms, import 4.05s, tests 4.43s, environment 878ms)"
+      ]
+    }
+  ],
+  "limitations": [
+    "These focused checks leave historical root dispositions unchanged. Native, packaged and release qualification are outside this run."
+  ]
+}

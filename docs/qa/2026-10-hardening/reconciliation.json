@@ -461,9 +461,9 @@
         "name": "recognizes editable-role ancestors and composed paths",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/shared/frontend/keyboard/shortcut-guard.test.ts src/shared/frontend/ui/shortcut.test.ts src/shared/frontend/context-menu/use-context-menu-store.test.ts src/core/frontend/src/ui-discipline.test.ts",
         "result": "passed",
-        "commit": "a3c6591732df526c29f8076a3cf739260f8adbb7",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/keyboard-safety-regressions.json",
-        "evidenceSha256": "9c083eecbaaf24fc5fc3a91e73f56561e547e4a8f1ef527013fae9863796a822"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/keyboard-safety-fee858795faa.json",
+        "evidenceSha256": "d40c929280b275e6564dd1e3455fd5526e625b182ec7f45511650e1616392caf"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -7531,9 +7531,9 @@
         "name": "blocks visible child and sibling overlays even with leaked canvas focus",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/shared/frontend/keyboard/shortcut-guard.test.ts src/shared/frontend/ui/shortcut.test.ts src/shared/frontend/context-menu/use-context-menu-store.test.ts src/core/frontend/src/ui-discipline.test.ts",
         "result": "passed",
-        "commit": "a3c6591732df526c29f8076a3cf739260f8adbb7",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/keyboard-safety-regressions.json",
-        "evidenceSha256": "9c083eecbaaf24fc5fc3a91e73f56561e547e4a8f1ef527013fae9863796a822"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/keyboard-safety-fee858795faa.json",
+        "evidenceSha256": "d40c929280b275e6564dd1e3455fd5526e625b182ec7f45511650e1616392caf"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -19558,9 +19558,9 @@
         "name": "delayed title acknowledgement never wipes continuously typed body",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": {
         "path": "docs/qa/2026-10-hardening/evidence/docs-native-regressions.json",
@@ -19624,9 +19624,9 @@
         "name": "text/PDF/text and deleted-page navigation never use destroyed editors",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": {
         "path": "docs/qa/2026-10-hardening/evidence/docs-native-regressions.json",
@@ -19689,9 +19689,9 @@
         "name": "switching documents creates independent undo history",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": {
         "path": "docs/qa/2026-10-hardening/evidence/docs-native-regressions.json",
@@ -19754,9 +19754,9 @@
         "name": "page switches and late completions never retarget writes",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -19974,9 +19974,9 @@
         "name": "failed body survives module unmount/reopen and explicit UI retry",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -20250,9 +20250,9 @@
         "name": "toolbar follows selection and history transactions immediately",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -20525,9 +20525,9 @@
         "name": "metadata word count resets on document switch",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -20735,9 +20735,9 @@
         "name": "viewing and reopening sends zero writes; whitespace title explicitly becomes Untitled",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": null,
       "historicalEvidence": [
@@ -20794,9 +20794,9 @@
         "name": "mount and editable changes never emit document writes",
         "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/modules/knowledge/frontend",
         "result": "passed",
-        "commit": "891ef043d33620234ced67fa6f02f4da2bd4a7a5",
-        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-regressions.json",
-        "evidenceSha256": "4001a1f26f9b80352595a93cf8db41ae2262373245658354bd752b01b344074a"
+        "commit": "fee858795faa7f887fd2928b82b662b940d7e561",
+        "evidencePath": "docs/qa/2026-10-hardening/evidence/docs-save-fee858795faa.json",
+        "evidenceSha256": "8dace062d272fa05361b6e1afeadc580ff47f760749eff710180a581414faf87"
       },
       "localEvidence": {
         "path": "docs/qa/2026-10-hardening/evidence/docs-native-regressions.json",

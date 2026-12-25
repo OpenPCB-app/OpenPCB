@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "scope": "Focused Vitest regressions for T-002, T-133",
+  "evidenceRecordedAtHead": "fee858795faa7f887fd2928b82b662b940d7e561",
+  "regressionCommit": "fee858795faa7f887fd2928b82b662b940d7e561",
+  "startedAt": "2026-12-25T21:56:55+00:00",
+  "environment": {
+    "platform": "Linux x86_64",
+    "node": "v22.24.0",
+    "npm": "10.9.2",
+    "vitest": "4.1.6"
+  },
+  "sources": {
+    "src/shared/frontend/keyboard/shortcut-guard.test.ts": "206c2f8a170473656906b6bde2b9590da4ef6c9c5e7b6b877090422f38b8f0bd"
+  },
+  "regressions": [
+    {
+      "tid": "T-002",
+      "path": "src/shared/frontend/keyboard/shortcut-guard.test.ts",
+      "name": "recognizes editable-role ancestors and composed paths"
+    },
+    {
+      "tid": "T-133",
+      "path": "src/shared/frontend/keyboard/shortcut-guard.test.ts",
+      "name": "blocks visible child and sibling overlays even with leaked canvas focus"
+    }
+  ],
+  "checks": [
+    {
+      "command": "npx --no-install vitest run --config src/core/frontend/vitest.config.ts src/shared/frontend/keyboard/shortcut-guard.test.ts src/shared/frontend/ui/shortcut.test.ts src/shared/frontend/context-menu/use-context-menu-store.test.ts src/core/frontend/src/ui-discipline.test.ts",
+      "exitCode": 0,
+      "filesPassed": 4,
+      "testsPassed": 44,
+      "summary": [
+        "Test Files  4 passed (4)",
+        "Tests  44 passed (44)",
+        "Duration  1.54s (transform 862ms, setup 0ms, import 1.25s, tests 487ms, environment 1ms)"
+      ]
+    }
+  ],
+  "limitations": [
+    "These focused checks leave historical root dispositions unchanged. Native, packaged and release qualification are outside this run."
+  ]
+}
